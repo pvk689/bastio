@@ -1,0 +1,247 @@
+# End-to-end tests
+
+Five scripts run the real control plane (`bastiod`), a simulated IdP (`fakeidp`), and a real PostgreSQL
+and Redis. The first three scripts use the `--dry-run` client, so they do not change the network of
+the machine running the tests, and every API, DB, Redis and gateway agent call is real.
+The fourth script (`dataplane.sh`) runs the real data plane in a network namespace.
+The fifth script (`vm/dataplane-vm.sh`) runs the real data plane in the kernel of a
+KVM virtual machine with hardware virtualization (see the dedicated section below).
+
+E2E does not share state with the dev control plane: it uses a separate PostgreSQL DB
+`bastio_e2e` (set `BASTIO_E2E_DB_NAME` to change it), Redis DB index `2` (`BASTIO_REDIS_DB`), and
+`main.sh` uses port `18083` (`gateway.sh` 18081, `ha.sh` 18082). The scripts create the
+DB themselves and leave the compose services running when they finish, so E2E can run while the
+dev environment is still open at `:18080` / DB `bastio` / Redis DB `0`. The
+`BASTIO_E2E_EXTERNAL=1` mode honors the `BASTIO_DATABASE_URL` and `BASTIO_REDIS_DB` values passed
+in (use a separate DB/service in CI).
+
+```bash
+bash e2e/main.sh       # SSO -> policy -> connect -> push -> revoke -> rotation/reuse
+bash e2e/gateway.sh    # multi-gateway: region, round-robin, destination profiles, ack, fallback
+bash e2e/ha.sh         # readiness + background reaper on really expired sessions
+sudo bash e2e/dataplane.sh  # real WireGuard + nftables (needs CAP_NET_ADMIN)
+bash e2e/vm/dataplane-vm.sh # real WireGuard + nftables in a KVM VM (needs /dev/kvm)
+```
+
+## Admin API in E2E
+
+`X-Admin-Token` / `BASTIO_ADMIN_TOKEN` no longer exist. Every script obtains an admin JWT through the helper
+`e2e_admin_token` in `e2e/lib.sh`: `POST /device/code` → curl the `verification_uri`
+on `fakeidp` to approve → poll `POST /token` to get an opaque Bastio access token →
+`POST /admin/login` to get the JWT. The JWT is cached in `$E2E_BIN/admin.jwt` (together with the API
+URL), so each script logs in only once even if the helper is called from many subshells;
+call `e2e_admin_token_forget` after `e2e_truncate` because the users/DB were just wiped.
+
+`fakeidp` gives alice the groups `engineering` + `bastio-admins`. Approving
+the device flow with `?user=bob` (only `engineering`) checks that a regular user
+is denied an admin JWT (403). Dev mode automatically uses a fixed JWT secret; `dataplane.sh`
+runs the real control plane, so it sets a random `BASTIO_ADMIN_JWT_SECRET` itself.
+
+`fakeidp` only approves device codes that it issued itself (random, 128-bit) and, when
+`BASTIO_FAKEIDP_PUBLIC_URL` is not localhost, requires `BASTIO_FAKEIDP_APPROVE_SECRET`. E2E
+runs on localhost, so it needs no secret and the default user is alice. If this variable is set
+for a gated `fakeidp`, `e2e_approve` (`e2e/lib.sh`) sends it as the basic-auth password.
+Regressions are in `cmd/fakeidp/main_test.go` (`TestApproveRequiresSecretWhenPublic`,
+`TestStartupRefusesPublicWithoutSecret`, `TestPublicDefaultUserIsNotAdmin`,
+`TestDeviceCodesAreRandom`, `TestTokenRejectsUnknownGrant`).
+
+With `BASTIO_E2E_EXTERNAL=1` the helpers only call the API at the URL passed in and
+do not start an IdP themselves; `e2e_start_fakeidp` only spawns `fakeidp` if no
+process is listening on `:8089` yet (it reuses an existing CI IdP if there is one).
+
+## Test VM (network namespace): `dataplane.sh`
+
+The environment originally had `/dev/kvm` but no qemu/VirtualBox, so the "virtual machine"
+here is a network namespace, the mechanism `AGENTS.md` recommends for testing the data
+plane. The script sets up:
+
+- a bridge `dp-br` on the host + two namespaces `dp-gw` / `dp-cli` connected by veth;
+- TCP/UDP resource servers on a dummy interface of the host (using high ports to
+  avoid Docker's DNAT for 80/443/53/8080);
+- a real `wg0` in `dp-gw`, with `bastiod` running without `BASTIO_DEV_MODE`, using real
+  `wgctrl` + `nft -f -`;
+- a real tunnel in `dp-cli` built by `e2e/dataplane/wgclient` (it shares the
+  `netlink`/`wgctrl` libraries with production, so no `wg` config file is needed).
+
+Scenario: SSO device flow → allow rule for TCP 44443/UDP 40053 to `10.10.0.0/24`
+→ `POST /sessions` → handshake → allowed TCP/UDP pass (PASS), other ports, other
+UDP, ICMP and destinations outside the policy are blocked (even when the route is forced through the tunnel) → disconnect
+removes the peer/rule/lease. Requires `root`, `wg`, `nft`, `ip` and the `wireguard` module.
+
+Additional parts: two rules with separate destinations+ports (`10.10.0.0/24:44443,40053` and
+`10.30.0.0/24:48080`) do not open ports across each other; restart bastiod (kill, `nft flush ruleset`, add a
+fake peer to `wg0`, start again) → the rules of live clients are rebuilt from the DB, peers without a row are removed,
+`iifname "wg0" drop` is present, and a second client connecting after the restart does not make the first client lose its rules;
+full tunnel + a high-priority deny rule for `10.20.0.0/16` → that CIDR is dropped, other destinations are reachable. The compose
+Postgres/Redis are published only on `127.0.0.1` (the namespace cannot reach them), so the script runs
+`e2e/dataplane/tcpfwd.py` to forward the bridge address `10.99.0.1` to them; the client runs with
+`BASTIO_ALLOW_INSECURE_HTTP=1` (API URL `http://10.99.0.10`) and bastiod with
+`BASTIO_OIDC_ALLOW_INSECURE_ISSUER=1` (issuer `http://10.99.0.1:8089`, a private host).
+
+This scenario caught a real bug: the nftables ruleset started with
+`delete table ip bastio`, which fails on the first apply on a fresh host (the table
+does not exist yet). It is now `destroy table ip bastio` (idempotent); the regression
+assertions are in `internal/peer/peer_test.go` and in the real connect flow here.
+
+By default the script brings up `deploy/docker-compose.yml` itself. To use existing services
+(for example GitHub Actions), set:
+
+```bash
+export BASTIO_E2E_EXTERNAL=1
+export BASTIO_DATABASE_URL='postgres://bastio:bastio@localhost:5432/bastio_e2e?sslmode=disable'
+export BASTIO_REDIS_ADDR=localhost:6379
+export BASTIO_REDIS_DB=2    # matches the default E2E index; change it if the existing service uses this index
+```
+
+CI runs the three unprivileged scripts in the `e2e` job (a 3-suite matrix) and
+`dataplane.sh` in a separate job `e2e-dataplane` (run with `sudo`, with
+`wireguard-tools`/`nftables` preinstalled and the `wireguard` module). See `.github/workflows/ci.yml`.
+
+## Real KVM virtual machine: `e2e/vm/dataplane-vm.sh`
+
+This script complements `dataplane.sh` and uses real hardware virtualization
+(`qemu-system-x86_64 -accel kvm -cpu host`) to show the data plane runs in the
+VM's kernel, not the host kernel. The Alpine guest boots from an initramfs in RAM
+(no disk image needed), sets up 3 netns `vcli/vgw/vres` itself, with a real WireGuard tunnel
+and real nftables (with `counter` so kernel counters can be read as evidence). The scenario
+covers handshake, destination/port/protocol enforcement (TCP/UDP/ICMP), policy changes without
+reconnecting, IPv6 (`table ip6 bastio`) and peer removal. The host only reads the serial console to
+assert KVM (dmesg `Hypervisor detected: KVM`, `-cpu host`, kernel different from the host),
+count PASS/FAIL, and clean up the workdir `/tmp/opencode/bastio-vm`.
+
+```bash
+bash e2e/vm/dataplane-vm.sh
+# BASTIO_VM_KEEP=1 keeps the log; BASTIO_VM_MEM=1024, BASTIO_VM_TIMEOUT=420, BASTIO_VM_ALPINE=v3.24
+```
+
+Requirements: Linux x86_64 with `/dev/kvm` r/w, `qemu-system-x86_64`, `cpio`, `gzip`,
+`tar`, `curl`, `python3`, `timeout`, HTTPS to `dl-cdn.alpine...` (the first run downloads
+~120 MiB of packages), ~1 GiB RAM. The script does not touch the project's Postgres/Redis/ports. The script
+does not run in CI (GitHub Actions does not expose `/dev/kvm`); it is a local verification
+run. Sample output: `=== summary: 46 passed, 0 failed ===` +
+`ALL VM DATA-PLANE CHECKS PASSED`, exit code 0.
+
+## Covered scope
+
+| Flow | Where it is checked |
+|---|---|
+| Device flow, `whoami`, `status` | `main.sh` |
+| Admin rules, allow/deny policy, `admin/policy/test` | `main.sh` |
+| Server rejects a second `POST /sessions` for the same session (no peer/lease leak) | `main.sh` |
+| `bastio status --json` | `main.sh` |
+| Admin UI at `/ui/` returns HTML; `/admin/users` without a Bearer returns 401; a user outside `bastio-admins` is denied an admin JWT (403) | `main.sh` |
+| Rate limit on `/device/code` returns 429 on flood | `main.sh` |
+| Malformed rules rejected, `enabled:false` kept | `main.sh` |
+| Posture taken from IdP claims; client headers ignored | `main.sh` |
+| Policy version pushed via `/policy/stream` | `main.sh` |
+| Connecting twice is rejected; full tunnel has a default route | `main.sh` |
+| Disconnect and admin revoke (repeating still returns 200) invalidate the token | `main.sh` |
+| Refresh rotation + reuse detection | `main.sh` |
+| Failed connect rolls back the peer; logout while connected cleans up the peer | `main.sh` |
+| Logout after the session was revoked still tears down the local tunnel; `login` is rejected while a peer exists | `main.sh` + unit `cmd/bastio/hardening_test.go` |
+| Teardown independent of the token, full tunnel rollback restores the default route, interface from the server is not trusted, DNS/Address/interface validation, atomic state/0600/no lost update | unit `cmd/bastio/hardening_test.go`, `internal/tunnel/hardening_test.go` |
+| Audit, `/healthz`, `/readyz` | `main.sh`, `ha.sh` |
+| Admin: changing a rule (`PUT /admin/rules/{id}`) keeps `enabled` when omitted + audit action | `main.sh`, `hardening_test.go` |
+| Admin: group create/update, local membership survives IdP login | `main.sh`, `policy_store_test.go` |
+| Admin UI source contract: rules use the group name as subject, creating a group refreshes the list, IdP groups are read-only, no Vietnamese left in code | `main.sh` |
+| Admin: a disabled user cannot get an admin JWT; an old admin JWT is blocked immediately; IdP group membership cannot be edited/deleted; no `source=idp` group can be created | `hardening_test.go` |
+| Admin: disabling a user revokes sessions + removes peers, blocks `POST /sessions` with 403 | `main.sh`, `hardening_test.go` |
+| Admin revoke cleans up the peer immediately (embedded lease + gateway queue) | `main.sh`, `hardening_test.go` |
+| Gateway register/bootstrap recovery, region preference, round-robin, ack | `gateway.sh` |
+| Gateway declares `destinations` (CIDR validated at register, stored in DB + shown via the admin API); invalid CIDR rejected | `gateway.sh` |
+| Three gateways with disjoint CIDRs: one session has 4 profiles (3 gateways + embedded for CIDRs nobody covers), endpoint/AllowedIPs correct for each CIDR, flat fields = profile 0 | `gateway.sh` |
+| One peer per `(session_id, gateway_id)`: 3 remote peers + 1 embedded peer, one lease per peer | `gateway.sh` |
+| Disconnect/admin revoke releases all leases and enqueues `peer_remove`/`firewall_remove` to all gateways | `gateway.sh` |
+| Full tunnel returns only one profile, `allowed_ips` contains `0.0.0.0/0` | `gateway.sh` |
+| Admin offline is not overwritten by heartbeat; deleting a gateway that still has peers is rejected | `gateway.sh` |
+| A gateway cannot ack another gateway's command; a failed apply is not acked | `gateway.sh` |
+| Rule `ports`/`protocols` go into the `firewall_apply` payload | `gateway.sh` |
+| Changing a rule re-enqueues `firewall_apply` for active peers (no reconnect needed) | `gateway.sh` |
+| Enqueue `peer_add`/`firewall_apply`/`peer_remove`, embedded fallback | `gateway.sh` |
+| Reaper revokes expired sessions and removes peers | `ha.sh` |
+| Real WireGuard handshake, peer registered on the gateway | `dataplane.sh` |
+| Live nftables enforces port/protocol/destination (TCP, UDP, ICMP) | `dataplane.sh` |
+| First nftables apply on a fresh host (`destroy table`) | `dataplane.sh`, `internal/peer/peer_test.go` |
+| Changing a rule re-applies nft for active peers (ports/protocols change, no reconnect) | `dataplane.sh`, `internal/api/hardening_test.go` |
+| Live full tunnel: default route through the tunnel, route to the endpoint kept, nft for all IPv4 destinations | `dataplane.sh`, `internal/peer/peer_test.go` |
+| IPv6 split into `table ip6 bastio` (set `ipv6_addr`, `ip6 saddr`) | `internal/peer/peer_test.go`, `dataplane.sh` |
+| Peer IPv6 derived from the IPv4 lease, carried in `peer_add.AllowedIPs` | `gateway.sh`, `dataplane.sh` |
+| Full tunnel: IPv6 traffic through the tunnel is blocked by the ip6 table on disallowed ports | `dataplane.sh` |
+| Real disconnect removes the peer + nft rule + lease | `dataplane.sh` |
+| Client DNS goes through `resolvectl` only when systemd-resolved is in the same netns; different netns/no resolved/undetermined → skipped + stderr warning + hint, connect still OK; teardown does not revert when it was skipped. Confirmed manually in a real `ip netns`: the host's `resolvectl status` is unchanged | unit `internal/tunnel/dns_netns_test.go` (fake runner, simulated netns) |
+| Admin UI: CSP/nosniff/X-Frame-Options/Referrer-Policy, missing asset → 404, `verification_uri` only http(s) | `main.sh` (curl -I + grep source) + unit `internal/api/ui_test.go` |
+| Installer (`scripts/install.sh`): rerun keeps DSN/`POSTGRES_PASSWORD`/OIDC secret, inherited `BASTIO_DEV_MODE` dropped, dev mode needs `--dev`+confirmation, weak secret/`DevAdminJWTSecret` rejected, Docker compose has `/data` + `BASTIO_EMBEDDED_DATAPLANE=0` + `127.0.0.1` bind, nginx `/readyz` really proxies, tarball symlink rejected, `--mode=bogus`, binary needs external DB/Redis and migrates with the service env | `make test-install` (73 assertions, sandbox, stub docker/systemctl/curl/bastiod) |
+| `BASTIO_EMBEDDED_DATAPLANE=0`: on by default, turned off via env, still runs `ValidateProduction`; embedded plan rejected with `503 no_gateway` | unit `internal/config/embedded_test.go`, `internal/api/embedded_test.go` |
+| Firewall rendered per rule (priority descending, deny before allow when equal, no flat merging): ssh/web rules do not open ports across each other; deny still takes effect under full tunnel | unit `internal/policy/grants_test.go`, `internal/peer/firewall_grants_test.go`; live `dataplane.sh` (rule A `10.10/24:44443` + rule B `10.30/24:48080` → 48080 to A and 44443 to B are dropped; full tunnel + deny `10.20/16` → that CIDR is dropped, other destinations reachable) |
+| Ruleset always has `iifname "<iface>" drop` (even with 0 clients); `Sync` replaces all clients; `RemoveOwned` skips a stale owner | unit `internal/peer/firewall_grants_test.go`; `dataplane.sh` |
+| Resync on startup: bastiod restart + `nft flush` → live clients are still filtered, WireGuard peers without a row are removed, a second client connecting after the restart does not remove the first client's rules | `dataplane.sh` (section "restart resync") + unit `internal/api/maintenance_test.go` (`SyncEmbedded`) |
+| `GET /gateway/state`: peers + per-rule policy of exactly that gateway, wrong/missing token → 401, gateways do not see each other's peers | `gateway.sh` + unit `maintenance_test.go`; agent `desiredState`/`applyState` in `cmd/bastiogw/main_test.go` |
+| `firewall_apply` payload `{ip, public_key, grants, denies, v:2}`; agent rejects a missing `v` | `gateway.sh` + unit `cmd/bastiogw/main_test.go` (`TestFirewallPayloadVersionRequired`) |
+| Rule with `protocols:["any"]` or `dns` containing a newline gets `400 invalid_rule` (create + PUT); protocol lowercased on save | `main.sh` + unit `internal/policy/grants_test.go`, `internal/api/maintenance_test.go` |
+| A deny with only ports is not deny-all; at equal priority deny wins | unit `internal/policy/grants_test.go` |
+| Peer/lease lifecycle: two parallel `POST /sessions` with the same token+key → one 200 + one 409, one row, one lease; another session using an existing key → `409 public_key_in_use` without touching the old peer; `redis DEL` of a live peer's lease → the next connect does not 500, gets a different IP, the lease is repaired for the row owner | `main.sh` (section "peer lifecycle") + unit `internal/api/lifecycle_test.go` |
+| Cleanup order: tear down data plane → delete row → release lease by owner; a teardown failure keeps row+lease; a second release does nothing; `firewall_remove` carries the owner key | unit `internal/api/lifecycle_test.go`, `internal/peer/ipam_owner_test.go` |
+| Reaper with two replicas: each peer cleaned up/released exactly once; a failed cleanup keeps the row; `(public_key, gateway)` unique, `DeletePeers` by session | PG test `internal/store/reaper_pg_test.go` (needs `BASTIO_TEST_PG_URL`, see below) + `ha.sh` (two replicas, lease released) |
+| Maintenance: the lease of a live peer is recreated automatically (Redis lost), time windows opening/closing are applied periodically, push only when the digest changes | `ha.sh`, unit `internal/api/maintenance_test.go` (`TestPeriodicReconcileAppliesTimeWindow`, `TestReconcileEnqueuesOnlyChangedGatewayPeers`) |
+| Changing members/renaming/deleting a group, disabling/enabling a user, and login re-apply the firewall; renaming/deleting a group referenced by a rule → `409 group_in_use`; the (user) `policy_version` changes when membership changes | `gateway.sh` (a peer via a gateway gets an empty `firewall_apply` when removed from the group) + unit `maintenance_test.go` (`TestGroupMutationsReconcile`, `TestStreamVersionChangesOnMembership`) |
+| Gateway queue: dead letter (`nack`) after 5 attempts, later commands are still delivered, no longer in `/gateway/commands`; a later command for the same target is held back when an earlier one fails | `gateway.sh` + unit `cmd/bastiogw/main_test.go` (`TestPoisonCommandsDoNotWedgeQueue`, `TestNackAttemptsReportsRealTally`; real attempts = 5 and validated 1..1000 in `gateway.sh`, `TestNackRecordsReportedAttempts`, `TestPlanBatchHoldsLaterCommandsForFailedTarget`) + PG test `gateway_pg_test.go` |
+| Bootstrap token cannot take over an online gateway (409); admin arm → rebind with the same public key; a different key is still 409; single use; stale → rebind without admin | `gateway.sh` + PG test `internal/store/gateway_pg_test.go` |
+| `/gateway/register` validates interface/endpoint/public_key/name | `gateway.sh` + unit `maintenance_test.go` |
+| Auth: refresh extends the session (capped by the family), unknown token ≠ reuse, reuse calls the peer cleanup hook, `Revoke` ignores a rotated access token, a disabled user cannot log in/refresh, internal errors are not exposed to the client | unit `internal/auth/lifecycle_test.go`, `internal/api/lifecycle_test.go` |
+| Admin: removed from `bastio-admins` → old JWT gets `403 admin_forbidden`; a local group with the same name as the admin group is rejected; `UpsertUser` does not turn a local group into idp | unit `internal/api/lifecycle_test.go`; PG test `internal/auth/pg_test.go` |
+| Production config: OIDC issuer/endpoint must be https (escape hatch `BASTIO_OIDC_ALLOW_INSECURE_ISSUER` only for non-public hosts), bootstrap token ≥32 characters, `BASTIO_ADMIN_TTL` ≤ 12h | unit `internal/config/config_test.go` |
+| Rate limit behind a proxy: `BASTIO_TRUSTED_PROXIES`, X-Forwarded-For trusted only from a trusted proxy, IPv6 /64, `/gateway/register` + `/logout` are scoped; two clients behind the same proxy are counted separately, the second replica shares the Redis counter | unit `internal/api/ratelimit_test.go`, `ha.sh` |
+| `POST /logout` with a refresh token (CLI) still cleans up the session's peers (previously only an access token could find the session) | unit `internal/api/lifecycle_test.go` (`TestLogoutWithRefreshTokenStillCleansPeers`), `internal/auth/lifecycle_test.go` (`TestSessionForToken`) |
+| A disabled user cannot complete a new device login (`403 user_disabled`, no session created); the connect-time check is kept as defense in depth | `main.sh` + unit `internal/auth/lifecycle_test.go`, `hardening_test.go` |
+| Guest boots with KVM, kernel/cpu differ from the host, WireGuard crypto in the guest | `vm/dataplane-vm.sh` |
+| nftables enforces in the guest kernel (TCP/UDP/ICMP, policy change, IPv6, counters) using the ruleset generated by the production renderer (`e2e/dataplane/fwrender` baked into the initramfs, no longer hand-copied); restart with an "empty client list" still drops the VPN interface | `vm/dataplane-vm.sh` |
+
+## Tests that need PostgreSQL (gated)
+
+Some regression tests need a real Postgres (advisory locks, `DELETE ... RETURNING`, unique index) and
+are skipped when `BASTIO_TEST_PG_URL` is not set, so `go test ./...` stays hermetic. Each test creates a
+temporary database `bastio_test_<ns>` and then `DROP`s it, and it does not touch `bastio`/`bastio_e2e`:
+
+```bash
+BASTIO_TEST_PG_URL='postgres://bastio:bastio@localhost:5432/postgres?sslmode=disable' \
+  go test -count=1 ./internal/store ./internal/auth
+```
+
+CI has a `go-pg` job (service `postgres:16` + healthcheck, `.github/workflows/ci.yml`) that runs
+`scripts/test-pg.sh`: it sets `BASTIO_TEST_PG_REQUIRED=1` (missing `BASTIO_TEST_PG_URL` → the test FAILs instead of
+skipping; `TestPGGate` in both packages locks this behavior), `go test -race -count=1 -v ./internal/store ./internal/auth`,
+then fails if there is any `--- SKIP`. Migrations are run by the tests themselves (`store.Migrate` on the temporary DB); Redis is not needed
+(miniredis). To run the same thing locally: `BASTIO_TEST_PG_URL='postgres://bastio:bastio@localhost:5432/bastio_citest?sslmode=disable' bash scripts/test-pg.sh`
+(create `bastio_citest` first, drop it afterwards).
+
+## Not covered (needs a special environment)
+
+- A VM with a disk / full distro install, nested virtualization: the guest of
+  `vm/dataplane-vm.sh` runs an initramfs in RAM and only tests the data plane; the control
+  plane, Windows/macOS clients and nested virt are not part of the VM test.
+- Windows/macOS client runtime (experimental): can only be cross-compiled on Linux CI;
+  DPAPI, Keychain, wireguard-go/wintun, `netsh`/`networksetup` need to run on the
+  corresponding machine. Unit tests only cover the command builders (`internal/tunnel/hardening_test.go`:
+  Windows full tunnel IPv6 route, `RenderWG`, macOS teardown, gateway parser) and the quoting of
+  `security -i` (`internal/keychain`).
+- Restoring the full tunnel default route with a hostname endpoint in a netns:
+  `TestRestoreDefaultWithHostnameEndpoint` runs with a fake `ip`; there is no
+  `e2e/dataplane.sh` assertion yet (it needs an `/etc/hosts` entry in the netns).
+- Installer running real Docker / real nginx: `make test-install` uses a stub `docker`;
+  nginx `/readyz` (both `deploy/ha-nginx.conf` and the nginx generated by the installer) is only checked statically
+  (`proxy_pass`, no `return 200`); no real replica was stopped to see `/readyz` ≠ 200 through nginx.
+  There is no test yet that runs `bastiod` with `BASTIO_EMBEDDED_DATAPLANE=0` end-to-end (only unit + dry check).
+- Rate limit through real nginx: `ha.sh` simulates the proxy with `X-Forwarded-For` from a trusted loopback; the nginx
+  config (`X-Forwarded-For $remote_addr`) is only checked statically, there is no nginx container in E2E yet.
+- Dead letter in the admin UI: the API returns `FailedCommands`, but the Gateways page does not show that column yet.
+- bastiogw resync on real WireGuard: `gateway.sh` runs the agent with `BASTIO_GW_DRY_RUN=1` (FakeManager + noop firewall);
+  real firewall/peer resync is covered for embedded (`dataplane.sh`) and for the renderer in the guest kernel
+  (`vm/dataplane-vm.sh`), but there is no scenario that restarts a real `bastiogw` yet.
+- Real Keycloak: E2E uses `fakeidp`, the mock IdP, by design.
+- Forwarding/route/SNAT on the gateway host: `bastiogw` only renders the nftables firewall;
+  E2E runs the gateway with `BASTIO_GW_DRY_RUN=1`, so it does not prove `ip_forward`, return
+  routes or masquerade; those belong to the gateway machine's configuration.
+- Data plane for multiple profiles at once: there is no script yet that sets up multiple real
+  WireGuard tunnels in a netns/VM for one session; profiles are verified at the
+  control plane level (API + peer/lease + gateway commands), and the single data plane is in
+  `dataplane.sh` and `vm/dataplane-vm.sh`.

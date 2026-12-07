@@ -1,0 +1,512 @@
+#!/usr/bin/env bash
+# Multi-gateway path: registration, region preference, round-robin,
+# destination-aware session profiles, command delivery + ack, and fallback
+# to the embedded gateway.
+set -euo pipefail
+E2E_NAME=gateway
+source "$(dirname "$0")/lib.sh"
+trap e2e_teardown EXIT
+
+# All state below is on the E2E DB/Redis index/ports from lib.sh. Never use the
+# dev database or flush the shared Redis instance.
+e2e_redis() {
+  if [ "${BASTIO_E2E_EXTERNAL:-0}" = "1" ] && command -v redis-cli >/dev/null 2>&1; then
+    local addr="${BASTIO_REDIS_ADDR:-localhost:6379}" host port
+    host="${addr%:*}"; port="${addr##*:}"
+    redis-cli -h "$host" -p "$port" -n "${BASTIO_REDIS_DB:-2}" "$@"
+  else
+    docker compose -f "$COMPOSE" exec -T redis redis-cli -n "${BASTIO_REDIS_DB:-2}" "$@"
+  fi
+}
+
+# Registration validation is a client error; accept the two common codes.
+e2e_bad_request() { [ "$1" = 400 ] || [ "$1" = 422 ]; }
+
+# e2e_assert_profiles <sessions.json> — verify the destination-aware profile
+# set returned by POST /sessions (3 gateways with disjoint CIDRs + embedded).
+e2e_assert_profiles() {
+  python3 - "$1" <<'PY'
+import json, sys
+d = json.load(open(sys.argv[1]))
+ps = d.get("profiles")
+assert isinstance(ps, list) and len(ps) == 4, "expected 4 profiles, got %r" % (ps,)
+expected = {
+    "dev.example.com:51820": ("dev-gw", "10.29.0.0/16"),
+    "prod1.example.com:51820": ("prod-gw-1", "10.57.0.0/16"),
+    "prod2.example.com:51820": ("prod-gw-2", "10.67.0.0/16"),
+    "bastio.example.com:51820": ("embedded", "10.77.0.0/16"),
+}
+by_ep = {p["endpoint"]: p for p in ps}
+assert set(by_ep) == set(expected), "endpoints = %r" % sorted(by_ep)
+for i, p in enumerate(ps):
+    assert p["index"] == i, "profile index = %r" % p.get("index")
+    assert p["server_public_key"] and p["interface"] and p["mtu"] > 0
+    assert p["assigned_ip"].endswith("/32"), p["assigned_ip"]
+    assert p["assigned_ipv6"].endswith("/128"), p["assigned_ipv6"]
+for ep, (name, cidr) in expected.items():
+    p = by_ep[ep]
+    assert p["gateway_name"] == name, (ep, p["gateway_name"])
+    assert cidr in p["allowed_ips"], (ep, p["allowed_ips"])
+    for other_ep, (_, other_cidr) in expected.items():
+        if other_ep != ep:
+            assert other_cidr not in p["allowed_ips"], (ep, other_cidr, p["allowed_ips"])
+    if name == "embedded":
+        assert p["gateway_id"] == "", p["gateway_id"]
+    else:
+        assert p["gateway_id"], p["gateway_id"]
+p0 = ps[0]
+for key in ("endpoint", "interface", "server_public_key", "assigned_ip",
+            "assigned_ipv6", "allowed_ips", "dns", "mtu"):
+    assert d.get(key) == p0.get(key), (key, d.get(key), p0.get(key))
+PY
+}
+
+e2e_assert_full_tunnel_profile() {
+  python3 -c 'import json,sys; d=json.load(open(sys.argv[1])); ps=d["profiles"]; assert len(ps)==1; assert "0.0.0.0/0" in ps[0]["allowed_ips"]' "$1"
+}
+
+e2e_log "build + services"
+pkill -f "$E2E_BIN/(bastiod|fakeidp|bastiogw)" 2>/dev/null || true
+e2e_build
+# Keep identity token files on purpose: after the DB truncate they are stale,
+# so registration exercises the bootstrap fallback/recovery path.
+e2e_services_up
+
+e2e_start_fakeidp
+
+export BASTIO_OIDC_ISSUER=http://localhost:8089/realms/bastio
+export BASTIO_DEV_MODE=1
+export BASTIO_GATEWAY_BOOTSTRAP_TOKEN=gw-bootstrap
+export BASTIO_GATEWAY_REGION=ap
+export BASTIO_DATABASE_URL="${BASTIO_DATABASE_URL:-postgres://bastio:bastio@localhost:5432/$E2E_DB_NAME?sslmode=disable}"
+export BASTIO_REDIS_ADDR="${BASTIO_REDIS_ADDR:-localhost:6379}"
+export BASTIO_REDIS_DB="${BASTIO_REDIS_DB:-$E2E_REDIS_DB}"
+export BASTIO_SERVER_ADDR="${BASTIO_SERVER_ADDR:-:18081}"
+export XDG_CONFIG_HOME="$E2E_BIN/config"
+export BASTIO_API_URL="http://localhost:${BASTIO_SERVER_ADDR##*:}"
+
+"$E2E_BIN/bastiod" >"$E2E_BIN/bastiod.log" 2>&1 & BASTIO_PID=$!
+e2e_wait_http "$BASTIO_API_URL/healthz"
+e2e_truncate
+e2e_admin_token_forget
+
+e2e_log "register three gateway agents (two in region ap, one in us)"
+# All three are healthy here; the full-tunnel rule below uses Select so region
+# preference and round-robin stay observable before the destination phase.
+for spec in \
+  "sg-1|ap|sg1.example.com:51820|10.43.0.0/24|10.10.0.0/16" \
+  "sg-2|ap|sg2.example.com:51820|10.44.0.0/24|10.10.0.0/16" \
+  "us-1|us|us1.example.com:51820|10.45.0.0/24|10.10.0.0/16"; do
+  IFS='|' read -r name region endpoint subnet destinations <<<"$spec"
+  BASTIO_GW_CONTROL_URL="$BASTIO_API_URL" \
+  BASTIO_GW_TOKEN=gw-bootstrap \
+  BASTIO_GW_NAME="$name" BASTIO_GW_REGION="$region" \
+  BASTIO_GW_ENDPOINT="$endpoint" BASTIO_GW_SUBNET="$subnet" \
+  BASTIO_GW_DESTINATIONS="$destinations" \
+  BASTIO_GW_DRY_RUN=1 BASTIO_GW_KEY_FILE="$E2E_BIN/$name.key" \
+  BASTIO_GW_TOKEN_FILE="$E2E_BIN/$name.token" \
+    "$E2E_BIN/bastiogw" >"$E2E_BIN/$name.log" 2>&1 &
+  case "$name" in
+    sg-1) GW1_PID=$! ;;
+    sg-2) GW2_PID=$! ;;
+    us-1) GW3_PID=$! ;;
+  esac
+done
+sleep 3
+
+GWS=$(curl -fsS -H "Authorization: Bearer $(e2e_admin_token)" "$BASTIO_API_URL/admin/gateways")
+GWCOUNT=$(e2e_sql "SELECT count(*) FROM gateways;")
+printf 'gateway count: [%s]\n' "$GWCOUNT"
+e2e_assert "three gateways registered" test "$GWCOUNT" = 3
+e2e_assert "region ap listed" e2e_contains "$GWS" '"Region":"ap"'
+e2e_assert "region us listed" e2e_contains "$GWS" '"Region":"us"'
+e2e_assert "agents online" e2e_contains "$GWS" '"Status":"online"'
+e2e_assert "destination CIDRs stored in DB" e2e_contains \
+  "$(e2e_sql "SELECT destinations::text FROM gateways WHERE name='sg-1';")" '10.10.0.0/16'
+e2e_assert "destination CIDRs exposed by admin API" e2e_contains "$GWS" '10.10.0.0/16'
+
+e2e_log "invalid destination CIDR is rejected at registration"
+BAD_KEY=$(openssl rand 32 | base64 -w0)
+BAD_CODE=$(curl -s -o "$E2E_BIN/badgw.out" -w '%{http_code}' -X POST \
+  -H "Authorization: Bearer gw-bootstrap" -H 'Content-Type: application/json' \
+  -d "{\"name\":\"bad-gw\",\"region\":\"ap\",\"endpoint\":\"bad.example.com:51820\",\"subnet\":\"10.99.0.0/24\",\"interface\":\"wg0\",\"public_key\":\"$BAD_KEY\",\"destinations\":[\"not-a-cidr\"]}" \
+  "$BASTIO_API_URL/gateway/register")
+printf 'invalid CIDR registration HTTP status: [%s]\n' "$BAD_CODE"
+e2e_assert "invalid destination CIDR rejected" e2e_bad_request "$BAD_CODE"
+e2e_assert "no gateway row created for invalid CIDR" \
+  test "$(e2e_sql "SELECT count(*) FROM gateways WHERE name='bad-gw';")" = 0
+
+e2e_log "malformed and overlapping gateway subnets are rejected"
+for spec in 'not-a-cidr|bad-subnet-gw|invalid_request' \
+            '10.42.0.0/24|server-subnet-gw|subnet_overlap' \
+            '10.43.0.0/25|overlap-gw|subnet_overlap'; do
+  IFS='|' read -r subnet gwname want <<<"$spec"
+  CODE=$(curl -s -o "$E2E_BIN/subnetgw.out" -w '%{http_code}' -X POST \
+    -H "Authorization: Bearer gw-bootstrap" -H 'Content-Type: application/json' \
+    -d "{\"name\":\"$gwname\",\"endpoint\":\"bad.example.com:51820\",\"subnet\":\"$subnet\",\"interface\":\"wg0\",\"public_key\":\"$BAD_KEY\"}" \
+    "$BASTIO_API_URL/gateway/register")
+  printf '%s registration HTTP status: [%s]\n' "$gwname" "$CODE"
+  e2e_assert "$gwname rejected with $want" e2e_contains "$(cat "$E2E_BIN/subnetgw.out")" "$want"
+  e2e_assert "no gateway row created for $gwname" \
+    test "$(e2e_sql "SELECT count(*) FROM gateways WHERE name='$gwname';")" = 0
+done
+
+e2e_log "admin offline is not overwritten by heartbeat"
+e2e_sql "UPDATE gateways SET status='offline' WHERE name='sg-1';" >/dev/null
+sleep 3
+OFFLINE_STATUS=$(e2e_sql "SELECT status FROM gateways WHERE name='sg-1';")
+e2e_assert "offline status survives heartbeat" test "$OFFLINE_STATUS" = offline
+e2e_sql "UPDATE gateways SET status='online' WHERE name='sg-1';" >/dev/null
+
+e2e_log "policy + SSO"
+# Full tunnel keeps the legacy one-gateway-per-session path (Selector.Select),
+# so region preference + round-robin stay observable. Split tunnel instead
+# gives one profile per healthy gateway (see the destination phase below).
+cat >"$E2E_BIN/rule.json" <<'JSON'
+{"name":"e2e-gw","priority":10,"effect":"allow","subjects":{"groups":["engineering"]},"destinations":["10.10.0.0/16"],"ports":[443],"protocols":["tcp"],"dns":"10.43.0.1","full_tunnel":true}
+JSON
+curl -fsS -X POST -H "Authorization: Bearer $(e2e_admin_token)" -H 'Content-Type: application/json' \
+  -d @"$E2E_BIN/rule.json" "$BASTIO_API_URL/admin/rules" >/dev/null
+e2e_login
+
+e2e_log "region preference + round-robin"
+C1="$("$E2E_BIN/bastio" connect --dry-run)"
+printf '%s\n' "$C1"
+e2e_assert "first connect uses sg-1 (preferred region)" e2e_contains "$C1" 'sg1.example.com:51820'
+e2e_assert "subnet comes from sg-1" e2e_contains "$C1" '10.43.0.'
+# A fresh login + disconnect is required between sessions: the client now
+# refuses to open a second session while it still has a peer recorded.
+"$E2E_BIN/bastio" disconnect >/dev/null
+e2e_login
+C2="$("$E2E_BIN/bastio" connect --dry-run)"
+printf '%s\n' "$C2"
+e2e_assert "second connect uses sg-2 (round-robin)" e2e_contains "$C2" 'sg2.example.com:51820'
+e2e_assert "subnet comes from sg-2" e2e_contains "$C2" '10.44.0.'
+
+e2e_log "control-plane commands delivered and acked"
+sleep 3
+e2e_assert "peer_add enqueued" test "$(e2e_sql "SELECT count(*) FROM gateway_commands WHERE kind='peer_add';")" -ge 2
+e2e_assert "firewall_apply enqueued" test "$(e2e_sql "SELECT count(*) FROM gateway_commands WHERE kind='firewall_apply';")" -ge 2
+FW_PAYLOAD=$(e2e_sql "SELECT payload::text FROM gateway_commands WHERE kind='firewall_apply' LIMIT 1;")
+e2e_assert "port/protocol restrictions reach the gateway" python3 -c \
+  'import json,sys; p=json.loads(sys.stdin.read()); g=p["grants"]; assert p["v"]==2 and p["public_key"] and len(g)==1 and g[0]["ports"]==[443] and g[0]["protocols"]==["tcp"] and "destinations" not in p' \
+  <<<"$FW_PAYLOAD"
+GW_PEER_PAYLOAD=$(e2e_sql "SELECT payload::text FROM gateway_commands WHERE kind='peer_add' ORDER BY id DESC LIMIT 1;")
+e2e_assert "peer_add also allows the derived IPv6 address" python3 -c \
+  'import json,sys; p=json.loads(sys.stdin.read()); assert any(x.startswith("fd00:") and x.endswith("/128") for x in p.get("allowed_ips", []))' \
+  <<<"$GW_PEER_PAYLOAD"
+e2e_assert "commands acked" test "$(e2e_sql "SELECT count(*) FROM gateway_commands WHERE delivered_at IS NOT NULL;")" -ge 4
+e2e_assert "peer bound to a remote gateway" test "$(e2e_sql "SELECT count(*) FROM peers WHERE gateway_id IS NOT NULL;")" -ge 1
+
+e2e_log "rule change re-applies the firewall for an active remote peer"
+# The sg-2 session is still connected. Replacing its rule must enqueue a
+# fresh firewall_apply for that gateway, not wait for the client to reconnect.
+FW_BEFORE=$(e2e_sql "SELECT count(*) FROM gateway_commands WHERE kind='firewall_apply';")
+GW_RULE_ID=$(e2e_sql "SELECT id::text FROM rules WHERE name='e2e-gw';")
+curl -fsS -X DELETE -H "Authorization: Bearer $(e2e_admin_token)" \
+  "$BASTIO_API_URL/admin/rules/$GW_RULE_ID" >/dev/null
+cat >"$E2E_BIN/rule2.json" <<'JSON'
+{"name":"e2e-gw-changed","priority":10,"effect":"allow","subjects":{"groups":["engineering"]},"destinations":["10.10.0.0/16"],"ports":[44443],"protocols":["tcp"],"dns":"10.43.0.1","full_tunnel":true}
+JSON
+curl -fsS -X POST -H "Authorization: Bearer $(e2e_admin_token)" -H 'Content-Type: application/json' \
+  -d @"$E2E_BIN/rule2.json" "$BASTIO_API_URL/admin/rules" >/dev/null
+FW_AFTER=$(e2e_sql "SELECT count(*) FROM gateway_commands WHERE kind='firewall_apply';")
+e2e_assert "rule change enqueues firewall_apply for the live peer" test "$FW_AFTER" -gt "$FW_BEFORE"
+NEW_FW_PAYLOAD=$(e2e_sql "SELECT payload::text FROM gateway_commands WHERE kind='firewall_apply' ORDER BY id DESC LIMIT 1;")
+e2e_assert "re-applied payload carries the new ports" python3 -c \
+  'import json,sys; p=json.loads(sys.stdin.read()); g=p["grants"]; assert len(g)==1 and g[0]["ports"]==[44443] and g[0]["protocols"]==["tcp"]' \
+  <<<"$NEW_FW_PAYLOAD"
+
+e2e_log "GET /gateway/state: desired peers + per-rule firewall for a resync"
+GW2_TOKEN=$(tr -d '\n' <"$E2E_BIN/sg-2.token")
+GW1_TOKEN=$(tr -d '\n' <"$E2E_BIN/sg-1.token")
+STATE2=$(curl -fsS -H "Authorization: Bearer $GW2_TOKEN" "$BASTIO_API_URL/gateway/state")
+e2e_assert "state lists the live peer with its derived IPv6 AllowedIP" python3 -c \
+  'import json,sys; d=json.loads(sys.stdin.read()); p=d["peers"]; assert len(p)==1 and p[0]["public_key"] and p[0]["assigned_ip"].startswith("10.44.") and any(x.startswith("fd00:") for x in p[0]["allowed_ips"])' \
+  <<<"$STATE2"
+e2e_assert "state carries the CURRENT per-rule firewall (new ports, owner key)" python3 -c \
+  'import json,sys; d=json.loads(sys.stdin.read()); f=d["firewall"]; assert len(f)==1 and f[0]["v"]==2 and f[0]["ip"]==d["peers"][0]["assigned_ip"] and f[0]["public_key"]==d["peers"][0]["public_key"] and f[0]["grants"][0]["ports"]==[44443]' \
+  <<<"$STATE2"
+STATE1=$(curl -fsS -H "Authorization: Bearer $GW1_TOKEN" "$BASTIO_API_URL/gateway/state")
+e2e_assert "a gateway never sees another gateway's peers" python3 -c \
+  'import json,sys; d=json.loads(sys.stdin.read()); assert d["peers"]==[] and d["firewall"]==[]' <<<"$STATE1"
+e2e_assert "state with a bad token is 401" \
+  test "$(curl -s -o /dev/null -w '%{http_code}' -H 'Authorization: Bearer nope' "$BASTIO_API_URL/gateway/state")" = 401
+e2e_assert "state without a token is 401" \
+  test "$(curl -s -o /dev/null -w '%{http_code}' "$BASTIO_API_URL/gateway/state")" = 401
+
+e2e_log "gateway deletion is refused while peers are bound"
+GW2_ID=$(e2e_sql "SELECT id::text FROM gateways WHERE name='sg-2';")
+DEL_CODE=$(curl -s -o "$E2E_BIN/delgw.out" -w '%{http_code}' -X DELETE \
+  -H "Authorization: Bearer $(e2e_admin_token)" "$BASTIO_API_URL/admin/gateways/$GW2_ID")
+e2e_assert "gateway with peers cannot be deleted" test "$DEL_CODE" = 409
+
+e2e_log "a gateway cannot ack another gateway's commands"
+CMD_ID=$(e2e_sql "WITH ins AS (INSERT INTO gateway_commands (gateway_id, kind, payload) VALUES ('$GW2_ID'::uuid, 'peer_unmute', '{}'::jsonb) RETURNING id) SELECT id FROM ins;")
+GW1_TOKEN=$(tr -d '\n' <"$E2E_BIN/sg-1.token")
+curl -fsS -X POST -H "Authorization: Bearer $GW1_TOKEN" -H 'Content-Type: application/json' \
+  -d "{\"ids\":[$CMD_ID]}" "$BASTIO_API_URL/gateway/commands/ack" >/dev/null
+sleep 3
+e2e_assert "failed/cross-gateway command was not acked" \
+  test "$(e2e_sql "SELECT count(*) FROM gateway_commands WHERE id=$CMD_ID AND delivered_at IS NULL;")" = 1
+
+e2e_log "disconnect enqueues peer_remove"
+"$E2E_BIN/bastio" disconnect >/dev/null
+sleep 1
+e2e_assert "peer_remove enqueued" test "$(e2e_sql "SELECT count(*) FROM gateway_commands WHERE kind='peer_remove';")" -ge 1
+
+e2e_log "poison commands are dead-lettered and never wedge the queue"
+# Three commands the agent can never apply, then one valid command behind them.
+# The agent gives up after five attempts, nacks them (failed_at), and keeps
+# delivering later commands.
+POISON_IDS=""
+for n in 1 2 3; do
+  POISON_IDS="$POISON_IDS $(e2e_sql "WITH ins AS (INSERT INTO gateway_commands (gateway_id, kind, payload) VALUES ('$GW2_ID'::uuid, 'bogus_kind_$n', '{}'::jsonb) RETURNING id) SELECT id FROM ins;")"
+done
+VALID_ID=$(e2e_sql "WITH ins AS (INSERT INTO gateway_commands (gateway_id, kind, payload) VALUES ('$GW2_ID'::uuid, 'firewall_remove', '{\"ip\":\"10.44.0.250\"}'::jsonb) RETURNING id) SELECT id FROM ins;")
+for _ in $(seq 1 40); do
+  DEAD=$(e2e_sql "SELECT count(*) FROM gateway_commands WHERE gateway_id='$GW2_ID' AND failed_at IS NOT NULL AND kind LIKE 'bogus_kind_%';")
+  [ "$DEAD" = 3 ] && break
+  sleep 1
+done
+e2e_assert "all three poison commands were dead-lettered" test "$DEAD" = 3
+e2e_assert "dead letters record the real attempt count (5), not 1" \
+  test "$(e2e_sql "SELECT count(*) FROM gateway_commands WHERE gateway_id='$GW2_ID' AND kind LIKE 'bogus_kind_%' AND attempts=5;")" = 3
+e2e_assert "the valid command behind them was delivered" \
+  test "$(e2e_sql "SELECT count(*) FROM gateway_commands WHERE id=$VALID_ID AND delivered_at IS NOT NULL;")" = 1
+GW2_TOKEN=$(tr -d '\n' <"$E2E_BIN/sg-2.token")
+POLL=$(curl -fsS -H "Authorization: Bearer $GW2_TOKEN" "$BASTIO_API_URL/gateway/commands?since=0")
+e2e_assert "dead letters are no longer offered to the agent" bash -c \
+  "! printf '%s' '$POLL' | grep -q bogus_kind"
+e2e_assert "the admin API reports the dead-letter count" e2e_contains \
+  "$(curl -fsS -H "Authorization: Bearer $(e2e_admin_token)" "$BASTIO_API_URL/admin/gateways")" '"FailedCommands":'
+
+FC_URL="$BASTIO_API_URL/admin/gateways/$GW2_ID/failed-commands"
+FC_JSON=$(curl -fsS -H "Authorization: Bearer $(e2e_admin_token)" "$FC_URL?limit=2")
+e2e_assert "failed-commands lists dead letters (page of 2, has_more)" bash -c \
+  "printf '%s' '$FC_JSON' | python3 -c 'import json,sys; d=json.load(sys.stdin); c=d[\"commands\"]; assert len(c)==2 and d[\"has_more\"] and d[\"next_before\"]==c[-1][\"id\"]; assert all(x[\"kind\"].startswith(\"bogus_kind_\") and x[\"failed_at\"] and x[\"created_at\"] and x[\"last_error\"] and \"payload\" not in x for x in c)'"
+FC_NEXT=$(printf '%s' "$FC_JSON" | e2e_json_field next_before)
+FC_PAGE2=$(curl -fsS -H "Authorization: Bearer $(e2e_admin_token)" "$FC_URL?limit=2&before=$FC_NEXT")
+e2e_assert "failed-commands keyset page 2 returns the remaining dead letter" bash -c \
+  "printf '%s' '$FC_PAGE2' | python3 -c 'import json,sys; d=json.load(sys.stdin); assert len(d[\"commands\"])>=1 and all(x[\"id\"]<$FC_NEXT for x in d[\"commands\"])'"
+e2e_assert "failed-commands API reports attempts=5 (the UI Tries column)" bash -c \
+  "printf '%s' '$FC_JSON' | python3 -c 'import json,sys; c=json.load(sys.stdin)[\"commands\"]; assert c and all(x[\"attempts\"]==5 for x in c)'"
+# nack validates the attempt count and stays bound to the authenticated gateway.
+NACK_URL="$BASTIO_API_URL/gateway/commands/nack"
+e2e_assert "nack rejects an out-of-range attempts value (400)" \
+  test "$(curl -s -o /dev/null -w '%{http_code}' -X POST -H "Authorization: Bearer $GW2_TOKEN" -H 'Content-Type: application/json' -d '{"ids":[1],"attempts":1001}' "$NACK_URL")" = 400
+e2e_assert "nack rejects a negative attempts value (400)" \
+  test "$(curl -s -o /dev/null -w '%{http_code}' -X POST -H "Authorization: Bearer $GW2_TOKEN" -H 'Content-Type: application/json' -d '{"ids":[1],"attempts":-1}' "$NACK_URL")" = 400
+e2e_assert "failed-commands needs an admin JWT (401 without)" \
+  test "$(curl -s -o /dev/null -w '%{http_code}' "$FC_URL")" = 401
+e2e_assert "failed-commands rejects a malformed gateway id (400)" \
+  test "$(curl -s -o /dev/null -w '%{http_code}' -H "Authorization: Bearer $(e2e_admin_token)" "$BASTIO_API_URL/admin/gateways/nope/failed-commands")" = 400
+e2e_assert "failed-commands is read-only (POST not accepted)" \
+  test "$(curl -s -o /dev/null -w '%{http_code}' -X POST -H "Authorization: Bearer $(e2e_admin_token)" "$FC_URL")" != 200
+
+e2e_log "bootstrap token cannot take over a live gateway; an admin can arm a rebind"
+RB_KEY=$(openssl rand 32 | base64 -w0)
+RB_OTHER_KEY=$(openssl rand 32 | base64 -w0)
+rb_register() {
+  curl -s -o "$E2E_BIN/rb.out" -w '%{http_code}' -X POST -H "Authorization: Bearer gw-bootstrap" \
+    -H 'Content-Type: application/json' \
+    -d "{\"name\":\"rb-gw\",\"endpoint\":\"rb.example.com:51820\",\"public_key\":\"$1\",\"subnet\":\"10.49.0.0/24\",\"interface\":\"wg0\"}" \
+    "$BASTIO_API_URL/gateway/register"
+}
+e2e_assert "first registration of rb-gw succeeds" test "$(rb_register "$RB_KEY")" = 200
+RB_TOKEN1=$(e2e_json_field token <"$E2E_BIN/rb.out")
+RB_ID=$(e2e_sql "SELECT id::text FROM gateways WHERE name='rb-gw';")
+e2e_assert "bootstrap re-register of an ONLINE gateway is refused (409)" test "$(rb_register "$RB_KEY")" = 409
+e2e_assert "the stored identity token still works" \
+  test "$(curl -s -o /dev/null -w '%{http_code}' -X POST -H "Authorization: Bearer $RB_TOKEN1" "$BASTIO_API_URL/gateway/heartbeat")" = 200
+e2e_assert "arming a rebind needs an admin (401 without a JWT)" \
+  test "$(curl -s -o /dev/null -w '%{http_code}' -X POST "$BASTIO_API_URL/admin/gateways/$RB_ID/rebind")" = 401
+curl -fsS -X POST -H "Authorization: Bearer $(e2e_admin_token)" "$BASTIO_API_URL/admin/gateways/$RB_ID/rebind" >/dev/null
+e2e_assert "an armed rebind still refuses a different public key (409)" test "$(rb_register "$RB_OTHER_KEY")" = 409
+e2e_assert "an armed rebind with the same public key succeeds" test "$(rb_register "$RB_KEY")" = 200
+RB_TOKEN2=$(e2e_json_field token <"$E2E_BIN/rb.out")
+e2e_assert "the rebind minted a new identity token" test "$RB_TOKEN1" != "$RB_TOKEN2"
+e2e_assert "the old identity token is dead" \
+  test "$(curl -s -o /dev/null -w '%{http_code}' -X POST -H "Authorization: Bearer $RB_TOKEN1" "$BASTIO_API_URL/gateway/heartbeat")" = 401
+e2e_assert "the permission was single use (409 again)" test "$(rb_register "$RB_KEY")" = 409
+e2e_sql "UPDATE gateways SET last_seen = now() - interval '1 hour' WHERE name='rb-gw';" >/dev/null
+e2e_assert "a gateway that went silent may be rebound without an admin" test "$(rb_register "$RB_KEY")" = 200
+curl -fsS -X DELETE -H "Authorization: Bearer $(e2e_admin_token)" "$BASTIO_API_URL/admin/gateways/$RB_ID" >/dev/null
+
+e2e_log "no healthy gateway -> embedded fallback"
+kill "$GW1_PID" "$GW2_PID" "$GW3_PID" 2>/dev/null || true
+e2e_sql "UPDATE gateways SET status = 'offline';" >/dev/null
+e2e_login
+FALLBACK="$("$E2E_BIN/bastio" connect --dry-run)"
+printf '%s\n' "$FALLBACK"
+e2e_assert "embedded endpoint" e2e_contains "$FALLBACK" 'bastio.example.com:51820'
+e2e_assert "embedded subnet" e2e_contains "$FALLBACK" '10.42.0.'
+"$E2E_BIN/bastio" disconnect >/dev/null
+
+e2e_log "destination-aware profiles: three disjoint CIDRs + embedded fallback"
+# Re-register from scratch: destinations are immutable for an existing gateway,
+# and the admin API refuses to delete a gateway that still has peers.
+for sid in $(e2e_session_ids "$BASTIO_API_URL"); do
+  curl -fsS -X POST -H "Authorization: Bearer $(e2e_admin_token)" -H 'Content-Type: application/json' \
+    -d "{\"session_id\":\"$sid\"}" "$BASTIO_API_URL/admin/sessions/revoke" >/dev/null
+done
+for id in $(e2e_sql "SELECT id::text FROM gateways;"); do
+  curl -fsS -X DELETE -H "Authorization: Bearer $(e2e_admin_token)" "$BASTIO_API_URL/admin/gateways/$id" >/dev/null
+done
+for id in $(e2e_sql "SELECT id::text FROM rules;"); do
+  curl -fsS -X DELETE -H "Authorization: Bearer $(e2e_admin_token)" "$BASTIO_API_URL/admin/rules/$id" >/dev/null
+done
+e2e_assert "no peers left before re-registration" test "$(e2e_sql 'SELECT count(*) FROM peers;')" = 0
+e2e_assert "old gateways removed" test "$(e2e_sql 'SELECT count(*) FROM gateways;')" = 0
+
+for spec in \
+  "dev-gw|ap|dev.example.com:51820|10.46.0.0/24|10.29.0.0/16" \
+  "prod-gw-1|ap|prod1.example.com:51820|10.47.0.0/24|10.57.0.0/16" \
+  "prod-gw-2|us|prod2.example.com:51820|10.48.0.0/24|10.67.0.0/16"; do
+  IFS='|' read -r name region endpoint subnet destinations <<<"$spec"
+  BASTIO_GW_CONTROL_URL="$BASTIO_API_URL" \
+  BASTIO_GW_TOKEN=gw-bootstrap \
+  BASTIO_GW_NAME="$name" BASTIO_GW_REGION="$region" \
+  BASTIO_GW_ENDPOINT="$endpoint" BASTIO_GW_SUBNET="$subnet" \
+  BASTIO_GW_DESTINATIONS="$destinations" \
+  BASTIO_GW_DRY_RUN=1 BASTIO_GW_KEY_FILE="$E2E_BIN/$name.key" \
+  BASTIO_GW_TOKEN_FILE="$E2E_BIN/$name.token" \
+    "$E2E_BIN/bastiogw" >"$E2E_BIN/$name.log" 2>&1 &
+  case "$name" in
+    dev-gw) GW1_PID=$! ;;
+    prod-gw-1) GW2_PID=$! ;;
+    prod-gw-2) GW3_PID=$! ;;
+  esac
+done
+sleep 3
+e2e_assert "three disjoint gateways registered" test "$(e2e_sql 'SELECT count(*) FROM gateways;')" = 3
+for spec in "dev-gw|10.29.0.0/16" "prod-gw-1|10.57.0.0/16" "prod-gw-2|10.67.0.0/16"; do
+  IFS='|' read -r name dest <<<"$spec"
+  e2e_assert "$name declares $dest" e2e_contains \
+    "$(e2e_sql "SELECT destinations::text FROM gateways WHERE name='$name';")" "$dest"
+done
+
+cat >"$E2E_BIN/rule-destinations.json" <<'JSON'
+{"name":"e2e-destinations","priority":10,"effect":"allow","subjects":{"groups":["engineering"]},"destinations":["10.29.0.0/16","10.57.0.0/16","10.67.0.0/16","10.77.0.0/16"],"ports":[443],"protocols":["tcp"],"dns":"10.42.0.1","full_tunnel":false}
+JSON
+curl -fsS -X POST -H "Authorization: Bearer $(e2e_admin_token)" -H 'Content-Type: application/json' \
+  -d @"$E2E_BIN/rule-destinations.json" "$BASTIO_API_URL/admin/rules" >/dev/null
+
+# Drive the public API directly so the whole profiles array is available;
+# the CLI text output only describes profile 0.
+TOK_DEST=$(e2e_bastio_access_token "$BASTIO_API_URL" alice)
+KEY_DEST=$(openssl rand 32 | base64 -w0)
+curl -fsS -X POST -H "Authorization: Bearer $TOK_DEST" -H 'Content-Type: application/json' \
+  -d "{\"public_key\":\"$KEY_DEST\"}" "$BASTIO_API_URL/sessions" >"$E2E_BIN/profiles.json"
+e2e_assert "profiles match gateways and covered CIDRs" e2e_assert_profiles "$E2E_BIN/profiles.json"
+
+PROFILE_IPS=$(python3 -c 'import json,sys; d=json.load(open(sys.argv[1])); print(" ".join(p["assigned_ip"].split("/")[0] for p in d["profiles"]))' "$E2E_BIN/profiles.json")
+e2e_assert "one peer per gateway per session" test "$(e2e_sql "SELECT count(*) FROM peers WHERE session_id IS NOT NULL;")" = 4
+e2e_assert "three remote peers" test "$(e2e_sql "SELECT count(*) FROM peers WHERE gateway_id IS NOT NULL;")" = 3
+e2e_assert "one embedded peer" test "$(e2e_sql "SELECT count(*) FROM peers WHERE gateway_id IS NULL;")" = 1
+for ip in $PROFILE_IPS; do
+  e2e_assert "lease $ip held while connected" test "$(e2e_redis EXISTS "iplease:$ip")" = 1
+done
+
+e2e_log "disconnect releases every lease and enqueues cleanup on every gateway"
+curl -fsS -X DELETE -H "Authorization: Bearer $TOK_DEST" "$BASTIO_API_URL/sessions/current" >/dev/null
+sleep 1
+e2e_assert "disconnect removed all peers" test "$(e2e_sql 'SELECT count(*) FROM peers;')" = 0
+for ip in $PROFILE_IPS; do
+  e2e_assert "lease $ip released on disconnect" test "$(e2e_redis EXISTS "iplease:$ip")" = 0
+done
+for gid in $(e2e_sql "SELECT id::text FROM gateways;"); do
+  e2e_assert "peer_remove enqueued for gateway $gid" \
+    test "$(e2e_sql "SELECT count(*) FROM gateway_commands WHERE gateway_id='$gid' AND kind='peer_remove';")" -ge 1
+  e2e_assert "firewall_remove enqueued for gateway $gid" \
+    test "$(e2e_sql "SELECT count(*) FROM gateway_commands WHERE gateway_id='$gid' AND kind='firewall_remove';")" -ge 1
+done
+
+e2e_log "admin revoke releases all leases and commands across gateways"
+TOK_REVOKE=$(e2e_bastio_access_token "$BASTIO_API_URL" alice)
+KEY_REVOKE=$(openssl rand 32 | base64 -w0)
+curl -fsS -X POST -H "Authorization: Bearer $TOK_REVOKE" -H 'Content-Type: application/json' \
+  -d "{\"public_key\":\"$KEY_REVOKE\"}" "$BASTIO_API_URL/sessions" >"$E2E_BIN/profiles-revoke.json"
+python3 -c 'import json,sys; assert len(json.load(open(sys.argv[1]))["profiles"]) == 4' \
+  "$E2E_BIN/profiles-revoke.json"
+REVOKE_IPS=$(python3 -c 'import json,sys; d=json.load(open(sys.argv[1])); print(" ".join(p["assigned_ip"].split("/")[0] for p in d["profiles"]))' "$E2E_BIN/profiles-revoke.json")
+SID_REVOKE=$(e2e_sql "SELECT session_id::text FROM peers LIMIT 1;")
+REMOVE_BEFORE=$(e2e_sql "SELECT count(*) FROM gateway_commands WHERE kind='peer_remove';")
+curl -fsS -X POST -H "Authorization: Bearer $(e2e_admin_token)" -H 'Content-Type: application/json' \
+  -d "{\"session_id\":\"$SID_REVOKE\"}" "$BASTIO_API_URL/admin/sessions/revoke" >/dev/null
+sleep 1
+e2e_assert "admin revoke removed all peers" test "$(e2e_sql 'SELECT count(*) FROM peers;')" = 0
+REMOVE_AFTER=$(e2e_sql "SELECT count(*) FROM gateway_commands WHERE kind='peer_remove';")
+e2e_assert "admin revoke enqueues cleanup on all three gateways" \
+  test "$REMOVE_AFTER" -ge $((REMOVE_BEFORE + 3))
+for ip in $REVOKE_IPS; do
+  e2e_assert "lease $ip released on admin revoke" test "$(e2e_redis EXISTS "iplease:$ip")" = 0
+done
+
+e2e_log "full tunnel yields exactly one profile"
+DEST_RULE_ID=$(e2e_sql "SELECT id::text FROM rules WHERE name='e2e-destinations';")
+curl -fsS -X DELETE -H "Authorization: Bearer $(e2e_admin_token)" \
+  "$BASTIO_API_URL/admin/rules/$DEST_RULE_ID" >/dev/null
+cat >"$E2E_BIN/rule-full.json" <<'JSON'
+{"name":"e2e-dest-full","priority":10,"effect":"allow","subjects":{"groups":["engineering"]},"destinations":["10.29.0.0/16","10.57.0.0/16"],"full_tunnel":true}
+JSON
+curl -fsS -X POST -H "Authorization: Bearer $(e2e_admin_token)" -H 'Content-Type: application/json' \
+  -d @"$E2E_BIN/rule-full.json" "$BASTIO_API_URL/admin/rules" >/dev/null
+TOK_FULL=$(e2e_bastio_access_token "$BASTIO_API_URL" alice)
+KEY_FULL=$(openssl rand 32 | base64 -w0)
+curl -fsS -X POST -H "Authorization: Bearer $TOK_FULL" -H 'Content-Type: application/json' \
+  -d "{\"public_key\":\"$KEY_FULL\"}" "$BASTIO_API_URL/sessions" >"$E2E_BIN/profiles-full.json"
+e2e_assert "full tunnel returns one profile with default route" \
+  e2e_assert_full_tunnel_profile "$E2E_BIN/profiles-full.json"
+curl -fsS -X DELETE -H "Authorization: Bearer $TOK_FULL" "$BASTIO_API_URL/sessions/current" >/dev/null
+
+e2e_log "group changes re-apply the gateway firewall; a referenced group is protected"
+for id in $(e2e_sql "SELECT id::text FROM rules;"); do
+  curl -fsS -X DELETE -H "Authorization: Bearer $(e2e_admin_token)" "$BASTIO_API_URL/admin/rules/$id" >/dev/null
+done
+ALICE_UID=$(e2e_sql "SELECT id::text FROM users WHERE external_subject='user-1';")
+GRP_ID=$(curl -fsS -X POST -H "Authorization: Bearer $(e2e_admin_token)" -H 'Content-Type: application/json' \
+  -d '{"name":"e2e-ops","source":"local"}' "$BASTIO_API_URL/admin/groups" | e2e_json_field id)
+curl -fsS -X PUT -H "Authorization: Bearer $(e2e_admin_token)" -H 'Content-Type: application/json' \
+  -d "{\"user_ids\":[\"$ALICE_UID\"]}" "$BASTIO_API_URL/admin/groups/$GRP_ID/members" >/dev/null
+cat >"$E2E_BIN/rule-ops.json" <<'JSON'
+{"name":"e2e-ops-access","priority":10,"effect":"allow","subjects":{"groups":["e2e-ops"]},"destinations":["10.29.0.0/16"],"ports":[443],"protocols":["tcp"],"full_tunnel":false}
+JSON
+curl -fsS -X POST -H "Authorization: Bearer $(e2e_admin_token)" -H 'Content-Type: application/json' \
+  -d @"$E2E_BIN/rule-ops.json" "$BASTIO_API_URL/admin/rules" >/dev/null
+TOK_OPS=$(e2e_bastio_access_token "$BASTIO_API_URL" alice)
+KEY_OPS=$(openssl rand 32 | base64 -w0)
+curl -fsS -X POST -H "Authorization: Bearer $TOK_OPS" -H 'Content-Type: application/json' \
+  -d "{\"public_key\":\"$KEY_OPS\"}" "$BASTIO_API_URL/sessions" >"$E2E_BIN/profiles-ops.json"
+OPS_IP=$(python3 -c 'import json,sys; d=json.load(open(sys.argv[1])); print(d["profiles"][0]["assigned_ip"].split("/")[0])' "$E2E_BIN/profiles-ops.json")
+GRP_FW_BEFORE=$(e2e_sql "SELECT count(*) FROM gateway_commands WHERE kind='firewall_apply';")
+curl -fsS -X PUT -H "Authorization: Bearer $(e2e_admin_token)" -H 'Content-Type: application/json' \
+  -d '{"user_ids":[]}' "$BASTIO_API_URL/admin/groups/$GRP_ID/members" >/dev/null
+GRP_FW_AFTER=$(e2e_sql "SELECT count(*) FROM gateway_commands WHERE kind='firewall_apply';")
+e2e_assert "removing the user from the group enqueues a new firewall_apply" \
+  test "$GRP_FW_AFTER" -gt "$GRP_FW_BEFORE"
+GRP_PAYLOAD=$(e2e_sql "SELECT payload::text FROM gateway_commands WHERE kind='firewall_apply' ORDER BY id DESC LIMIT 1;")
+e2e_assert "the new policy for the live peer has no grants (access revoked without reconnect)" python3 -c \
+  'import json,sys; p=json.loads(sys.stdin.read()); assert p["ip"]==sys.argv[1] and p["grants"]==[] and p["denies"]==[]' "$OPS_IP" <<<"$GRP_PAYLOAD"
+for method in PUT DELETE; do
+  GRP_CODE=$(curl -s -o "$E2E_BIN/grp-conflict.out" -w '%{http_code}' -X "$method" \
+    -H "Authorization: Bearer $(e2e_admin_token)" -H 'Content-Type: application/json' \
+    -d '{"name":"e2e-renamed","source":"local"}' "$BASTIO_API_URL/admin/groups/$GRP_ID")
+  e2e_assert "$method of a group referenced by a rule is refused with 409" test "$GRP_CODE" = 409
+  e2e_assert "$method conflict is group_in_use" e2e_contains "$(cat "$E2E_BIN/grp-conflict.out")" group_in_use
+done
+curl -fsS -X DELETE -H "Authorization: Bearer $TOK_OPS" "$BASTIO_API_URL/sessions/current" >/dev/null
+
+e2e_log "bad gateway registration fields are rejected"
+for body in \
+  '{"name":"bad-if","endpoint":"bad.example.com:51820","public_key":"'"$(openssl rand 32 | base64 -w0)"'","interface":"eth0;x"}' \
+  '{"name":"bad-ep","endpoint":"no-port","public_key":"'"$(openssl rand 32 | base64 -w0)"'"}' \
+  '{"name":"bad-key","endpoint":"bad.example.com:51820","public_key":"not-a-key"}'; do
+  REG_CODE=$(curl -s -o /dev/null -w '%{http_code}' -X POST -H 'Authorization: Bearer gw-bootstrap' \
+    -H 'Content-Type: application/json' -d "$body" "$BASTIO_API_URL/gateway/register")
+  e2e_assert "register rejects $(printf '%s' "$body" | cut -c1-40)... with 400" test "$REG_CODE" = 400
+done
+e2e_assert "no gateway row created by rejected registrations" \
+  test "$(e2e_sql "SELECT count(*) FROM gateways WHERE name LIKE 'bad-%';")" = 0
+
+e2e_log "ALL GATEWAY E2E CHECKS PASSED"

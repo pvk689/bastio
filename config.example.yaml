@@ -1,0 +1,69 @@
+server:
+  addr: ":8080"
+  public_url: "https://bastio.example.com"
+  # false (env BASTIO_EMBEDDED_DATAPLANE=0): control plane only, no WireGuard or
+  # nftables inside bastiod; tunnels live on bastiogw gateways. Production checks
+  # (HTTPS, TLS, strong admin secret) still apply, unlike dev_mode.
+  # embedded_dataplane: true
+
+database:
+  url: "postgres://bastio:bastio@localhost:5432/bastio?sslmode=disable"
+  max_conns: 10
+
+redis:
+  addr: "localhost:6379"
+  # db: 0              # BASTIO_REDIS_DB — E2E uses its own index (2), dev keeps 0
+
+oidc:
+  issuer: "http://localhost:8088/realms/bastio"
+  client_id: "bastio-cli"
+  client_secret: "change-me"
+  device_authorization_endpoint: "http://localhost:8088/realms/bastio/protocol/openid-connect/auth/device"
+  token_endpoint: "http://localhost:8088/realms/bastio/protocol/openid-connect/token"
+  scopes: ["openid", "profile", "email", "groups"]
+  groups_claim: "groups"
+
+device_flow:
+  poll_interval: 5s
+  code_ttl: 10m
+
+wireguard:
+  interface: "wg0"
+  endpoint: "bastio.example.com:51820"
+  subnet: "10.42.0.0/24"
+  dns: "10.42.0.1"
+  mtu: 1420
+
+policy:
+  default_action: "deny"
+  session_ttl: 8h
+  refresh_ttl: 720h
+
+# Admin API is protected by a short-lived JWT minted after SSO device login.
+# Only users in an IdP-sourced group named below can obtain an admin JWT.
+# All replicas must share jwt_secret; production rejects weak/empty values.
+# ttl is capped at 12h; every /admin request also re-checks that the user is
+# still in the admin group, so removing someone from it revokes their JWT.
+admin:
+  jwt_secret: "change-me"
+  group: "bastio-admins"
+  ttl: 1h
+
+# Rate limiting by client address behind a reverse proxy (BASTIO_TRUSTED_PROXIES,
+# comma separated CIDRs/IPs). Only when the TCP peer is listed is
+# X-Forwarded-For believed (right-most entry not itself a trusted proxy);
+# otherwise every client behind the proxy shares one bucket.
+#server:
+#  trusted_proxies: ["172.16.0.0/12"]
+
+# Production requires https OIDC endpoints. An internal-only IdP on a
+# non-public host (docker service name, private IP) may opt out explicitly:
+#oidc:
+#  allow_insecure_issuer: true     # BASTIO_OIDC_ALLOW_INSECURE_ISSUER=1
+
+# Gateway destinations are agent env-only (there is no control-plane config
+# section for them). On each bastiogw host set, for example:
+#   BASTIO_GW_DESTINATIONS="10.29.0.0/16,10.57.0.0/16"
+# Comma-separated CIDRs, validated at POST /gateway/register and stored in
+# gateways.destinations. They are policy destinations, not the peer lease pool
+# (BASTIO_GW_SUBNET).

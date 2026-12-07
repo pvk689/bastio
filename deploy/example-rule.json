@@ -1,0 +1,13 @@
+{
+  "name": "engineering-web",
+  "priority": 10,
+  "effect": "allow",
+  "subjects": {"users": [], "groups": ["engineering"]},
+  "destinations": ["10.10.0.0/16"],
+  "ports": [443],
+  "protocols": ["tcp"],
+  "dns": "10.42.0.1",
+  "full_tunnel": false,
+  "time_window": {"start": "08:00", "end": "18:00", "days": ["mon", "tue", "wed", "thu", "fri"]},
+  "device_posture": {"min_client_version": "0.2.0"}
+}

@@ -1,0 +1,107 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - 'v*'
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    name: Artifact (${{ matrix.goos }}/${{ matrix.goarch }})
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - goos: linux
+            goarch: amd64
+          - goos: linux
+            goarch: arm64
+          - goos: darwin
+            goarch: amd64
+          - goos: darwin
+            goarch: arm64
+          - goos: windows
+            goarch: amd64
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: true
+      - name: Build archive and checksum
+        env:
+          GOOS: ${{ matrix.goos }}
+          GOARCH: ${{ matrix.goarch }}
+        run: |
+          set -eu
+          version="${GITHUB_REF_NAME}"
+          pkg="bastio-${GOOS}-${GOARCH}"
+          ext=""
+          [ "$GOOS" = windows ] && ext=".exe"
+          mkdir -p "dist/${pkg}/bin"
+          for app in bastiod bastio bastiogw; do
+            CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" \
+              -o "dist/${pkg}/bin/${app}${ext}" "./cmd/${app}"
+          done
+          cp scripts/install.sh "dist/${pkg}/install.sh"
+          printf '%s\n' "$version" > "dist/${pkg}/VERSION"
+          tar -czf "dist/${pkg}.tar.gz" -C "dist/${pkg}" .
+          (cd dist && sha256sum "${pkg}.tar.gz" > "${pkg}.tar.gz.sha256")
+          (cd dist && sha256sum -c "${pkg}.tar.gz.sha256")
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.goos }}-${{ matrix.goarch }}
+          path: |
+            dist/*.tar.gz
+            dist/*.tar.gz.sha256
+          if-no-files-found: error
+
+  source:
+    name: Source archive (for Docker installer)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Package repository
+        run: |
+          set -eu
+          mkdir -p dist
+          tar --exclude='./.git' --exclude='./bin' --exclude='./node_modules' \
+              --exclude='./dist' --exclude='./.env' --exclude='./config.yaml' \
+              --exclude='*.key' --exclude='*.token' -czf dist/bastio-source.tar.gz .
+          (cd dist && sha256sum bastio-source.tar.gz > bastio-source.tar.gz.sha256)
+          (cd dist && sha256sum -c bastio-source.tar.gz.sha256)
+      - uses: actions/upload-artifact@v4
+        with:
+          name: source
+          path: |
+            dist/bastio-source.tar.gz
+            dist/bastio-source.tar.gz.sha256
+          if-no-files-found: error
+
+  publish:
+    name: Publish GitHub Release
+    needs: [build, source]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+      - name: Verify every checksum before publishing
+        run: |
+          set -eu
+          cd dist
+          for sum in *.sha256; do
+            sha256sum -c "$sum"
+          done
+      - name: Create release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "$GITHUB_REF_NAME" dist/*.tar.gz dist/*.tar.gz.sha256 \
+            --title "$GITHUB_REF_NAME" \
+            --generate-notes
