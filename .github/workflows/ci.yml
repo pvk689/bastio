@@ -301,7 +301,9 @@ jobs:
         if: steps.kvm.outputs.kvm == 'yes'
         run: |
           set -o pipefail
-          bash e2e/vm/dataplane-vm.sh 2>&1 | tee "$RUNNER_TEMP/vm.log"
+          # Root, like the local verification run: the guest rootfs must keep root ownership and modes.
+          sudo env PATH="$PATH" HOME="$HOME" GOCACHE="$(go env GOCACHE)" GOMODCACHE="$(go env GOMODCACHE)" \
+            bash e2e/vm/dataplane-vm.sh 2>&1 | tee "$RUNNER_TEMP/vm.log"
       - name: Surface the log tail as an annotation
         if: failure()
         run: |
