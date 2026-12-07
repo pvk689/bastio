@@ -261,12 +261,16 @@ jobs:
           set -o pipefail
           sudo env PATH="$PATH" HOME="$HOME" GOCACHE="$(go env GOCACHE)" GOMODCACHE="$(go env GOMODCACHE)" \
             BASTIO_E2E_EXTERNAL=1 \
+            BASTIO_E2E_DB_NAME=bastio \
             BASTIO_DATABASE_URL="$BASTIO_DATABASE_URL" \
             BASTIO_REDIS_ADDR="$BASTIO_REDIS_ADDR" \
             bash e2e/dataplane.sh 2>&1 | tee "$RUNNER_TEMP/dp.log"
       - name: Surface the log tail as an annotation
         if: failure()
         run: |
+          for f in /tmp/opencode/bastio-dataplane-debug/bastiod.log; do
+            [ -f "$f" ] && tail -n 12 "$f" | tr -d '\r' | sed 's/%/%25/g' | paste -sd '|' | sed 's/^/::error title=bastiod log::/'
+          done
           tail -n 25 "$RUNNER_TEMP/dp.log" | tr -d '\r' | sed 's/%/%25/g' | paste -sd '|' | sed 's/^/::error title=dataplane log tail::/'
 
   e2e-vm:

@@ -113,7 +113,11 @@ pass "apk.static ready"
 
 say "build guest rootfs (Alpine $ALPINE, packages: $GUEST_PKGS)"
 mkdir -p "$WORK/rootfs"
-if ! "$APK" --root "$WORK/rootfs" --initdb --arch "$ARCH" --allow-untrusted --no-scripts \
+# A non-root runner (CI) must let apk create its database in user mode.
+APK_MODE=""
+[ "$(id -u)" = 0 ] || APK_MODE="--usermode"
+# shellcheck disable=SC2086 # APK_MODE is empty or a single flag
+if ! "$APK" $APK_MODE --root "$WORK/rootfs" --initdb --arch "$ARCH" --allow-untrusted --no-scripts \
   -X "$MIRROR/main" -X "$MIRROR/community" add $GUEST_PKGS >"$WORK/apk.log" 2>&1; then
   tail -25 "$WORK/apk.log" >&2
   fail "apk.static could not install the guest packages"
