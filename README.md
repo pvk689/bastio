@@ -1,5 +1,8 @@
 # Bastio: WireGuard + SSO
 
+[![CI](https://github.com/pvk689/bastio/actions/workflows/ci.yml/badge.svg)](https://github.com/pvk689/bastio/actions/workflows/ci.yml)
+[![Security](https://github.com/pvk689/bastio/actions/workflows/security.yml/badge.svg)](https://github.com/pvk689/bastio/actions/workflows/security.yml)
+
 Bastio is a self-hosted VPN: a WireGuard data plane, a CLI client, SSO authentication (Keycloak/OIDC device flow), and policy by user and group.
 
 - [`docs/architecture.md`](docs/architecture.md): architecture, data model, policy design.

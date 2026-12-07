@@ -479,30 +479,6 @@ func isCode(err error, code string) bool {
 	return errors.As(err, &e) && e.Code == code
 }
 
-func loadOrCreateKey() (wgtypes.Key, string, error) {
-	dir := configDir()
-	if err := os.MkdirAll(dir, 0700); err != nil {
-		return wgtypes.Key{}, "", err
-	}
-	path := filepath.Join(dir, "wg.key")
-	b, err := os.ReadFile(path)
-	if err == nil {
-		k, err := wgtypes.ParseKey(strings.TrimSpace(string(b)))
-		return k, path, err
-	}
-	if !os.IsNotExist(err) {
-		return wgtypes.Key{}, "", err
-	}
-	k, err := wgtypes.GeneratePrivateKey()
-	if err != nil {
-		return wgtypes.Key{}, "", err
-	}
-	if err := os.WriteFile(path, []byte(k.String()+"\n"), 0600); err != nil {
-		return wgtypes.Key{}, "", err
-	}
-	return k, path, nil
-}
-
 // newKeyPair generates and stores a fresh key for each connect. Reusing a
 // key after a dry run or an interrupted connect collides with the peer the
 // server already registered for that public key.

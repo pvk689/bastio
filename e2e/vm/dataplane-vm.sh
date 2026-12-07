@@ -86,14 +86,14 @@ for bin in qemu-system-x86_64 cpio gzip tar curl python3 timeout; do
     fail "missing '$bin' (Debian/Ubuntu: apt-get install qemu-system-x86 cpio gzip curl python3)"
 done
 [ -f "$NETPROBE" ] || fail "missing $NETPROBE (run from the repository)"
-qemu-system-x86_64 -accel help 2>/dev/null | grep -qx kvm ||
+qemu-system-x86_64 -accel help 2>/dev/null | grep -x kvm >/dev/null ||
   fail "this qemu-system-x86_64 was built without KVM support"
 pass "KVM available ($(qemu-system-x86_64 --version | head -1))"
 printf 'host kernel: %s\n' "$(uname -r)"
 printf 'host cpu: %s\n' "$(grep -m1 'model name' /proc/cpuinfo | cut -d: -f2- | sed 's/^ //')"
 
 mkdir -p "$WORK"
-rm -rf "$WORK"/*
+rm -rf "${WORK:?}"/*
 
 say "fetch Alpine apk-tools-static ($ALPINE/$ARCH)"
 APK_TOOLS_APK="$WORK/apk-tools-static.apk"
@@ -208,7 +208,7 @@ grep -q '^ALL VM DATA-PLANE CHECKS PASSED$' "$WORK/serial.log" ||
   fail "guest did not print the final PASS sentinel"
 GUEST_PASSES=$(grep -c '^PASS:' "$WORK/serial.log" || true)
 [ "$GUEST_PASSES" -ge 25 ] || fail "only $GUEST_PASSES guest checks passed (expected >= 25)"
-if ip netns list 2>/dev/null | grep -qwE 'vcli|vgw|vres'; then
+if ip netns list 2>/dev/null | grep -wE 'vcli|vgw|vres' >/dev/null; then
   fail "guest namespaces leaked onto the host (vcli/vgw/vres present on host)"
 fi
 pass "guest kernel is KVM-isolated and reported $GUEST_PASSES passing checks"

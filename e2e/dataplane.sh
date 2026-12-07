@@ -1,4 +1,5 @@
 #!/usr/bin/env bash
+# shellcheck disable=SC2034 # E2E_NAME and BASTIO_PID are read by the sourced lib.sh and its EXIT trap
 # Real data-plane E2E: isolated "test VM" built from network namespaces,
 # kernel WireGuard and live nftables. Unlike main.sh/gateway.sh/ha.sh this
 # script does NOT use --dry-run or the fake manager/firewall: it runs the real
@@ -60,8 +61,8 @@ dp_expect_fail() {
 }
 
 dp_probe() { ip netns exec "$DP_NS_CLI" python3 "$E2E_ROOT/e2e/dataplane/netprobe.py" probe "$@"; }
-dp_no_peer() { ! ip netns exec "$DP_NS_GW" wg show wg0 peers | grep -q "$DP_CLIENT_PUB"; }
-dp_no_firewall() { ! ip netns exec "$DP_NS_GW" nft list ruleset | grep -q "ip saddr $DP_CLIENT_IP"; }
+dp_no_peer() { ! ip netns exec "$DP_NS_GW" wg show wg0 peers | grep "$DP_CLIENT_PUB" >/dev/null; }
+dp_no_firewall() { ! ip netns exec "$DP_NS_GW" nft list ruleset | grep "ip saddr $DP_CLIENT_IP" >/dev/null; }
 
 e2e_log "build + services"
 pkill -f "$E2E_BIN/(bastiod|fakeidp|wgclient)" 2>/dev/null || true

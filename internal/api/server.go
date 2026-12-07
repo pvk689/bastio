@@ -772,8 +772,7 @@ func (s *Server) getPolicy(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) streamPolicy(w http.ResponseWriter, r *http.Request) {
-	id, _, err := s.identity(r)
-	if err != nil {
+	if _, _, err := s.identity(r); err != nil {
 		writeErr(w, http.StatusUnauthorized, "unauthorized", "invalid access token")
 		return
 	}
@@ -786,9 +785,8 @@ func (s *Server) streamPolicy(w http.ResponseWriter, r *http.Request) {
 		// Re-resolve the identity every tick: groups and posture are read from
 		// the database, so a membership change reaches the stream within one
 		// interval instead of being frozen at the request start.
-		if fresh, _, ierr := s.identity(r); ierr == nil {
-			id = fresh
-		} else {
+		id, _, ierr := s.identity(r)
+		if ierr != nil {
 			writeErr(w, http.StatusUnauthorized, "unauthorized", "invalid access token")
 			return
 		}
@@ -1157,7 +1155,7 @@ func (s *Server) adminRevokeSession(w http.ResponseWriter, r *http.Request) {
 	// Admin revocation must tear down the live peer now, not at the next
 	// reaper pass: release leases, drop embedded state, enqueue gateway
 	// cleanup and remove the peer row. The reaper's later pass is a no-op.
-	s.cleanupSessionPeer(r.Context(), req.ID)
+	_ = s.cleanupSessionPeer(r.Context(), req.ID)
 	s.adminAuditEvent(r, "session.revoke", req.ID, map[string]any{"result": status})
 	writeJSON(w, http.StatusOK, map[string]string{"status": status})
 }
@@ -1563,7 +1561,7 @@ func (s *Server) adminSetUserStatus(w http.ResponseWriter, r *http.Request) {
 				log.Printf("admin user disable: revoke %s: %v", session.ID, err)
 				continue
 			}
-			s.cleanupSessionPeer(r.Context(), session.ID)
+			_ = s.cleanupSessionPeer(r.Context(), session.ID)
 			revoked++
 		}
 	}
