@@ -1,0 +1,16 @@
+# Build-from-source override for the release-image compose files. Use it for
+# development or an air-gapped host:
+#
+#   docker compose -f deploy/docker-compose.ha.yml -f deploy/docker-compose.build.yml up -d --build
+#
+# The images keep the same names as the release images, so a local build replaces
+# the pulled ones for this project.
+services:
+  bastiod-1:
+    build:
+      context: ..
+      dockerfile: deploy/Dockerfile.bastiod
+  bastiod-2:
+    build:
+      context: ..
+      dockerfile: deploy/Dockerfile.bastiod

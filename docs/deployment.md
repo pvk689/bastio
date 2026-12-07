@@ -97,7 +97,7 @@ The `scripts/install.sh` installer runs from a URL, asks interactively for the
 install-time parameters, and deploys full Docker by default:
 
 ```bash
-curl -fsSL https://releases.example.com/bastio/latest/install.sh | sudo -E sh
+curl -fsSL https://github.com/pvk689/bastio/releases/latest/download/install.sh | sudo -E sh
 ```
 
 Because stdin is already taken by `curl`, questions are read from `/dev/tty`, not stdin. Every
@@ -108,26 +108,27 @@ set `BASTIO_INSTALL_NO_TTY=1` to force non-interactive mode.
 
 ### 4.1 Artifacts
 
-`.github/workflows/release.yml` produces, on pushing a `v*` tag:
+`.github/workflows/release.yml` publishes, on pushing a `v*` tag, a GitHub Release and two container images:
 
 ```
-bastio-source.tar.gz               # the whole repo for docker build (+ .sha256)
-bastio-<os>-<arch>.tar.gz          # bin/{bastiod,bastio,bastiogw} + install.sh (+ .sha256)
+bastio-<os>-<arch>.tar.gz          # bin/{bastiod,bastio,bastiogw} + install.sh (+ .sha256), 5 targets
+bastio-source.tar.gz               # the repository snapshot (+ .sha256)
+install.sh                         # the installer itself (+ .sha256)
+ghcr.io/pvk689/bastiod:<version>   # control plane image, linux/amd64 + linux/arm64, also :latest
+ghcr.io/pvk689/bastiogw:<version>  # gateway agent image, linux/amd64 + linux/arm64, also :latest
 ```
 
-The installer downloads `<base>/<version>/<artifact>` and the `.sha256` file, **refuses to install if
-the hash does not match**, and rejects absolute paths/`..` and any symlink/hardlink entry in the
-archive before extracting; `curl` runs with `--proto '=https' --proto-redir '=https'` when the
-base URL is HTTPS. The `--mode=`/`--layout=` flags are validated after parsing.
-GitHub Releases only hold flat assets, so mirror them into this structure:
+The installer downloads from `https://github.com/pvk689/bastio/releases/latest/download/<artifact>` (or
+`.../releases/download/<tag>/<artifact>` when a version is pinned) together with the `.sha256` file,
+**refuses to install if the hash does not match**, and rejects absolute paths/`..` and any
+symlink/hardlink entry in the archive before extracting; `curl` runs with `--proto '=https'
+--proto-redir '=https'`. The `--mode=`/`--layout=` flags are validated after parsing.
 
-```
-<base>/latest/{install.sh,bastio-source.tar.gz,bastio-linux-amd64.tar.gz,*.sha256}
-<base>/v0.2.0/{install.sh,bastio-source.tar.gz,bastio-linux-amd64.tar.gz,*.sha256}
-```
-
-`BASTIO_INSTALL_VERSION=latest` by default. For offline use, `BASTIO_INSTALL_SOURCE_DIR`
-and/or `BASTIO_INSTALL_BIN_DIR` skip the download.
+`BASTIO_VERSION` (or `--version=<tag>`) pins a release; the default is `latest`. The Docker layout does
+not build anything: it pulls the matching `bastiod`/`bastiogw` images, and the generated compose file keeps
+the pin overridable through `BASTIO_VERSION`. `BASTIO_INSTALL_BASE_URL` points the binary downloads at a
+mirror laid out as `<base>/<version>/<file>`, `BASTIO_INSTALL_IMAGE_PREFIX` at another registry, and
+`BASTIO_INSTALL_BIN_DIR` skips the download for offline installs.
 
 ### 4.2 Server: full Docker stack (default)
 
@@ -147,15 +148,15 @@ The result is in `/opt/bastio-server/`:
   and `bastiod` runs with `BASTIO_TLS_UPSTREAM=1`.
 
 The migration runs one-shot before the stack starts, after which the installer polls `/healthz`.
-Re-run to upgrade: **existing secrets and config are preserved**, only the source/
-image is replaced. Unattended example:
+Re-run to upgrade: **existing secrets and config are preserved**, only the pulled images change (the
+installer runs `docker compose pull`). Unattended example:
 
 ```bash
 export BASTIO_SERVER_PUBLIC_URL=https://bastio.example.com BASTIO_INSTALL_TLS_MODE=proxy
 export BASTIO_OIDC_ISSUER=https://idp.example.com/realms/bastio BASTIO_OIDC_CLIENT_ID=bastio-cli
 export BASTIO_ADMIN_JWT_SECRET="$(openssl rand -hex 32)"
 export BASTIO_GATEWAY_BOOTSTRAP_TOKEN="$(openssl rand -hex 32)"
-curl -fsSL https://releases.example.com/bastio/latest/install.sh | sudo -E sh
+curl -fsSL https://github.com/pvk689/bastio/releases/latest/download/install.sh | sudo -E sh
 ```
 
 Embedded database/Redis generate their own passwords (only `[A-Za-z0-9._~-]`); re-running
@@ -181,14 +182,14 @@ different host/network. nginx proxies `/readyz` to bastiod (reflecting real Post
 ### 4.3 Gateway joining an existing cluster
 
 ```bash
-curl -fsSL https://releases.example.com/bastio/latest/install.sh | sudo -E sh -s -- --mode=gateway
+curl -fsSL https://github.com/pvk689/bastio/releases/latest/download/install.sh | sudo -E sh -s -- --mode=gateway
 ```
 
 The installer asks for the control plane URL (HTTPS), gateway name, region, endpoint, lease
 subnet, destination CIDRs, interface and bootstrap/identity token. It creates
 `/opt/bastio-gateway/` with a `bastiogw` service using `network_mode: host`,
-`NET_ADMIN`/`NET_RAW`, a state mount holding the token/key (0600), built from
-`deploy/Dockerfile.bastiogw` (which has `nft`, `ip`, `wg`). The compose file does **not** contain bastiod/
+`NET_ADMIN`/`NET_RAW`, a state mount holding the token/key (0600), running the
+`ghcr.io/pvk689/bastiogw` release image (which has `nft`, `ip`, `wg`; its source is `deploy/Dockerfile.bastiogw`). The compose file does **not** contain bastiod/
 postgres/redis, because the gateway only joins an existing cluster. The host still needs
 `ip_forward` enabled and a return route/SNAT to the lease subnet (see §8).
 
@@ -223,7 +224,7 @@ or `journalctl -u bastio`). Regression tests run in a sandbox, never touching th
 `/etc`/`/opt`, and include the prompt path via a pseudo-terminal:
 
 ```bash
-make test-install    # 73 assertions: binary, Docker server, gateway join, checksum, prompt, fail-closed, self-TLS, re-run keeps secrets, dev opt-in, symlink
+make test-install    # 86 assertions: binary, Docker server, gateway join, checksum, prompt, fail-closed, self-TLS, re-run keeps secrets, dev opt-in, symlink
 ```
 
 ### 4.6 Remote evaluation with fakeidp
@@ -480,7 +481,7 @@ remote gateways covering **every** destination CIDR so no traffic falls back to 
 export BASTIO_ADMIN_JWT_SECRET="$(openssl rand -hex 32)"
 export BASTIO_DATABASE_URL='postgres://bastio:bastio@postgres:5432/bastio?sslmode=disable'
 export BASTIO_REDIS_ADDR='redis:6379'
-docker compose -f deploy/docker-compose.ha.yml up -d --build
+docker compose -f deploy/docker-compose.ha.yml up -d
 curl -fsS http://localhost:8080/healthz
 curl -fsS http://localhost:8080/readyz
 ```

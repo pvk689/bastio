@@ -8,7 +8,7 @@ installation (see [What still needs external work](#what-still-needs-external-wo
 ```bash
 # from the repository root
 export BASTIO_ADMIN_JWT_SECRET="$(openssl rand -hex 32)"
-docker compose -f deploy/docker-compose.ha.yml up -d --build
+docker compose -f deploy/docker-compose.ha.yml up -d      # pulls ghcr.io/pvk689/bastiod:${BASTIO_VERSION:-latest}
 curl -fsS http://localhost:8080/healthz   # {"status":"ok"}
 curl -fsS http://localhost:8080/readyz    # {"status":"ready"} only while PG + Redis answer
 ```
@@ -125,7 +125,8 @@ only; it does not actively poll each backend.
 
 ## Rolling upgrade
 
-1. Build the new image once (`docker compose -f deploy/docker-compose.ha.yml build`).
+1. Pull the new image once (`BASTIO_VERSION=<tag> docker compose -f deploy/docker-compose.ha.yml pull`).
+   To build from the working tree instead, add `-f deploy/docker-compose.build.yml` and use `build`.
 2. Recreate one replica at a time:
    `docker compose -f deploy/docker-compose.ha.yml up -d --no-deps bastiod-1`,
    wait for `/healthz`, then repeat for `bastiod-2`.

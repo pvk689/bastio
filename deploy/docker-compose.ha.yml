@@ -11,6 +11,10 @@
 #   BASTIO_DEV_MODE          1 = local demo only: fake WireGuard + skips every
 #                         production check. Do not set it for real deployments.
 #
+# Images come from the project's GHCR release: BASTIO_VERSION pins a tag (default
+# latest), BASTIO_IMAGE_PREFIX points at another registry. To build from the
+# working tree instead, add the override: -f docker-compose.build.yml
+#
 # Copy this file's defaults into a .env file (next to this compose file, or in
 # the project root) and change BASTIO_ADMIN_JWT_SECRET before exposing the LB. The nginx port is published on 127.0.0.1 only
 # (BASTIO_HA_BIND to change it); terminate TLS in front of it.
@@ -67,9 +71,7 @@ services:
   # Both replicas run the same image and the same config. Migrations are
   # idempotent and advisory-lock protected, so concurrent starts are safe.
   bastiod-1:
-    build:
-      context: ..
-      dockerfile: deploy/Dockerfile.bastiod
+    image: "${BASTIO_IMAGE_PREFIX:-ghcr.io/pvk689}/bastiod:${BASTIO_VERSION:-latest}"
     environment: *bastiod-env
     depends_on:
       postgres:
@@ -79,9 +81,7 @@ services:
     restart: unless-stopped
 
   bastiod-2:
-    build:
-      context: ..
-      dockerfile: deploy/Dockerfile.bastiod
+    image: "${BASTIO_IMAGE_PREFIX:-ghcr.io/pvk689}/bastiod:${BASTIO_VERSION:-latest}"
     environment: *bastiod-env
     depends_on:
       postgres:

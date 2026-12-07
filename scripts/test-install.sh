@@ -1,6 +1,6 @@
 #!/bin/sh
 # Regression test for scripts/install.sh. Runs both layouts in a sandbox with
-# stubbed systemctl/docker/curl and local artifact/source directories, so it
+# stubbed systemctl/docker/curl and local artifact directories, so it
 # never touches the host's real /etc, /opt or /usr/local.
 set -eu
 
@@ -13,7 +13,7 @@ ok()   { PASS=$((PASS + 1)); printf 'PASS: %s\n' "$1"; }
 fail() { FAIL=$((FAIL + 1)); printf 'FAIL: %s\n' "$1"; }
 check() { if "$@"; then ok "$*"; else fail "$*"; fi; }
 
-mkdir -p "$TMP/stub" "$TMP/bin" "$TMP/src/deploy" "$TMP/root" "$TMP/home"
+mkdir -p "$TMP/stub" "$TMP/bin" "$TMP/gh" "$TMP/root" "$TMP/home"
 for b in bastio bastiogw; do
   printf '#!/bin/sh\nprintf "%%s\\n" "$*" >> "$BASTIO_TEST_LOG"\nexit 0\n' > "$TMP/bin/$b"
   chmod 0755 "$TMP/bin/$b"
@@ -34,8 +34,6 @@ esac
 exit 0
 STUB
 chmod 0755 "$TMP/bin/bastiod"
-printf 'FROM alpine\n' > "$TMP/src/deploy/Dockerfile.bastiod"
-printf 'FROM alpine\n' > "$TMP/src/deploy/Dockerfile.bastiogw"
 
 cat > "$TMP/stub/systemctl" <<'EOF'
 #!/bin/sh
@@ -60,6 +58,8 @@ done
 printf 'curl %s\n' "$url" >> "$BASTIO_TEST_LOG"
 case "$url" in
   */healthz) printf '{"status":"ok"}\n'; exit 0 ;;
+  https://github.com/pvk689/bastio/releases/*)
+    f="$BASTIO_TEST_GH/${url##*/}"; [ -f "$f" ] && [ -n "$out" ] || exit 1; cat "$f" > "$out"; exit 0 ;;
   file://*) [ -n "$out" ] || exit 1; cat "${url#file://}" > "$out"; exit 0 ;;
   *) printf 'stub curl: unexpected URL %s\n' "$url" >&2; exit 1 ;;
 esac
@@ -68,6 +68,7 @@ chmod 0755 "$TMP/stub/systemctl" "$TMP/stub/docker" "$TMP/stub/curl"
 
 export PATH="$TMP/stub:$PATH"
 export BASTIO_TEST_LOG="$TMP/commands.log"
+export BASTIO_TEST_GH="$TMP/gh"
 export BASTIO_INSTALL_NO_TTY=1
 : > "$BASTIO_TEST_LOG"
 
@@ -149,6 +150,39 @@ else
 fi
 [ ! -e "$ROOT3/usr/local/bin/bastiod" ] && ok 'no binary installed on mismatch' || fail 'no binary installed on mismatch'
 
+printf '\n=== default source is the GitHub Release ===\n'
+case "$(uname -m)" in aarch64|arm64) GH_ARCH=arm64 ;; *) GH_ARCH=amd64 ;; esac
+tar -czf "$TMP/gh/bastio-linux-$GH_ARCH.tar.gz" -C "$TMP/pack" bin
+(cd "$TMP/gh" && sha256sum "bastio-linux-$GH_ARCH.tar.gz" > "bastio-linux-$GH_ARCH.tar.gz.sha256")
+: > "$BASTIO_TEST_LOG"
+env HOME="$TMP/home-gh" BASTIO_INSTALL_ROOT="$TMP/root-gh" BASTIO_INSTALL_MODE=client \
+  BASTIO_API_URL=https://bastio.example.com sh "$REPO/scripts/install.sh" >"$TMP/out-gh1" 2>&1 \
+  && ok 'client install from the latest release' || { cat "$TMP/out-gh1"; fail 'client install from the latest release'; }
+grep -q "https://github.com/pvk689/bastio/releases/latest/download/bastio-linux-$GH_ARCH.tar.gz\$" "$BASTIO_TEST_LOG" \
+  && ok 'latest release URL used' || fail 'latest release URL used'
+check test -x "$TMP/home-gh/.local/bin/bastio"
+: > "$BASTIO_TEST_LOG"
+env HOME="$TMP/home-gh2" BASTIO_INSTALL_ROOT="$TMP/root-gh2" BASTIO_INSTALL_MODE=client \
+  BASTIO_API_URL=https://bastio.example.com BASTIO_VERSION=v0.1.0 sh "$REPO/scripts/install.sh" >"$TMP/out-gh2" 2>&1 \
+  && ok 'client install pinned to a version' || { cat "$TMP/out-gh2"; fail 'client install pinned to a version'; }
+grep -q "https://github.com/pvk689/bastio/releases/download/v0.1.0/bastio-linux-$GH_ARCH.tar.gz\$" "$BASTIO_TEST_LOG" \
+  && ok 'pinned release URL used' || fail 'pinned release URL used'
+if env HOME="$TMP/home-gh3" BASTIO_INSTALL_ROOT="$TMP/root-gh3" BASTIO_INSTALL_MODE=client \
+  BASTIO_API_URL=https://bastio.example.com BASTIO_VERSION='../x' sh "$REPO/scripts/install.sh" >"$TMP/out-gh3" 2>&1; then
+  fail 'unsafe version string rejected'
+else
+  grep -q 'invalid version' "$TMP/out-gh3" && ok 'unsafe version string rejected' || fail 'unsafe version string rejected'
+fi
+# Pinned Docker install bakes the tag (without the leading v) as the compose default.
+env BASTIO_INSTALL_ROOT="$TMP/root-pin" BASTIO_INSTALL_MODE=server BASTIO_INSTALL_LAYOUT=docker \
+  BASTIO_VERSION=v0.1.0 BASTIO_SERVER_PUBLIC_URL=https://bastio.example.com BASTIO_INSTALL_TLS_MODE=proxy \
+  BASTIO_INSTALL_DB_PASSWORD=pin-db-pass-1234 BASTIO_OIDC_ISSUER=https://idp.example.com/realms/bastio \
+  BASTIO_OIDC_CLIENT_ID=bastio-cli BASTIO_ADMIN_JWT_SECRET=pinned-admin-secret-123456 \
+  BASTIO_GATEWAY_BOOTSTRAP_TOKEN=pinned-bootstrap-token-123456 \
+  sh "$REPO/scripts/install.sh" >"$TMP/out-pin" 2>&1 || { cat "$TMP/out-pin"; FAIL=$((FAIL + 1)); }
+grep -q 'bastiod:${BASTIO_VERSION:-0.1.0}' "$TMP/root-pin/opt/bastio-server/docker-compose.yml" \
+  && ok 'pinned version becomes the compose image default' || fail 'pinned version becomes the compose image default'
+
 printf '\n=== fail-closed non-HTTPS URL ===\n'
 if env $BASE_ENV BASTIO_INSTALL_ROOT="$TMP/root4" BASTIO_INSTALL_BIN_DIR="$TMP/bin" \
   BASTIO_INSTALL_MODE=server BASTIO_SERVER_PUBLIC_URL=http://bastio.example.com \
@@ -164,7 +198,7 @@ ROOT5="$TMP/root5"
 openssl req -x509 -newkey rsa:2048 -nodes -days 1 \
   -subj '/CN=bastio.example.com' -keyout "$TMP/tls.key" -out "$TMP/tls.crt" >/dev/null 2>&1
 env BASTIO_INSTALL_ROOT="$ROOT5" BASTIO_INSTALL_MODE=server BASTIO_INSTALL_LAYOUT=docker \
-  BASTIO_INSTALL_SOURCE_DIR="$TMP/src" BASTIO_SERVER_PUBLIC_URL=https://bastio.example.com:8443 \
+  BASTIO_SERVER_PUBLIC_URL=https://bastio.example.com:8443 \
   BASTIO_INSTALL_TLS_MODE=self BASTIO_TLS_CERT="$TMP/tls.crt" BASTIO_TLS_KEY="$TMP/tls.key" \
   BASTIO_INSTALL_HTTPS_PORT=8443 BASTIO_INSTALL_DB_PASSWORD=test-db-pass \
   BASTIO_OIDC_ISSUER=https://idp.example.com/realms/bastio BASTIO_OIDC_CLIENT_ID=bastio-cli \
@@ -188,17 +222,25 @@ grep -q '"8443:443"' "$ROOT5/opt/bastio-server/docker-compose.yml" \
 grep -q 'listen 443 ssl' "$ROOT5/opt/bastio-server/nginx.conf" \
   && ok 'nginx listens 443 inside container' || fail 'nginx listens 443 inside container'
 grep -q 'BASTIO_TLS_UPSTREAM=1' "$ROOT5/opt/bastio-server/.env" && ok 'bastiod trusts upstream TLS' || fail 'bastiod trusts upstream TLS'
+grep -q 'image: ghcr.io/pvk689/bastiod:${BASTIO_VERSION:-latest}' "$ROOT5/opt/bastio-server/docker-compose.yml" \
+  && ok 'compose uses the latest release image by default' || fail 'compose uses the latest release image by default'
+if grep -q 'build:' "$ROOT5/opt/bastio-server/docker-compose.yml"; then fail 'compose has no build section'; else ok 'compose has no build section'; fi
+[ ! -e "$ROOT5/opt/bastio-server/app" ] && ok 'no source tree is installed' || fail 'no source tree is installed'
+grep -q 'pull bastiod-1' "$BASTIO_TEST_LOG" && ok 'images are pulled before migration' || fail 'images are pulled before migration'
 
 printf '\n=== gateway joining an existing cluster (Docker) ===\n'
 : > "$BASTIO_TEST_LOG"
 ROOT6="$TMP/root6"
 env BASTIO_INSTALL_ROOT="$ROOT6" BASTIO_INSTALL_MODE=gateway BASTIO_INSTALL_LAYOUT=docker \
-  BASTIO_INSTALL_SOURCE_DIR="$TMP/src" BASTIO_GW_CONTROL_URL=https://bastio.example.com \
+  BASTIO_GW_CONTROL_URL=https://bastio.example.com \
   BASTIO_GW_NAME=sg-1 BASTIO_GW_REGION=ap BASTIO_GW_ENDPOINT=sg1.example.com:51820 \
   BASTIO_GW_SUBNET=10.43.0.0/24 BASTIO_GW_DESTINATIONS=10.29.0.0/16,10.57.0.0/16 \
   BASTIO_GW_TOKEN=bootstrap-secret-value \
   sh "$REPO/scripts/install.sh" >"$TMP/out8" 2>&1 || { cat "$TMP/out8"; FAIL=$((FAIL + 1)); }
 check test -f "$ROOT6/opt/bastio-gateway/docker-compose.yml"
+grep -q 'image: ghcr.io/pvk689/bastiogw:${BASTIO_VERSION:-latest}' "$ROOT6/opt/bastio-gateway/docker-compose.yml" \
+  && ok 'gateway compose uses the latest release image' || fail 'gateway compose uses the latest release image'
+if grep -q 'build:' "$ROOT6/opt/bastio-gateway/docker-compose.yml"; then fail 'gateway compose has no build section'; else ok 'gateway compose has no build section'; fi
 check test -f "$ROOT6/opt/bastio-gateway/gateway.env"
 grep -q 'network_mode: host' "$ROOT6/opt/bastio-gateway/docker-compose.yml" \
   && ok 'gateway uses host network' || fail 'gateway uses host network'
@@ -215,7 +257,6 @@ grep -q 'BASTIO_GW_DESTINATIONS=10.29.0.0/16,10.57.0.0/16' "$ROOT6/opt/bastio-ga
 
 printf '\n=== unattended mode fails clearly when a value is missing ===\n'
 if env BASTIO_INSTALL_ROOT="$TMP/root7" BASTIO_INSTALL_MODE=server BASTIO_INSTALL_LAYOUT=docker \
-  BASTIO_INSTALL_SOURCE_DIR="$TMP/src" \
   sh "$REPO/scripts/install.sh" >"$TMP/out9" 2>&1; then
   fail 'missing required value rejected'
 else
@@ -228,7 +269,7 @@ if command -v script >/dev/null 2>&1 && command -v timeout >/dev/null 2>&1; then
   { i=0; while [ "$i" -lt 20 ]; do printf '\n'; i=$((i + 1)); done; } | \
     timeout 45 env PATH="$TMP/stub:$PATH" BASTIO_TEST_LOG="$BASTIO_TEST_LOG" \
       script -qec "BASTIO_INSTALL_NO_TTY=0 BASTIO_INSTALL_ROOT=$ROOT8 BASTIO_INSTALL_MODE=server \
-BASTIO_INSTALL_LAYOUT=docker BASTIO_INSTALL_SOURCE_DIR=$TMP/src \
+BASTIO_INSTALL_LAYOUT=docker \
 BASTIO_SERVER_PUBLIC_URL=https://bastio.example.com BASTIO_INSTALL_TLS_MODE=proxy \
 BASTIO_INSTALL_DB_PASSWORD=db-pass-1234 BASTIO_OIDC_ISSUER=https://idp.example.com/realms/bastio \
 BASTIO_OIDC_CLIENT_ID=bastio-cli BASTIO_ADMIN_JWT_SECRET=admin-secret-123456 \
@@ -245,7 +286,7 @@ fi
 printf '\n=== re-run keeps DB password / OIDC secret ===\n'
 ROOT9="$TMP/root9"
 DOCKER_BASE="BASTIO_INSTALL_ROOT=$ROOT9 BASTIO_INSTALL_MODE=server BASTIO_INSTALL_LAYOUT=docker
-BASTIO_INSTALL_SOURCE_DIR=$TMP/src BASTIO_SERVER_PUBLIC_URL=https://bastio.example.com BASTIO_INSTALL_TLS_MODE=proxy
+BASTIO_SERVER_PUBLIC_URL=https://bastio.example.com BASTIO_INSTALL_TLS_MODE=proxy
 BASTIO_OIDC_ISSUER=https://idp.example.com/realms/bastio BASTIO_OIDC_CLIENT_ID=bastio-cli
 BASTIO_ADMIN_JWT_SECRET=strong-admin-secret-value BASTIO_GATEWAY_BOOTSTRAP_TOKEN=bootstrap-secret-value"
 # first run: generated DB password, OIDC secret supplied; BASTIO_DEV_MODE inherited through sudo -E

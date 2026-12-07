@@ -38,12 +38,18 @@ with the SSO device flow; the account must belong to the IdP group `bastio-admin
 (`BASTIO_ADMIN_GROUP`) to receive an admin JWT. See [`docs/operations.md`](docs/operations.md) §4–5.
 
 Deploy to production with pipe-to-shell (the installer asks interactively and by default
-sets up full Docker: postgres + redis + 2 `bastiod` + nginx. It verifies SHA-256, generates
-0600 secrets and runs migrations; `--mode=gateway` adds an agent to an existing cluster; see [`docs/deployment.md`](docs/deployment.md) §4):
+sets up full Docker: postgres + redis + 2 `bastiod` + nginx. It pulls the release images from GHCR,
+verifies SHA-256 for downloaded artifacts, generates 0600 secrets and runs migrations; `--mode=gateway`
+adds an agent to an existing cluster; see [`docs/deployment.md`](docs/deployment.md) §4):
 
 ```bash
-curl -fsSL https://<your-host>/bastio/latest/install.sh | sudo -E sh
+curl -fsSL https://github.com/pvk689/bastio/releases/latest/download/install.sh | sudo -E sh
+# pin a release instead of latest: BASTIO_VERSION=v0.1.0 (use sudo -E to keep it)
+# client only (CLI into ~/.local/bin, no Docker, no root):
+curl -fsSL https://github.com/pvk689/bastio/releases/latest/download/install.sh | BASTIO_INSTALL_MODE=client BASTIO_API_URL=https://vpn.example.com sh
 ```
+
+Compose files use the same images (`ghcr.io/pvk689/bastiod:${BASTIO_VERSION:-latest}`). To build from the working tree, add `-f deploy/docker-compose.build.yml`.
 
 Environment variables all have the `BASTIO_` prefix, for example:
 

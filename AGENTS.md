@@ -251,7 +251,7 @@ make all        # gofmt + go vet + go test -race + build (Go binaries)
 make build-ui   # optional: npm ci && npm run build for web/admin (dist is committed)
 make check      # validate config, no DB needed (BASTIO_DEV_MODE=1 for local; production needs TLS + a strong JWT secret)
 make migrate    # apply migrations (idempotent, advisory-lock)
-make test-install # pipe-to-shell installer: 73 assertions in a sandbox (Docker + binary + gateway + prompt), does not touch the real /etc
+make test-install # pipe-to-shell installer: 86 assertions in a sandbox (Docker + binary + gateway + prompt), does not touch the real /etc
 docker compose -f deploy/docker-compose.yml config
 docker compose -f deploy/docker-compose.ha.yml config
 GOOS=windows GOARCH=amd64 go build ./...
@@ -293,8 +293,8 @@ since stdin is already taken by `curl`, the script **does not read stdin** but a
 every value is also accepted via `BASTIO_*` variables (`sudo -E`) or flags. Without a TTY
 only the built-in defaults are used, and required values must fail with a clear error
 (`BASTIO_INSTALL_NO_TTY=1` to force this). The default is a **full Docker** deployment:
-source tarball → `/opt/bastio-server` (postgres/redis/bastiod/nginx), one-shot migration,
-`/healthz` health check; `--mode=gateway` only builds the agent into an existing cluster
+release images from GHCR (`ghcr.io/pvk689/bastiod`, `BASTIO_VERSION`, default `latest`) → `/opt/bastio-server` (postgres/redis/bastiod/nginx), no source build, `docker compose pull`, one-shot migration,
+`/healthz` health check; `--mode=gateway` only runs the `bastiogw` image against an existing cluster
 (`network_mode: host`, `NET_ADMIN`/`NET_RAW`), `--layout=binary` keeps the old systemd
 path. Artifacts must have a `.sha256`, verified before extraction, and reject absolute
 paths/`..` and every symlink/hardlink entry (curl `--proto =https`). Secrets are written to 0600 files,
@@ -311,7 +311,7 @@ proxy mode publishes nginx on `127.0.0.1` (`BASTIO_INSTALL_BIND` to change it), 
 proxies to bastiod. `BASTIO_DEV_MODE` NEVER leaks from the environment (`sudo -E`) into `.env`:
 it is enabled only by `--dev`/`BASTIO_INSTALL_DEV_MODE=1` + TTY confirmation (no-TTY needs
 `BASTIO_INSTALL_ALLOW_DEV=1`). The binary layout requires external PostgreSQL/Redis and migrates
-with the exact env of the service. The sandbox test `make test-install` (73 assertions, including prompts via
+with the exact env of the service. The sandbox test `make test-install` (86 assertions, including prompts via
 pty) must never touch the real `/etc`/`/opt`. Remote trial deployments
 use fakeidp: add fakeidp to compose, internal issuer `http://fakeidp:8089/realms/bastio`,
 `BASTIO_FAKEIDP_PUBLIC_URL` is the public URL for the browser. **A public fakeidp requires

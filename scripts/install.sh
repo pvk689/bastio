@@ -1,7 +1,7 @@
 #!/bin/sh
 # Interactive, pipe-to-shell installer for the Bastio stack.
 #
-#   curl -fsSL https://releases.example.com/bastio/latest/install.sh | sudo -E sh
+#   curl -fsSL https://github.com/pvk689/bastio/releases/latest/download/install.sh | sudo -E sh
 #
 # Defaults to a full Docker deployment (postgres + redis + 2 bastiod + nginx).
 # --mode=gateway installs only the gateway agent into an existing cluster.
@@ -19,10 +19,13 @@ die()  { printf '[bastio-install] ERROR: %s\n' "$*" >&2; exit 1; }
 
 MODE="${BASTIO_INSTALL_MODE:-server}"
 LAYOUT="${BASTIO_INSTALL_LAYOUT:-docker}"
-VERSION="${BASTIO_INSTALL_VERSION:-latest}"
+VERSION="${BASTIO_INSTALL_VERSION:-${BASTIO_VERSION:-latest}}"
+# Default source of artifacts: the GitHub Releases of this project. A custom
+# BASTIO_INSTALL_BASE_URL (mirror or test) keeps the <base>/<version>/<file> layout.
+RELEASES_URL="https://github.com/pvk689/bastio/releases"
+IMAGE_PREFIX="${BASTIO_INSTALL_IMAGE_PREFIX:-ghcr.io/pvk689}"
 BASE_URL="${BASTIO_INSTALL_BASE_URL:-}"
 BIN_DIR="${BASTIO_INSTALL_BIN_DIR:-}"
-SOURCE_DIR="${BASTIO_INSTALL_SOURCE_DIR:-}"
 ROOT="${BASTIO_INSTALL_ROOT:-}"                 # sandbox prefix, tests only
 ALLOW_INSECURE="${BASTIO_INSTALL_ALLOW_INSECURE:-0}"
 SKIP_HEALTH="${BASTIO_INSTALL_SKIP_HEALTH:-0}"
@@ -46,7 +49,6 @@ while [ $# -gt 0 ]; do
     --version=*)   VERSION="${1#--version=}" ;;
     --base-url=*)  BASE_URL="${1#--base-url=}" ;;
     --bin-dir=*)   BIN_DIR="${1#--bin-dir=}" ;;
-    --source-dir=*) SOURCE_DIR="${1#--source-dir=}" ;;
     --root=*)      ROOT="${1#--root=}" ;;
     --dev)         DEV_MODE=1 ;;
     --help|-h)
@@ -67,9 +69,13 @@ keeps the embedded data plane and needs external PostgreSQL/Redis.
 no production checks. It asks for confirmation; unattended runs also need
 BASTIO_INSTALL_ALLOW_DEV=1. BASTIO_DEV_MODE from the environment is ignored.
 
-Artifacts: <base>/<version>/bastio-source.tar.gz for Docker mode, or
-<base>/<version>/bastio-<os>-<arch>.tar.gz for binary mode, each with a .sha256.
-Local overrides: BASTIO_INSTALL_SOURCE_DIR and BASTIO_INSTALL_BIN_DIR.
+Release: BASTIO_VERSION or --version=<tag> pins a release (default: latest).
+Docker mode pulls ghcr.io/pvk689/bastiod and bastiogw at that tag instead of
+building from source. Binary and client modes download
+bastio-<os>-<arch>.tar.gz (plus its .sha256) from the GitHub Release; set
+BASTIO_INSTALL_BASE_URL to use a mirror laid out as <base>/<version>/<file>.
+Local override: BASTIO_INSTALL_BIN_DIR. Image registry prefix:
+BASTIO_INSTALL_IMAGE_PREFIX.
 
 Prompts are read from /dev/tty because stdin is used by curl. Set BASTIO_* vars
 (or BASTIO_INSTALL_NO_TTY=1) for unattended installs.
@@ -199,6 +205,9 @@ if [ "$MODE" != client ] && [ -z "$ROOT" ] && [ "$(id -u)" -ne 0 ]; then
   die "server and gateway modes require root (or BASTIO_INSTALL_ROOT for a sandbox test)"
 fi
 
+case "$VERSION" in
+  ""|*[!A-Za-z0-9._-]*) die "invalid version '$VERSION' (letters, digits, dot, dash, underscore)" ;;
+esac
 case "$BASE_URL" in
   ""|https://*) ;;
   http://127.0.0.1*|http://localhost*|file://*)
@@ -219,12 +228,18 @@ sha256_file() {
 fetch_archive() {
   name=$1; dest=$2
   need_cmd curl tar
-  url="$BASE_URL/$VERSION/$name"
+  if [ -n "$BASE_URL" ]; then
+    url="$BASE_URL/$VERSION/$name"
+  elif [ "$VERSION" = latest ]; then
+    url="$RELEASES_URL/latest/download/$name"
+  else
+    url="$RELEASES_URL/download/$VERSION/$name"
+  fi
   log "downloading $url"
   # https only (also across redirects); file:// / loopback http are test-only
   # and already gated by BASTIO_INSTALL_ALLOW_INSECURE above.
   proto=""
-  case "$BASE_URL" in https://*) proto="--proto =https --proto-redir =https" ;; esac
+  case "$BASE_URL" in ""|https://*) proto="--proto =https --proto-redir =https" ;; esac
   # shellcheck disable=SC2086
   curl -fsSL $proto "$url" -o "$TMP/$name" || die "download failed: $url"
   # shellcheck disable=SC2086
@@ -252,9 +267,6 @@ if [ "$MODE" = client ]; then
   prompt_for 'Bastio API URL' "${BASTIO_API_URL:-}" 'https://bastio.example.com'
   API_URL=$ANSWER
   check_value BASTIO_API_URL "$API_URL"
-  if [ -z "$BIN_DIR" ] && [ -z "$BASE_URL" ]; then
-    die "set BASTIO_INSTALL_BASE_URL or BASTIO_INSTALL_BIN_DIR"
-  fi
   if [ -n "$BIN_DIR" ]; then
     [ -d "$BIN_DIR" ] || die "BASTIO_INSTALL_BIN_DIR is not a directory: $BIN_DIR"
     RELEASE=$BIN_DIR
@@ -428,28 +440,17 @@ for pair in "PUBLIC_URL:${PUBLIC_URL:-}" "OIDC_ISSUER:${OIDC_ISSUER:-}" "ADMIN_G
   [ -z "$val" ] || check_value "$key" "$val"
 done
 
-# ---------------------------------------------- acquire source / binaries ---
+# ------------------------------------------------ acquire binaries / images ---
 if [ "$LAYOUT" = docker ]; then
   INSTALL_DIR=$(syspath /opt/bastio-server)
   [ "$MODE" = gateway ] && INSTALL_DIR=$(syspath /opt/bastio-gateway)
-  APP_DIR="$INSTALL_DIR/app"
-  mkdir -p "$APP_DIR"
-  if [ -n "$SOURCE_DIR" ]; then
-    [ -d "$SOURCE_DIR" ] || die "BASTIO_INSTALL_SOURCE_DIR is not a directory: $SOURCE_DIR"
-    cp -a "$SOURCE_DIR/." "$APP_DIR/"
-  else
-    [ -n "$BASE_URL" ] || die "set BASTIO_INSTALL_BASE_URL or BASTIO_INSTALL_SOURCE_DIR"
-    fetch_archive bastio-source.tar.gz "$TMP/source"
-    cp -a "$TMP/source/." "$APP_DIR/"
-  fi
-  [ -f "$APP_DIR/deploy/Dockerfile.bastiod" ] || die "source artifact lacks deploy/Dockerfile.bastiod"
+  mkdir -p "$INSTALL_DIR"
   need_cmd docker
 else
   if [ -n "$BIN_DIR" ]; then
     [ -d "$BIN_DIR" ] || die "BASTIO_INSTALL_BIN_DIR is not a directory: $BIN_DIR"
     RELEASE=$BIN_DIR
   else
-    [ -n "$BASE_URL" ] || die "set BASTIO_INSTALL_BASE_URL or BASTIO_INSTALL_BIN_DIR"
     fetch_archive "bastio-$OS-$ARCH.tar.gz" "$TMP/release"
     RELEASE="$TMP/release/bin"
   fi
@@ -546,7 +547,7 @@ EOF
     fi
     for n in 1 2; do
       [ "$n" -le "$REPLICAS" ] || continue
-      printf '  bastiod-%s:\n    build:\n      context: ./app\n      dockerfile: deploy/Dockerfile.bastiod\n    env_file: .env\n    volumes:\n      - ./state:/data\n' "$n"
+      printf '  bastiod-%s:\n    image: %s/bastiod:${BASTIO_VERSION:-%s}\n    env_file: .env\n    volumes:\n      - ./state:/data\n' "$n" "$IMAGE_PREFIX" "${VERSION#v}"
       if [ "$DB_MODE" = embedded ] || [ "$REDIS_MODE" = embedded ]; then
         printf '    depends_on:\n'
         [ "$DB_MODE" != embedded ] || printf '      postgres:\n        condition: service_healthy\n'
@@ -580,6 +581,8 @@ EOF
     # shellcheck disable=SC2086
     $DC up -d $svc
   fi
+  log "pulling images ($IMAGE_PREFIX/bastiod:${VERSION#v})"
+  $DC pull bastiod-1 || die 'image pull failed'
   log 'applying migrations'
   $DC run --rm bastiod-1 -migrate || die 'migration failed'
   $DC up -d || die 'docker compose up failed'
@@ -632,9 +635,7 @@ if [ "$MODE" = gateway ] && [ "$LAYOUT" = docker ]; then
 name: bastio-gateway
 services:
   bastiogw:
-    build:
-      context: ./app
-      dockerfile: deploy/Dockerfile.bastiogw
+    image: IMAGE_PLACEHOLDER
     network_mode: host
     cap_add:
       - NET_ADMIN
@@ -644,6 +645,8 @@ services:
       - ./state:/data
     restart: unless-stopped
 EOF
+  sed -i "s#IMAGE_PLACEHOLDER#$IMAGE_PREFIX/bastiogw:\${BASTIO_VERSION:-${VERSION#v}}#" "$INSTALL_DIR/docker-compose.yml"
+  docker compose -f "$INSTALL_DIR/docker-compose.yml" pull || die 'gateway image pull failed'
   docker compose -f "$INSTALL_DIR/docker-compose.yml" up -d || die 'gateway compose up failed'
   log "gateway '$GW_NAME' joined $GW_CONTROL"
   log "host still needs ip_forward plus routes/SNAT back to $GW_SUBNET"
