@@ -33,8 +33,11 @@ const (
 	serviceName   = "bastio"
 	refreshKey    = "refresh-token"
 	defaultAPIURL = "http://localhost:8080"
-	clientVersion = "0.2.0"
 )
+
+// clientVersion is overridden at release time:
+// go build -ldflags "-X main.clientVersion=<version>".
+var clientVersion = "0.2.0"
 
 // stateProfile is the on-disk record of one WireGuard interface. The top-level
 // state fields still mirror profile 0 so old clients (and E2E scripts) keep

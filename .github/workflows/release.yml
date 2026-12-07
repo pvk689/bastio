@@ -48,7 +48,7 @@ jobs:
           [ "$GOOS" = windows ] && ext=".exe"
           mkdir -p "dist/${pkg}/bin"
           for app in bastiod bastio bastiogw; do
-            CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" \
+            CGO_ENABLED=0 go build -trimpath -ldflags="-s -w -X main.clientVersion=${VERSION#v}" \
               -o "dist/${pkg}/bin/${app}${ext}" "./cmd/${app}"
           done
           cp scripts/install.sh "dist/${pkg}/install.sh"

@@ -38,6 +38,8 @@ both replicas:
 | `BASTIO_EMBEDDED_DATAPLANE` | `0` | `0` (compose default) runs the replicas as a pure control plane: no WireGuard/nftables inside bastiod, tunnels live on `bastiogw` gateways, and production validation stays on. Destinations no gateway covers get `503 no_gateway`. |
 | `BASTIO_DEV_MODE` | `0` | `1` is a local demo only: fake WireGuard + noop firewall and every production check skipped. Do not set it for real deployments. |
 | `BASTIO_HA_BIND` | `127.0.0.1` | Host address nginx publishes `8080` on; the plaintext port is only for a TLS-terminating proxy on the same host. |
+| `BASTIO_HA_PORT` | `8080` | Host port nginx publishes (the container port stays `8080`). |
+| `BASTIO_VERSION` | `latest` | Release tag of the `bastiod` image (`ghcr.io/pvk689/bastiod`). |
 | `BASTIO_TRUSTED_PROXIES` | docker ranges (compose) | Proxies whose `X-Forwarded-For` is believed for per-IP rate limiting (right-most untrusted entry). nginx overwrites `X-Forwarded-For` with `$remote_addr`; without this variable every client behind nginx shares one bucket. Narrow it to the compose network subnet when known; behind another proxy/LB enable nginx `real_ip`. |
 | `BASTIO_TLS_UPSTREAM` | `1` (compose) | Set to `1` only when a trusted TLS-terminating proxy sits in front of each replica. Without it, a non-dev replica must have `BASTIO_TLS_CERT`/`BASTIO_TLS_KEY`. Rate-limit counters and IP leases already live in the shared Redis. |
 
