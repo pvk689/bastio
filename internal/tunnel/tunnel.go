@@ -303,7 +303,7 @@ func (m *Manager) upLinux(ctx context.Context, cfg Config, path string, dry bool
 	}
 	if dry {
 		// Keep the documented dry-run output stable (E2E parses it).
-		m.run(ctx, true, "wg", "setconf", cfg.Interface, path)
+		_ = m.run(ctx, true, "wg", "setconf", cfg.Interface, path)
 	} else {
 		devCfg, err := deviceConfig(cfg)
 		if err != nil {

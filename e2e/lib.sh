@@ -28,7 +28,7 @@ e2e_no_vietnamese() {
   ! grep -rqP '[\x{00C0}-\x{01EF}\x{1E00}-\x{1EFF}]' \
     --include='*.go' --include='*.js' --include='*.jsx' --include='*.sh' "$@"
 }
-e2e_is_html()      { printf '%s' "$1" | grep -Eqi '<!doctype[[:space:]]+html|<html'; }
+e2e_is_html()      { printf '%s' "$1" | grep -Ei '<!doctype[[:space:]]+html|<html' >/dev/null; }
 
 # e2e_json_field <key> — read a scalar field from JSON on stdin.
 e2e_json_field() {
@@ -65,7 +65,7 @@ e2e_services_up() {
   done
   # Create the dedicated DB once; bastiod applies migrations to it on startup.
   if ! docker compose -f "$COMPOSE" exec -T postgres psql -U bastio -d postgres -tAc \
-      "SELECT 1 FROM pg_database WHERE datname='$E2E_DB_NAME'" | grep -q 1; then
+      "SELECT 1 FROM pg_database WHERE datname='$E2E_DB_NAME'" | grep 1 >/dev/null; then
     docker compose -f "$COMPOSE" exec -T postgres psql -U bastio -d postgres -c \
       "CREATE DATABASE $E2E_DB_NAME" >/dev/null
   fi

@@ -1,0 +1,15 @@
+title = "Bastio gitleaks config"
+
+[extend]
+useDefault = true
+
+# The scan reports nine known false positives. None is a credential.
+[[allowlists]]
+description = "cmd/bastio/hardening_test.go: dummy refresh-token strings (rt-0123456789abcdef) used as keychain/HTTP test fixtures"
+paths = ['''cmd/bastio/hardening_test\.go''']
+regexes = ['''rt-0123456789abcdef''']
+
+[[allowlists]]
+description = "e2e/gateway.sh: curl commands that pass a token held in a shell variable ($(e2e_admin_token)), never a literal"
+paths = ['''e2e/gateway\.sh''']
+regexes = ['''Authorization: Bearer \$''']

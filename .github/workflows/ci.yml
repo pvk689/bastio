@@ -4,22 +4,31 @@ on:
   push:
     branches: [main]
   pull_request:
+  workflow_dispatch:
 
 permissions:
   contents: read
 
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  # Service containers for the E2E jobs. These are throwaway CI credentials.
+  BASTIO_DATABASE_URL: postgres://bastio:bastio@localhost:5432/bastio?sslmode=disable
+  BASTIO_REDIS_ADDR: localhost:6379
+
 jobs:
-  go:
+  lint:
+    name: Lint (gofmt, vet, golangci-lint)
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-go@v5
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
           go-version-file: go.mod
           cache: true
-      - name: Download modules
-        run: go mod download
-      - name: Check formatting
+      - name: gofmt
         run: |
           unformatted=$(gofmt -l .)
           if [ -n "$unformatted" ]; then
@@ -27,12 +36,22 @@ jobs:
             echo "$unformatted"
             exit 1
           fi
-      - name: Vet
+      - name: go vet
         run: go vet ./...
-      - name: Test
-        run: go test -race ./...
-      - name: Build
-        run: go build ./...
+      - uses: golangci/golangci-lint-action@ba0d7d2ec06a0ea1cb5fa41b2e4a3ab91d21278a # v9.3.0
+        with:
+          version: v2.15.0
+
+  test:
+    name: Unit tests (race)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: go.mod
+          cache: true
+      - run: go test -race ./...
 
   go-pg:
     name: Go tests with Postgres (no skips)
@@ -50,50 +69,112 @@ jobs:
           --health-cmd "pg_isready -U bastio -d postgres"
           --health-interval 5s --health-timeout 5s --health-retries 10
     env:
-      # Server (not a database): the tests create and drop scratch databases and
+      # A server, not a database: the tests create and drop scratch databases and
       # run store.Migrate themselves. Redis is not needed (miniredis in-process).
       BASTIO_TEST_PG_URL: postgres://bastio:bastio@localhost:5432/postgres?sslmode=disable
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-go@v5
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
           go-version-file: go.mod
           cache: true
-      - name: Download modules
-        run: go mod download
-      - name: Postgres tests (fail on skip)
-        # scripts/test-pg.sh sets BASTIO_TEST_PG_REQUIRED=1 (missing URL => FAIL)
-        # and fails if any test in the packages is skipped.
-        run: bash scripts/test-pg.sh
+      # scripts/test-pg.sh sets BASTIO_TEST_PG_REQUIRED=1 and fails if any test is skipped.
+      - run: bash scripts/test-pg.sh
+
+  ui:
+    name: Admin UI (build matches committed dist)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: web/admin/package-lock.json
+      - run: npm --prefix web/admin ci
+      - run: npm --prefix web/admin run build
+      - name: Committed dist must equal the fresh build
+        run: |
+          git diff --exit-code -- web/admin/dist internal/api/adminui/dist
+          untracked=$(git ls-files --others --exclude-standard -- web/admin/dist internal/api/adminui/dist)
+          if [ -n "$untracked" ]; then
+            echo "Build produced files that are not committed:"
+            echo "$untracked"
+            exit 1
+          fi
+      - name: The two dist copies must be identical
+        run: diff -r web/admin/dist internal/api/adminui/dist
 
   cross-compile:
-    name: Cross-compile (${{ matrix.goos }}/${{ matrix.goarch }})
+    name: Build (${{ matrix.goos }}/${{ matrix.goarch }})
     runs-on: ubuntu-latest
     strategy:
       fail-fast: false
       matrix:
         include:
-          - goos: linux
-            goarch: amd64
-          - goos: darwin
-            goarch: amd64
-          - goos: darwin
-            goarch: arm64
-          - goos: windows
-            goarch: amd64
+          - {goos: linux, goarch: amd64}
+          - {goos: linux, goarch: arm64}
+          - {goos: windows, goarch: amd64}
+          - {goos: darwin, goarch: arm64}
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-go@v5
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
           go-version-file: go.mod
           cache: true
-      - name: Download modules
-        run: go mod download
       - name: Build
         env:
           GOOS: ${{ matrix.goos }}
           GOARCH: ${{ matrix.goarch }}
         run: go build ./...
+
+  shell:
+    name: Shell scripts (syntax, shellcheck)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: bash -n
+        run: |
+          for f in e2e/*.sh e2e/vm/*.sh scripts/*.sh; do
+            bash -n "$f"
+          done
+      - name: shellcheck
+        run: shellcheck -x -S warning e2e/*.sh e2e/vm/*.sh scripts/*.sh
+
+  workflows:
+    name: Workflow lint (actionlint)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: go.mod
+          cache: true
+      - name: actionlint
+        run: go run github.com/rhysd/actionlint/cmd/actionlint@v1.7.9
+
+  compose:
+    name: Compose files validate
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: docker compose config
+        env:
+          BASTIO_ADMIN_JWT_SECRET: ci-only-placeholder-secret-0123456789
+        run: |
+          docker compose -f deploy/docker-compose.yml config --quiet
+          docker compose -f deploy/docker-compose.ha.yml config --quiet
+
+  test-install:
+    name: Installer sandbox tests
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: go.mod
+          cache: true
+      - run: make test-install
 
   e2e:
     name: E2E (${{ matrix.suite }})
@@ -123,20 +204,22 @@ jobs:
           --health-interval 5s --health-timeout 5s --health-retries 10
     env:
       BASTIO_E2E_EXTERNAL: "1"
-      BASTIO_DATABASE_URL: postgres://bastio:bastio@localhost:5432/bastio?sslmode=disable
-      BASTIO_REDIS_ADDR: localhost:6379
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-go@v5
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
           go-version-file: go.mod
           cache: true
-      - name: Install psql client
-        run: sudo apt-get update && sudo apt-get install -y postgresql-client
-      - name: Download modules
-        run: go mod download
+      # External mode talks to the service containers through psql and redis-cli.
+      - name: Install psql and redis-cli
+        run: sudo apt-get update && sudo apt-get install -y postgresql-client redis-tools
       - name: Run ${{ matrix.suite }} E2E
-        run: bash e2e/${{ matrix.suite }}.sh
+        run: bash e2e/${{ matrix.suite }}.sh 2>&1 | tee "$RUNNER_TEMP/e2e.log"; exit "${PIPESTATUS[0]}"
+        shell: bash
+      - name: Surface the log tail as an annotation
+        if: failure()
+        run: |
+          tail -n 25 "$RUNNER_TEMP/e2e.log" | tr -d '\r' | sed 's/%/%25/g' | paste -sd '|' | sed 's/^/::error title=E2E log tail::/'
 
   e2e-dataplane:
     name: E2E (dataplane, real WireGuard + nftables)
@@ -161,24 +244,61 @@ jobs:
           --health-cmd "redis-cli ping"
           --health-interval 5s --health-timeout 5s --health-retries 10
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-go@v5
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
           go-version-file: go.mod
           cache: true
       - name: Install data-plane test prerequisites
         run: |
           sudo apt-get update
-          sudo apt-get install -y postgresql-client wireguard-tools nftables iproute2
+          sudo apt-get install -y postgresql-client redis-tools wireguard-tools nftables iproute2
           sudo modprobe wireguard
-      - name: Download modules
-        run: go mod download
+      # sudo keeps the Go toolchain on PATH. The script isolates everything in
+      # network namespaces, so the runner itself is untouched.
       - name: Run real data-plane E2E (root + CAP_NET_ADMIN)
-        # sudo keeps the service URLs and the Go toolchain on PATH; the script
-        # isolates everything in network namespaces, so the runner is untouched.
         run: |
-          sudo env PATH="$PATH" \
+          set -o pipefail
+          sudo env PATH="$PATH" HOME="$HOME" GOCACHE="$(go env GOCACHE)" GOMODCACHE="$(go env GOMODCACHE)" \
             BASTIO_E2E_EXTERNAL=1 \
-            BASTIO_DATABASE_URL='postgres://bastio:bastio@localhost:5432/bastio?sslmode=disable' \
-            BASTIO_REDIS_ADDR=localhost:6379 \
-            bash e2e/dataplane.sh
+            BASTIO_DATABASE_URL="$BASTIO_DATABASE_URL" \
+            BASTIO_REDIS_ADDR="$BASTIO_REDIS_ADDR" \
+            bash e2e/dataplane.sh 2>&1 | tee "$RUNNER_TEMP/dp.log"
+      - name: Surface the log tail as an annotation
+        if: failure()
+        run: |
+          tail -n 25 "$RUNNER_TEMP/dp.log" | tr -d '\r' | sed 's/%/%25/g' | paste -sd '|' | sed 's/^/::error title=dataplane log tail::/'
+
+  e2e-vm:
+    name: E2E (dataplane in a KVM guest)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: go.mod
+          cache: true
+      - name: Enable KVM for the runner user
+        run: |
+          echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm4all.rules
+          sudo udevadm control --reload-rules
+          sudo udevadm trigger --name-match=kvm || true
+          if [ -e /dev/kvm ]; then
+            echo "kvm=yes" >> "$GITHUB_OUTPUT"
+          else
+            echo "kvm=no" >> "$GITHUB_OUTPUT"
+            echo "::notice title=KVM unavailable::This runner has no /dev/kvm, so the KVM guest data-plane test was skipped. It is not counted as a pass."
+          fi
+        id: kvm
+      - name: Install qemu
+        if: steps.kvm.outputs.kvm == 'yes'
+        run: sudo apt-get update && sudo apt-get install -y qemu-system-x86 cpio
+      - name: Run the KVM guest data-plane test
+        if: steps.kvm.outputs.kvm == 'yes'
+        run: |
+          set -o pipefail
+          bash e2e/vm/dataplane-vm.sh 2>&1 | tee "$RUNNER_TEMP/vm.log"
+      - name: Surface the log tail as an annotation
+        if: failure()
+        run: |
+          tail -n 25 "$RUNNER_TEMP/vm.log" | tr -d '\r' | sed 's/%/%25/g' | paste -sd '|' | sed 's/^/::error title=vm log tail::/'

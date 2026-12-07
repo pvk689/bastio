@@ -1,4 +1,5 @@
 #!/usr/bin/env bash
+# shellcheck disable=SC2034 # E2E_NAME and BASTIO_PID are read by the sourced lib.sh and its EXIT trap
 # Full control-plane happy path: SSO -> policy -> connect -> push -> revoke.
 set -euo pipefail
 E2E_NAME=main

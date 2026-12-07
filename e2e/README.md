@@ -95,7 +95,8 @@ export BASTIO_REDIS_DB=2    # matches the default E2E index; change it if the ex
 
 CI runs the three unprivileged scripts in the `e2e` job (a 3-suite matrix) and
 `dataplane.sh` in a separate job `e2e-dataplane` (run with `sudo`, with
-`wireguard-tools`/`nftables` preinstalled and the `wireguard` module). See `.github/workflows/ci.yml`.
+`wireguard-tools`/`nftables` preinstalled and the `wireguard` module). External mode needs the `psql` and
+`redis-cli` clients on the runner. See `.github/workflows/ci.yml`.
 
 ## Real KVM virtual machine: `e2e/vm/dataplane-vm.sh`
 
@@ -117,8 +118,8 @@ bash e2e/vm/dataplane-vm.sh
 Requirements: Linux x86_64 with `/dev/kvm` r/w, `qemu-system-x86_64`, `cpio`, `gzip`,
 `tar`, `curl`, `python3`, `timeout`, HTTPS to `dl-cdn.alpine...` (the first run downloads
 ~120 MiB of packages), ~1 GiB RAM. The script does not touch the project's Postgres/Redis/ports. The script
-does not run in CI (GitHub Actions does not expose `/dev/kvm`); it is a local verification
-run. Sample output: `=== summary: 46 passed, 0 failed ===` +
+runs in CI only when the runner exposes `/dev/kvm` (the `e2e-vm` job enables it through a udev rule and
+reports a skip notice when it is still missing, never a pass); otherwise it is a local verification run. Sample output: `=== summary: 46 passed, 0 failed ===` +
 `ALL VM DATA-PLANE CHECKS PASSED`, exit code 0.
 
 ## Covered scope

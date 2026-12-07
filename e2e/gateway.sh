@@ -1,4 +1,5 @@
 #!/usr/bin/env bash
+# shellcheck disable=SC2034 # E2E_NAME and BASTIO_PID are read by the sourced lib.sh and its EXIT trap
 # Multi-gateway path: registration, region preference, round-robin,
 # destination-aware session profiles, command delivery + ack, and fallback
 # to the embedded gateway.

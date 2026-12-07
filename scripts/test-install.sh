@@ -4,7 +4,7 @@
 # never touches the host's real /etc, /opt or /usr/local.
 set -eu
 
-REPO=$(CDPATH= cd -- "$(dirname "$0")/.." && pwd)
+REPO=$(CDPATH="" cd -- "$(dirname "$0")/.." && pwd)
 TMP=$(mktemp -d "${TMPDIR:-/tmp}/bastio-install-test.XXXXXX")
 trap 'rm -rf "$TMP"' EXIT HUP INT TERM
 PASS=0

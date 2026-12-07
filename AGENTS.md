@@ -280,6 +280,14 @@ BASTIO_E2E_EXTERNAL=1 BASTIO_DATABASE_URL='postgres://bastio:bastio@localhost:54
   BASTIO_REDIS_ADDR=localhost:6379 bash e2e/main.sh   # (likewise for gateway/ha)
 ```
 
+CI (`.github/workflows/`): `ci.yml` runs gofmt/vet/golangci-lint, `go test -race`, `go-pg`, the admin UI
+build (fails if the committed `dist` drifts from the source), cross-builds, shellcheck, actionlint, compose
+validation, `make test-install`, the E2E suites, the data-plane E2E and the KVM guest test (skipped with a notice
+when the runner has no `/dev/kvm`). `security.yml` runs gitleaks (config and allowlist in `.gitleaks.toml`),
+govulncheck and CodeQL. `release.yml` builds artifacts, checksums and GHCR images on `v*` tags; a manual run is a
+dry run that publishes nothing. Third-party actions are pinned by commit SHA and updated by Dependabot. Run the
+same linters locally before pushing: `golangci-lint run ./...`, `shellcheck -x -S warning e2e/*.sh e2e/vm/*.sh scripts/*.sh`.
+
 Pipe-to-shell installer (`scripts/install.sh`, see `docs/deployment.md §4`):
 since stdin is already taken by `curl`, the script **does not read stdin** but asks via `/dev/tty`;
 every value is also accepted via `BASTIO_*` variables (`sudo -E`) or flags. Without a TTY
