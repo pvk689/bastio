@@ -1,0 +1,184 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  go:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: true
+      - name: Download modules
+        run: go mod download
+      - name: Check formatting
+        run: |
+          unformatted=$(gofmt -l .)
+          if [ -n "$unformatted" ]; then
+            echo "Unformatted files:"
+            echo "$unformatted"
+            exit 1
+          fi
+      - name: Vet
+        run: go vet ./...
+      - name: Test
+        run: go test -race ./...
+      - name: Build
+        run: go build ./...
+
+  go-pg:
+    name: Go tests with Postgres (no skips)
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:16
+        env:
+          POSTGRES_USER: bastio
+          POSTGRES_PASSWORD: bastio
+          POSTGRES_DB: postgres
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U bastio -d postgres"
+          --health-interval 5s --health-timeout 5s --health-retries 10
+    env:
+      # Server (not a database): the tests create and drop scratch databases and
+      # run store.Migrate themselves. Redis is not needed (miniredis in-process).
+      BASTIO_TEST_PG_URL: postgres://bastio:bastio@localhost:5432/postgres?sslmode=disable
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: true
+      - name: Download modules
+        run: go mod download
+      - name: Postgres tests (fail on skip)
+        # scripts/test-pg.sh sets BASTIO_TEST_PG_REQUIRED=1 (missing URL => FAIL)
+        # and fails if any test in the packages is skipped.
+        run: bash scripts/test-pg.sh
+
+  cross-compile:
+    name: Cross-compile (${{ matrix.goos }}/${{ matrix.goarch }})
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - goos: linux
+            goarch: amd64
+          - goos: darwin
+            goarch: amd64
+          - goos: darwin
+            goarch: arm64
+          - goos: windows
+            goarch: amd64
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: true
+      - name: Download modules
+        run: go mod download
+      - name: Build
+        env:
+          GOOS: ${{ matrix.goos }}
+          GOARCH: ${{ matrix.goarch }}
+        run: go build ./...
+
+  e2e:
+    name: E2E (${{ matrix.suite }})
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        suite: [main, gateway, ha]
+    services:
+      postgres:
+        image: postgres:16
+        env:
+          POSTGRES_USER: bastio
+          POSTGRES_PASSWORD: bastio
+          POSTGRES_DB: bastio
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U bastio -d bastio"
+          --health-interval 5s --health-timeout 5s --health-retries 10
+      redis:
+        image: redis:7
+        ports:
+          - 6379:6379
+        options: >-
+          --health-cmd "redis-cli ping"
+          --health-interval 5s --health-timeout 5s --health-retries 10
+    env:
+      BASTIO_E2E_EXTERNAL: "1"
+      BASTIO_DATABASE_URL: postgres://bastio:bastio@localhost:5432/bastio?sslmode=disable
+      BASTIO_REDIS_ADDR: localhost:6379
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: true
+      - name: Install psql client
+        run: sudo apt-get update && sudo apt-get install -y postgresql-client
+      - name: Download modules
+        run: go mod download
+      - name: Run ${{ matrix.suite }} E2E
+        run: bash e2e/${{ matrix.suite }}.sh
+
+  e2e-dataplane:
+    name: E2E (dataplane, real WireGuard + nftables)
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:16
+        env:
+          POSTGRES_USER: bastio
+          POSTGRES_PASSWORD: bastio
+          POSTGRES_DB: bastio
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U bastio -d bastio"
+          --health-interval 5s --health-timeout 5s --health-retries 10
+      redis:
+        image: redis:7
+        ports:
+          - 6379:6379
+        options: >-
+          --health-cmd "redis-cli ping"
+          --health-interval 5s --health-timeout 5s --health-retries 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: true
+      - name: Install data-plane test prerequisites
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y postgresql-client wireguard-tools nftables iproute2
+          sudo modprobe wireguard
+      - name: Download modules
+        run: go mod download
+      - name: Run real data-plane E2E (root + CAP_NET_ADMIN)
+        # sudo keeps the service URLs and the Go toolchain on PATH; the script
+        # isolates everything in network namespaces, so the runner is untouched.
+        run: |
+          sudo env PATH="$PATH" \
+            BASTIO_E2E_EXTERNAL=1 \
+            BASTIO_DATABASE_URL='postgres://bastio:bastio@localhost:5432/bastio?sslmode=disable' \
+            BASTIO_REDIS_ADDR=localhost:6379 \
+            bash e2e/dataplane.sh

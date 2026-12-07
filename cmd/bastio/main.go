@@ -1,0 +1,1097 @@
+// bastio is the WireGuard client CLI with SSO device-flow login.
+package main
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"net/http"
+	"os"
+	"path/filepath"
+	"runtime"
+	"strconv"
+	"strings"
+	"time"
+
+	"github.com/pvk689/bastio/internal/keychain"
+	"github.com/pvk689/bastio/internal/tunnel"
+	"github.com/pvk689/bastio/pkg/client"
+	"github.com/spf13/cobra"
+	"golang.zx2c4.com/wireguard/wgctrl/wgtypes"
+	"gopkg.in/yaml.v3"
+)
+
+// newTunnelManager is overridden by unit tests to inject a fake netlink
+// configurer instead of touching real WireGuard interfaces.
+var newTunnelManager = func(out io.Writer) *tunnel.Manager {
+	return &tunnel.Manager{Out: out}
+}
+
+const (
+	serviceName   = "bastio"
+	refreshKey    = "refresh-token"
+	defaultAPIURL = "http://localhost:8080"
+	clientVersion = "0.2.0"
+)
+
+// stateProfile is the on-disk record of one WireGuard interface. The top-level
+// state fields still mirror profile 0 so old clients (and E2E scripts) keep
+// working with state.json files written by either version.
+type stateProfile struct {
+	Index        int      `json:"index"`
+	GatewayID    string   `json:"gateway_id"`
+	GatewayName  string   `json:"gateway_name"`
+	Interface    string   `json:"interface"`
+	PublicKey    string   `json:"public_key"`
+	ServerPubKey string   `json:"server_public_key"`
+	AssignedIP   string   `json:"assigned_ip"`
+	AssignedIPv6 string   `json:"assigned_ipv6"`
+	Endpoint     string   `json:"endpoint"`
+	AllowedIPs   []string `json:"allowed_ips"`
+	DNS          string   `json:"dns"`
+	MTU          int      `json:"mtu"`
+
+	// Recorded by connect so teardown can restore the pre-VPN routes without
+	// resolving the endpoint hostname (ip route get rejects hostnames).
+	EndpointIPs []string `json:"endpoint_ips,omitempty"`
+	Gateway4    string   `json:"orig_gateway4,omitempty"`
+	Dev4        string   `json:"orig_dev4,omitempty"`
+	Gateway6    string   `json:"orig_gateway6,omitempty"`
+	Dev6        string   `json:"orig_dev6,omitempty"`
+	DNSService  string   `json:"dns_service,omitempty"`
+	// DNSResolved: connect configured DNS via resolvectl on this link, so
+	// teardown reverts it (absent = skipped, never revert).
+	DNSResolved bool `json:"dns_resolved,omitempty"`
+}
+
+var (
+	errNoSession = errors.New("no active session")
+)
+
+// sessionGoneError reports that the server-side session can no longer be
+// used (revoked, expired, reuse detected).
+type sessionGoneError struct{ msg string }
+
+func (e *sessionGoneError) Error() string { return e.msg }
+
+// sessionDead reports whether err means the session is unusable for good, as
+// opposed to a transient network failure worth retrying.
+func sessionDead(err error) bool {
+	var gone *sessionGoneError
+	if errors.Is(err, errNoSession) || errors.As(err, &gone) {
+		return true
+	}
+	var apiErr *client.Error
+	if errors.As(err, &apiErr) {
+		return apiErr.Status == http.StatusUnauthorized || apiErr.Status == http.StatusForbidden ||
+			apiErr.Status == http.StatusBadRequest
+	}
+	return false
+}
+
+type state struct {
+	AccessToken   string    `json:"access_token"`
+	ExpiresAt     time.Time `json:"expires_at"`
+	PolicyVersion int       `json:"policy_version"`
+	PublicKey     string    `json:"public_key"`
+	AssignedIP    string    `json:"assigned_ip"`
+	Interface     string    `json:"interface"`
+	Connected     bool      `json:"connected"`
+
+	Profiles []stateProfile `json:"profiles,omitempty"`
+}
+
+// stateInterfaces returns every interface recorded in state.json. States
+// written before multi-profile support only have the top-level interface.
+func stateInterfaces(st state) []string {
+	var out []string
+	seen := map[string]bool{}
+	add := func(name string) {
+		if name != "" && !seen[name] {
+			seen[name] = true
+			out = append(out, name)
+		}
+	}
+	for _, p := range st.Profiles {
+		add(p.Interface)
+	}
+	add(st.Interface)
+	return out
+}
+
+// downState tears down every interface recorded in st. For a full-tunnel
+// profile it restores the original default route first: Up replaces the
+// default route, so deleting the interface otherwise leaves no route to the
+// control plane and the revoke call that follows fails, leaking the peer and
+// its IP lease. Teardown still happens before the revoke call.
+func downState(ctx context.Context, errOut io.Writer, st state, dry bool) error {
+	mgr := newTunnelManager(errOut)
+	restores := map[string]tunnel.Restore{}
+	for _, p := range st.Profiles {
+		restores[p.Interface] = tunnel.Restore{Endpoint: p.Endpoint, UpInfo: tunnel.UpInfo{
+			EndpointIPs: p.EndpointIPs, Gateway4: p.Gateway4, Dev4: p.Dev4,
+			Gateway6: p.Gateway6, Dev6: p.Dev6, DNSService: p.DNSService,
+			DNSResolved: p.DNSResolved,
+		}}
+	}
+	var firstErr error
+	for _, iface := range stateInterfaces(st) {
+		if err := mgr.DownRestore(ctx, iface, restores[iface], dry); err != nil && firstErr == nil {
+			firstErr = err
+		}
+	}
+	return firstErr
+}
+
+// stateProfiles returns stored profiles, synthesising one from the legacy
+// top-level fields when reading an older state.json.
+func stateProfiles(st state) []stateProfile {
+	if len(st.Profiles) > 0 {
+		return st.Profiles
+	}
+	return []stateProfile{{
+		Index:       0,
+		GatewayID:   "",
+		GatewayName: "embedded",
+		Interface:   st.Interface,
+		PublicKey:   st.PublicKey,
+		AssignedIP:  st.AssignedIP,
+	}}
+}
+
+// profileInterface derives the local interface name for a profile. Profile 0
+// keeps the configured name ("wg0"); later profiles append their index to the
+// name stem ("wg1", "wg2", ...).
+func profileInterface(base string, index int) string {
+	if index <= 0 {
+		return base
+	}
+	stem := strings.TrimRight(base, "0123456789")
+	if stem == "" {
+		stem = "wg"
+	}
+	name := stem + strconv.Itoa(index)
+	// A base that already ends in digits can regenerate itself (base "wg2",
+	// index 2). Two profiles must never share an interface: the second
+	// `wg setconf` would overwrite the first and teardown would leak one.
+	for name == base {
+		stem += "-"
+		name = stem + strconv.Itoa(index)
+	}
+	return name
+}
+
+// localInterface is the interface name used on this machine. macOS only
+// accepts utunN; elsewhere the (validated) name from the control plane is the
+// stem. The name never selects an existing device: connect fails if the
+// interface already exists and rollback only removes interfaces it created.
+func localInterface(base string, index int) string {
+	if runtime.GOOS == "darwin" {
+		return fmt.Sprintf("utun%d", 200+index)
+	}
+	return profileInterface(base, index)
+}
+
+// profileConfigPath keeps wg.conf for profile 0 for backward compatibility
+// (notably the peer-recovery path) and puts later profiles in wg-N.conf.
+func profileConfigPath(index int) string {
+	if index <= 0 {
+		return filepath.Join(configDir(), "wg.conf")
+	}
+	return filepath.Join(configDir(), fmt.Sprintf("wg-%d.conf", index))
+}
+
+func removeProfileConfigs() {
+	matches, _ := filepath.Glob(filepath.Join(configDir(), "wg*.conf"))
+	for _, path := range matches {
+		_ = os.Remove(path)
+	}
+}
+
+// sessionProfiles normalises the server response: older servers send no
+// profiles, and a partial profile 0 is completed from the flat fields.
+func sessionProfiles(sc *client.SessionConfig) []client.SessionProfile {
+	profiles := sc.EffectiveProfiles()
+	if len(profiles) == 0 {
+		return profiles
+	}
+	first := &profiles[0]
+	first.Index = 0
+	if first.Interface == "" {
+		first.Interface = sc.Interface
+	}
+	if first.ServerPubKey == "" {
+		first.ServerPubKey = sc.ServerPubKey
+	}
+	if first.Endpoint == "" {
+		first.Endpoint = sc.Endpoint
+	}
+	if first.AssignedIP == "" {
+		first.AssignedIP = sc.AssignedIP
+	}
+	if first.AssignedIPv6 == "" {
+		first.AssignedIPv6 = sc.AssignedIPv6
+	}
+	if len(first.AllowedIPs) == 0 {
+		first.AllowedIPs = sc.AllowedIPs
+	}
+	if first.DNS == "" {
+		first.DNS = sc.DNS
+	}
+	if first.MTU == 0 {
+		first.MTU = sc.MTU
+	}
+	if first.GatewayName == "" {
+		first.GatewayName = "embedded"
+	}
+	return profiles
+}
+
+var jsonOutput bool
+
+func main() {
+	root := &cobra.Command{
+		Use:   "bastio",
+		Short: "WireGuard Bastio client with SSO",
+		Long: "Bastio client: sign in with SSO using the device flow, then connect WireGuard " +
+			"under user/group policy.\nConfig: BASTIO_API_URL or ~/.config/bastio/config.yaml (api_url).\n" +
+			"Secrets are stored in the OS keychain; state, key and config files are mode 0600.",
+		Example:       "  bastio login\n  bastio connect --dry-run\n  bastio status --json\n  bastio disconnect",
+		Version:       clientVersion,
+		SilenceUsage:  true,
+		SilenceErrors: true,
+	}
+	root.PersistentFlags().BoolVar(&jsonOutput, "json", false, "print JSON for scripts")
+	root.AddCommand(
+		loginCmd(), logoutCmd(), connectCmd(), disconnectCmd(),
+		statusCmd(), whoamiCmd(), renewCmd(), policyCmd(),
+	)
+	if err := root.Execute(); err != nil {
+		fmt.Fprintln(os.Stderr, "bastio:", err)
+		var apiErr *client.Error
+		if errors.As(err, &apiErr) {
+			switch {
+			case apiErr.Status == http.StatusUnauthorized:
+				fmt.Fprintln(os.Stderr, "hint: run 'bastio login' to sign in again.")
+			case apiErr.Status == http.StatusForbidden:
+				fmt.Fprintln(os.Stderr, "hint: ask an admin to add a rule for this user/group ('bastio whoami' to see your groups).")
+			}
+		}
+		os.Exit(1)
+	}
+}
+
+func printJSON(cmd *cobra.Command, v any) error {
+	b, err := json.MarshalIndent(v, "", "  ")
+	if err != nil {
+		return err
+	}
+	fmt.Fprintln(cmd.OutOrStdout(), string(b))
+	return nil
+}
+
+func configDir() string {
+	// Use the keychain helper so a relative XDG_CONFIG_HOME resolves the
+	// same way for state/config files and for stored secrets.
+	return filepath.Join(keychain.ConfigDir(), "bastio")
+}
+
+func apiURL() string {
+	if v := os.Getenv("BASTIO_API_URL"); v != "" {
+		return strings.TrimRight(v, "/")
+	}
+	b, err := os.ReadFile(filepath.Join(configDir(), "config.yaml"))
+	if err == nil {
+		var cfg struct {
+			APIURL string `yaml:"api_url"`
+		}
+		if yaml.Unmarshal(b, &cfg) == nil && cfg.APIURL != "" {
+			return strings.TrimRight(cfg.APIURL, "/")
+		}
+	}
+	return defaultAPIURL
+}
+
+func newClient() *client.Client {
+	c := client.New(apiURL())
+	c.RequireSecure = os.Getenv("BASTIO_ALLOW_INSECURE_HTTP") != "1"
+	c.SetDevice(goOS(), clientVersion, os.Getenv("BASTIO_MANAGED") == "1")
+	return c
+}
+
+func goOS() string {
+	if v := os.Getenv("BASTIO_DEVICE_OS"); v != "" {
+		return v
+	}
+	return runtime.GOOS
+}
+
+func statePath() string { return filepath.Join(configDir(), "state.json") }
+
+// loadStateErr reads state.json; a missing file is an empty state, a corrupt
+// one is an error.
+func loadStateErr() (state, error) {
+	var st state
+	b, err := os.ReadFile(statePath())
+	if err != nil {
+		if os.IsNotExist(err) {
+			return st, nil
+		}
+		return st, err
+	}
+	if err := json.Unmarshal(b, &st); err != nil {
+		return state{}, fmt.Errorf("state.json is corrupt: %w", err)
+	}
+	return st, nil
+}
+
+// loadState never fails: a corrupt state.json is moved aside to
+// state.json.corrupt (kept for inspection, not silently overwritten) and a
+// warning is printed. `bastio disconnect` can still recover the tunnel from
+// wg.key/wg*.conf.
+func loadState() state {
+	st, err := loadStateErr()
+	if err != nil {
+		fmt.Fprintln(os.Stderr, "warning:", err, "- moved to state.json.corrupt")
+		_ = os.Rename(statePath(), statePath()+".corrupt")
+		return state{}
+	}
+	return st
+}
+
+// saveState writes state.json atomically (temp file in the same directory,
+// fsync, mode 0600, rename) so a crash never leaves a truncated file and a
+// loose pre-existing mode is never inherited.
+func saveState(st state) error {
+	dir := configDir()
+	if err := os.MkdirAll(dir, 0700); err != nil {
+		return err
+	}
+	b, err := json.MarshalIndent(st, "", "  ")
+	if err != nil {
+		return err
+	}
+	tmp, err := os.CreateTemp(dir, "state-*.tmp")
+	if err != nil {
+		return err
+	}
+	name := tmp.Name()
+	fail := func(err error) error {
+		_ = tmp.Close()
+		_ = os.Remove(name)
+		return err
+	}
+	if err := tmp.Chmod(0600); err != nil {
+		return fail(err)
+	}
+	if _, err := tmp.Write(b); err != nil {
+		return fail(err)
+	}
+	if err := tmp.Sync(); err != nil {
+		return fail(err)
+	}
+	if err := tmp.Close(); err != nil {
+		_ = os.Remove(name)
+		return err
+	}
+	if err := os.Rename(name, statePath()); err != nil {
+		_ = os.Remove(name)
+		return err
+	}
+	return nil
+}
+
+// updateState applies fn to the freshest state.json under state.lock. Every
+// read-modify-write goes through it so a concurrent `bastio status` refreshing
+// the token cannot overwrite the connection record written by `bastio connect`.
+func updateState(fn func(*state)) error {
+	lock, err := acquireLock("state.lock")
+	if err != nil {
+		return err
+	}
+	defer lock.release()
+	st, err := loadStateErr()
+	if err != nil {
+		_ = os.Rename(statePath(), statePath()+".corrupt")
+		st = state{}
+	}
+	fn(&st)
+	return saveState(st)
+}
+
+func clearState() {
+	_ = os.Remove(statePath())
+	removeProfileConfigs()
+}
+
+func ensureAccess(ctx context.Context, c *client.Client, st *state) (string, error) {
+	if st.AccessToken != "" && time.Now().Add(30*time.Second).Before(st.ExpiresAt) {
+		return st.AccessToken, nil
+	}
+	lock, err := acquireSessionLock()
+	if err != nil {
+		return "", err
+	}
+	defer lock.release()
+
+	// Re-read under the lock: another CLI process may already have rotated
+	// the refresh token. Refreshing the stale value would trigger reuse
+	// detection and revoke every session.
+	disk := loadState()
+	if disk.AccessToken != "" && time.Now().Add(30*time.Second).Before(disk.ExpiresAt) {
+		st.AccessToken = disk.AccessToken
+		st.ExpiresAt = disk.ExpiresAt
+		return st.AccessToken, nil
+	}
+	refresh, err := loadRefreshToken()
+	if err != nil {
+		return "", err
+	}
+	tokens, err := c.Refresh(ctx, refresh)
+	if err != nil {
+		if isCode(err, "reuse_detected") {
+			_ = keychain.Delete(serviceName, refreshKey)
+			_ = updateState(func(d *state) { d.AccessToken = ""; d.ExpiresAt = time.Time{} })
+			st.AccessToken = ""
+			st.ExpiresAt = time.Time{}
+			return "", &sessionGoneError{"refresh token reuse detected: all sessions revoked, run 'bastio login'"}
+		}
+		return "", fmt.Errorf("refresh failed: %w", err)
+	}
+	if err := keychain.Set(serviceName, refreshKey, tokens.RefreshToken); err != nil {
+		return "", fmt.Errorf("store refresh token: %w", err)
+	}
+	expires := time.Now().Add(time.Duration(tokens.ExpiresIn) * time.Second)
+	// Merge only the token fields into the current file: connect/disconnect
+	// may have changed the connection record during the round trip.
+	if err := updateState(func(d *state) { d.AccessToken = tokens.AccessToken; d.ExpiresAt = expires }); err != nil {
+		return "", err
+	}
+	st.AccessToken = tokens.AccessToken
+	st.ExpiresAt = expires
+	return st.AccessToken, nil
+}
+
+func isCode(err error, code string) bool {
+	var e *client.Error
+	return errors.As(err, &e) && e.Code == code
+}
+
+func loadOrCreateKey() (wgtypes.Key, string, error) {
+	dir := configDir()
+	if err := os.MkdirAll(dir, 0700); err != nil {
+		return wgtypes.Key{}, "", err
+	}
+	path := filepath.Join(dir, "wg.key")
+	b, err := os.ReadFile(path)
+	if err == nil {
+		k, err := wgtypes.ParseKey(strings.TrimSpace(string(b)))
+		return k, path, err
+	}
+	if !os.IsNotExist(err) {
+		return wgtypes.Key{}, "", err
+	}
+	k, err := wgtypes.GeneratePrivateKey()
+	if err != nil {
+		return wgtypes.Key{}, "", err
+	}
+	if err := os.WriteFile(path, []byte(k.String()+"\n"), 0600); err != nil {
+		return wgtypes.Key{}, "", err
+	}
+	return k, path, nil
+}
+
+// newKeyPair generates and stores a fresh key for each connect. Reusing a
+// key after a dry run or an interrupted connect collides with the peer the
+// server already registered for that public key.
+func newKeyPair() (wgtypes.Key, string, error) {
+	dir := configDir()
+	if err := os.MkdirAll(dir, 0700); err != nil {
+		return wgtypes.Key{}, "", err
+	}
+	k, err := wgtypes.GeneratePrivateKey()
+	if err != nil {
+		return wgtypes.Key{}, "", err
+	}
+	path := filepath.Join(dir, "wg.key")
+	if err := os.WriteFile(path, []byte(k.String()+"\n"), 0600); err != nil {
+		return wgtypes.Key{}, "", err
+	}
+	if err := os.Chmod(path, 0600); err != nil {
+		return wgtypes.Key{}, "", err
+	}
+	return k, path, nil
+}
+
+// rollbackConnect removes the server-side peer/IP lease and revokes the
+// session when a connect fails after the server accepted the peer. There is
+// no API to remove only the peer, so the session must be re-established by a
+// fresh login; the caller is told to do so explicitly. Only interfaces this
+// connect created are removed, and they go through downState so a full-tunnel
+// default route is restored before the interface disappears (otherwise the
+// revoke call below has no route to the control plane).
+func rollbackConnect(ctx context.Context, errOut io.Writer, c *client.Client,
+	access, publicKey, assignedIP string, created []stateProfile, dry bool, cause error) error {
+	var problems []string
+	if !dry && len(created) > 0 {
+		// Teardown output belongs on stderr: stdout stays script-friendly.
+		if err := downState(ctx, errOut, state{Profiles: created}, false); err != nil {
+			problems = append(problems, fmt.Sprintf("local teardown: %v", err))
+		}
+	}
+	if err := c.Disconnect(ctx, access, publicKey, assignedIP); err != nil {
+		problems = append(problems, fmt.Sprintf("server rollback: %v", err))
+	}
+	_ = keychain.Delete(serviceName, refreshKey)
+	clearState()
+	detail := ""
+	if len(problems) > 0 {
+		detail = " (" + strings.Join(problems, "; ") + ")"
+	}
+	return fmt.Errorf("bring up tunnel: %w; server-side peer and session rolled back, local state cleared: run 'bastio login' again%s", cause, detail)
+}
+
+func loginCmd() *cobra.Command {
+	return &cobra.Command{
+		Use:   "login",
+		Short: "Authenticate with SSO (device flow)",
+		RunE: func(cmd *cobra.Command, args []string) error {
+			ctx := cmd.Context()
+			if cur := loadState(); cur.Connected || cur.PublicKey != "" || len(cur.Profiles) > 0 {
+				// A new login would not tear the tunnel down, and replacing the
+				// token files while a peer is registered orphans it.
+				return fmt.Errorf("already connected; run bastio disconnect first\nhint: bastio disconnect (works even when the session has expired)")
+			}
+			c := newClient()
+			dc, err := c.StartDevice(ctx)
+			if err != nil {
+				return fmt.Errorf("start device flow: %w", err)
+			}
+			// Instructions are progress, not result: in --json mode stdout
+			// must contain only the JSON object so scripts can pipe to jq.
+			progress := cmd.OutOrStdout()
+			if jsonOutput {
+				progress = cmd.ErrOrStderr()
+			}
+			fmt.Fprintf(progress, "Open %s and enter the code: %s\n", dc.VerificationURI, dc.UserCode)
+			if dc.ExpiresIn > 0 {
+				fmt.Fprintf(progress, "Code expires in %d seconds.\n", dc.ExpiresIn)
+			}
+			// Progress goes to stderr so scripts can still capture the code
+			// and result on stdout without scraping spinner output.
+			fmt.Fprintln(cmd.ErrOrStderr(), "Waiting for approval in the browser... (Ctrl-C to cancel)")
+			interval := time.Duration(dc.Interval) * time.Nanosecond
+			if interval < time.Second || interval > 30*time.Second {
+				interval = 5 * time.Second
+			}
+			timeout := time.Duration(dc.ExpiresIn) * time.Second
+			if timeout <= 0 {
+				timeout = 10 * time.Minute
+			}
+			waitCtx, cancel := context.WithTimeout(ctx, timeout)
+			defer cancel()
+			ticker := time.NewTicker(interval)
+			defer ticker.Stop()
+			for {
+				tokens, err := c.PollDevice(waitCtx, dc.DeviceCode)
+				if err == nil {
+					if err := keychain.Set(serviceName, refreshKey, tokens.RefreshToken); err != nil {
+						return fmt.Errorf("store refresh token: %w", err)
+					}
+					expires := time.Now().Add(time.Duration(tokens.ExpiresIn) * time.Second)
+					if err := updateState(func(d *state) {
+						*d = state{AccessToken: tokens.AccessToken, ExpiresAt: expires}
+					}); err != nil {
+						return err
+					}
+					if jsonOutput {
+						out := map[string]any{"logged_in": true}
+						if tokens.User != nil {
+							out["user"] = tokens.User.Email
+							out["groups"] = tokens.User.Groups
+						}
+						return printJSON(cmd, out)
+					}
+					if tokens.User != nil {
+						fmt.Fprintf(cmd.OutOrStdout(), "Logged in: %s (%s)\n",
+							tokens.User.Email, strings.Join(tokens.User.Groups, ", "))
+					} else {
+						fmt.Fprintln(cmd.OutOrStdout(), "Logged in.")
+					}
+					return nil
+				}
+				if isCode(err, "authorization_pending") {
+					select {
+					case <-waitCtx.Done():
+						return fmt.Errorf("login timed out")
+					case <-ticker.C:
+						continue
+					}
+				}
+				return fmt.Errorf("device auth failed: %w", err)
+			}
+		},
+	}
+}
+
+func logoutCmd() *cobra.Command {
+	return &cobra.Command{
+		Use:   "logout",
+		Short: "Revoke tokens and clear local session",
+		RunE: func(cmd *cobra.Command, args []string) error {
+			ctx := cmd.Context()
+			st := loadState()
+			refresh, refreshErr := loadRefreshToken()
+			shouldRevoke := st.AccessToken != "" || refreshErr == nil
+			warn := cmd.ErrOrStderr()
+
+			// A connected peer must be torn down before the credentials are
+			// revoked, otherwise later commands cannot clean it up. Local
+			// teardown never depends on the token: it must still run when the
+			// session already expired, was revoked, or the user was disabled.
+			// Every profile has its own interface, so all of them come down.
+			if st.Connected || st.PublicKey != "" || st.AssignedIP != "" || st.Interface != "" || len(st.Profiles) > 0 {
+				if err := downState(ctx, cmd.ErrOrStderr(), st, false); err != nil {
+					fmt.Fprintln(warn, "warning: teardown:", err)
+				}
+				if st.PublicKey != "" || st.AssignedIP != "" {
+					c := newClient()
+					access, err := ensureAccess(ctx, c, &st)
+					if err != nil {
+						fmt.Fprintln(warn, "warning: server-side peer not removed (session unusable):", err)
+					} else if err := c.Disconnect(ctx, access, st.PublicKey, st.AssignedIP); err != nil {
+						fmt.Fprintln(warn, "warning: teardown:", err)
+					}
+				}
+				// ensureAccess may have rotated the refresh token.
+				refresh, refreshErr = loadRefreshToken()
+			}
+
+			if shouldRevoke {
+				c := newClient()
+				token := st.AccessToken
+				if refreshErr == nil {
+					// /logout accepts a refresh token as the bearer and
+					// revokes the whole session, even after Disconnect.
+					token = refresh
+				}
+				if token != "" {
+					if err := c.Logout(ctx, token); err != nil {
+						fmt.Fprintln(warn, "warning: revoke:", err)
+					}
+				}
+			}
+			_ = keychain.Delete(serviceName, refreshKey)
+			clearState()
+			if jsonOutput {
+				return printJSON(cmd, map[string]any{"logged_out": true})
+			}
+			fmt.Println("Logged out.")
+			return nil
+		},
+	}
+}
+
+func connectCmd() *cobra.Command {
+	var dry bool
+	cmd := &cobra.Command{
+		Use:   "connect",
+		Short: "Establish a WireGuard tunnel",
+		RunE: func(cmd *cobra.Command, args []string) error {
+			ctx := cmd.Context()
+			c := newClient()
+			st := loadState()
+			// A dry-run connect also leaves a peer on the server, so any
+			// recorded public key means an active session must be torn down
+			// before a new one is created.
+			if st.PublicKey != "" {
+				return fmt.Errorf("already connected; run bastio disconnect first")
+			}
+			access, err := ensureAccess(ctx, c, &st)
+			if err != nil {
+				return err
+			}
+			// A fresh key avoids colliding with a peer left by a dry run or
+			// an interrupted connect on the server.
+			key, _, err := newKeyPair()
+			if err != nil {
+				return err
+			}
+			fmt.Fprintln(cmd.ErrOrStderr(), "Requesting peer configuration from the control plane...")
+			sc, err := c.Connect(ctx, access, key.PublicKey().String())
+			if err != nil {
+				return fmt.Errorf("connect: %w", err)
+			}
+			profiles := sessionProfiles(sc)
+			base := profiles[0].Interface
+			if base == "" {
+				base = "wg0"
+			}
+			publicKey := key.PublicKey().String()
+			// One keypair is shared by every profile; only the interface,
+			// address and allowed destinations differ between gateways.
+			cfgFor := func(index int, p client.SessionProfile) tunnel.Config {
+				return tunnel.Config{
+					Interface: localInterface(base, index), PrivateKey: key.String(),
+					Address: p.AssignedIP, AddressIPv6: p.AssignedIPv6,
+					ServerKey: p.ServerPubKey, Endpoint: p.Endpoint, AllowedIPs: p.AllowedIPs,
+					DNS: p.DNS, MTU: p.MTU, Keepalive: 25,
+				}
+			}
+			var created []stateProfile
+			rollback := func(cause error) error {
+				return rollbackConnect(ctx, cmd.ErrOrStderr(), c, access, publicKey,
+					profiles[0].AssignedIP, created, dry, cause)
+			}
+			// Nothing from the server is trusted: validate every value before
+			// it reaches wg.conf or a command line (a newline in DNS would
+			// inject PostUp into the wg-quick file).
+			for i, p := range profiles {
+				if err := tunnel.Validate(cfgFor(i, p)); err != nil {
+					return rollback(fmt.Errorf("invalid configuration from server (profile %d): %w", i, err))
+				}
+			}
+			mgr := newTunnelManager(cmd.OutOrStdout())
+			mgr.Warn = cmd.ErrOrStderr() // warnings never pollute stdout/--json
+			for i, p := range profiles {
+				cfg := cfgFor(i, p)
+				confPath := profileConfigPath(i)
+				if err := os.WriteFile(confPath, []byte(tunnel.Render(cfg)), 0600); err != nil {
+					return rollback(err)
+				}
+				// WriteFile only applies the mode on creation; tighten a
+				// config left behind by an older/looser version too.
+				if err := os.Chmod(confPath, 0600); err != nil {
+					return rollback(err)
+				}
+				sp := stateProfile{
+					Index: i, GatewayID: p.GatewayID, GatewayName: p.GatewayName,
+					Interface: cfg.Interface, PublicKey: publicKey,
+					ServerPubKey: p.ServerPubKey, AssignedIP: p.AssignedIP,
+					AssignedIPv6: p.AssignedIPv6, Endpoint: p.Endpoint,
+					AllowedIPs: p.AllowedIPs, DNS: p.DNS, MTU: p.MTU,
+				}
+				err := mgr.Up(ctx, cfg, confPath, dry)
+				if info, ok := mgr.Info[cfg.Interface]; ok {
+					sp.EndpointIPs, sp.Gateway4, sp.Dev4 = info.EndpointIPs, info.Gateway4, info.Dev4
+					sp.Gateway6, sp.Dev6, sp.DNSService = info.Gateway6, info.Dev6, info.DNSService
+					sp.DNSResolved = info.DNSResolved
+				}
+				if err != nil {
+					// Up may have partially configured the interface, but only
+					// when it created it: never remove a device that already
+					// existed under that name.
+					if !errors.Is(err, tunnel.ErrNotCreated) {
+						created = append(created, sp)
+					}
+					return rollback(err)
+				}
+				created = append(created, sp)
+			}
+
+			if err := updateState(func(d *state) {
+				d.Connected = !dry
+				d.PublicKey = publicKey
+				// Top-level fields continue to describe profile 0 exactly.
+				d.AssignedIP = profiles[0].AssignedIP
+				d.Interface = created[0].Interface
+				d.PolicyVersion = sc.PolicyVersion
+				d.Profiles = created
+				// Keep the tokens another process may have just refreshed.
+				if d.AccessToken == "" {
+					d.AccessToken, d.ExpiresAt = st.AccessToken, st.ExpiresAt
+				}
+			}); err != nil {
+				return rollback(err)
+			}
+			if jsonOutput {
+				return printJSON(cmd, map[string]any{
+					"connected": !dry, "assigned_ip": profiles[0].AssignedIP,
+					"policy_version": sc.PolicyVersion, "endpoint": profiles[0].Endpoint,
+					"profiles": created,
+				})
+			}
+			fmt.Printf("Connected · %s · policy v%d · %s\n", profiles[0].AssignedIP, sc.PolicyVersion, profiles[0].Endpoint)
+			if len(profiles[0].AllowedIPs) == 0 {
+				fmt.Println("Policy allows no destinations.")
+			}
+			return nil
+		},
+	}
+	cmd.Flags().BoolVar(&dry, "dry-run", false, "write the config and print commands without changing the network")
+	return cmd
+}
+
+func disconnectCmd() *cobra.Command {
+	var dry bool
+	cmd := &cobra.Command{
+		Use:   "disconnect",
+		Short: "Tear down the tunnel and revoke the session",
+		RunE: func(cmd *cobra.Command, args []string) error {
+			ctx := cmd.Context()
+			st := loadState()
+			if st.PublicKey == "" && st.AssignedIP == "" {
+				// state.json may have been deleted after a failed connect.
+				// Recover every profile from the local WireGuard files so all
+				// interfaces come down, not just profile 0's. The API call
+				// below still uses the shared peer key and first IPv4 lease.
+				publicKey, recovered, err := recoverConnectionFromFiles()
+				if err != nil {
+					return err
+				}
+				st.PublicKey = publicKey
+				st.Profiles = make([]stateProfile, 0, len(recovered))
+				for i, p := range recovered {
+					st.Profiles = append(st.Profiles, stateProfile{
+						Index: i, Interface: p.Interface, PublicKey: publicKey,
+						AssignedIP: p.AssignedIP,
+					})
+				}
+				st.AssignedIP = recovered[0].AssignedIP
+				st.Interface = recovered[0].Interface
+			}
+			// Local teardown comes first and never depends on the token: when
+			// the session expired, was revoked or the user was disabled the
+			// refresh fails, yet wg and (for a full tunnel) the default route
+			// must still be undone. Every profile has its own interface.
+			// Progress goes to stderr so stdout stays unchanged.
+			if err := downState(ctx, cmd.ErrOrStderr(), st, dry); err != nil {
+				fmt.Fprintln(cmd.ErrOrStderr(), "warning: teardown:", err)
+			}
+			c := newClient()
+			access, err := ensureAccess(ctx, c, &st)
+			switch {
+			case err != nil && sessionDead(err):
+				// Nothing left to revoke server-side (the reaper/admin already
+				// removed the peer): finish the local cleanup.
+				fmt.Fprintln(cmd.ErrOrStderr(), "note: the server session is no longer valid:", err)
+			case err != nil:
+				return fmt.Errorf("tunnel removed locally, but the server session could not be revoked: %w\nhint: retry 'bastio disconnect' when the control plane is reachable", err)
+			default:
+				if err := c.Disconnect(ctx, access, st.PublicKey, st.AssignedIP); err != nil {
+					if !sessionDead(err) {
+						return fmt.Errorf("disconnect: %w", err)
+					}
+					// The cached access token still looked valid locally but the
+					// server already revoked the session (admin revoke, user
+					// disabled): nothing left to revoke, finish locally.
+					fmt.Fprintln(cmd.ErrOrStderr(), "note: the server session is no longer valid:", err)
+				}
+			}
+			if err := updateState(func(d *state) {
+				d.Connected = false
+				d.PublicKey = ""
+				d.AssignedIP = ""
+				d.Interface = ""
+				d.Profiles = nil
+				d.AccessToken = ""
+				d.ExpiresAt = time.Time{}
+			}); err != nil {
+				return err
+			}
+			// The session is gone; a leftover refresh token would only
+			// produce invalid_grant on the next command.
+			_ = keychain.Delete(serviceName, refreshKey)
+			removeProfileConfigs()
+			if jsonOutput {
+				return printJSON(cmd, map[string]any{"disconnected": true})
+			}
+			fmt.Fprintln(cmd.OutOrStdout(), "Disconnected; session revoked.")
+			return nil
+		},
+	}
+	cmd.Flags().BoolVar(&dry, "dry-run", false, "do not change the network")
+	return cmd
+}
+
+func statusCmd() *cobra.Command {
+	return &cobra.Command{
+		Use:   "status",
+		Short: "Show connection, expiry and policy version",
+		RunE: func(cmd *cobra.Command, args []string) error {
+			ctx := cmd.Context()
+			c := newClient()
+			st := loadState()
+			access, err := ensureAccess(ctx, c, &st)
+			if err != nil {
+				return err
+			}
+			info, err := c.Current(ctx, access)
+			if err != nil {
+				return err
+			}
+			if jsonOutput {
+				return printJSON(cmd, map[string]any{
+					"user":           info["user"],
+					"policy_version": info["policy_version"],
+					"expires_at":     st.ExpiresAt.Format(time.RFC3339),
+					"connected":      st.Connected,
+					"interface":      st.Interface,
+					"assigned_ip":    st.AssignedIP,
+					"profiles":       stateProfiles(st),
+				})
+			}
+			printIdentity(cmd.OutOrStdout(), info)
+			fmt.Fprintf(cmd.OutOrStdout(), "policy version : %s\n", formatVersion(info["policy_version"]))
+			fmt.Fprintf(cmd.OutOrStdout(), "session expires: %s\n", st.ExpiresAt.Format(time.RFC3339))
+			if st.Connected {
+				fmt.Fprintf(cmd.OutOrStdout(), "tunnel         : %s (%s)\n", st.Interface, st.AssignedIP)
+			} else {
+				fmt.Fprintln(cmd.OutOrStdout(), "tunnel         : not connected")
+			}
+			// The lines above are parsed by scripts: only append extra detail
+			// when more than one gateway profile is present.
+			profiles := stateProfiles(st)
+			if len(profiles) > 1 {
+				for _, p := range profiles {
+					name := p.GatewayName
+					if name == "" {
+						name = p.GatewayID
+					}
+					if name == "" {
+						name = "embedded"
+					}
+					label := fmt.Sprintf("profile %d", p.Index)
+					fmt.Fprintf(cmd.OutOrStdout(), "%-15s: %s (%s) via %s [%s]\n",
+						label, p.Interface, p.AssignedIP, name, strings.Join(p.AllowedIPs, ","))
+				}
+			}
+			return nil
+		},
+	}
+}
+
+func whoamiCmd() *cobra.Command {
+	return &cobra.Command{
+		Use:   "whoami",
+		Short: "Show current user, groups and permissions",
+		RunE: func(cmd *cobra.Command, args []string) error {
+			ctx := cmd.Context()
+			c := newClient()
+			st := loadState()
+			access, err := ensureAccess(ctx, c, &st)
+			if err != nil {
+				return err
+			}
+			info, err := c.Current(ctx, access)
+			if err != nil {
+				return err
+			}
+			if jsonOutput {
+				return printJSON(cmd, info)
+			}
+			printIdentity(cmd.OutOrStdout(), info)
+			return nil
+		},
+	}
+}
+
+func formatVersion(v any) string {
+	switch n := v.(type) {
+	case float64:
+		return fmt.Sprintf("%d", int64(n))
+	case int:
+		return fmt.Sprintf("%d", n)
+	case int64:
+		return fmt.Sprintf("%d", n)
+	case nil:
+		return "0"
+	default:
+		return fmt.Sprint(v)
+	}
+}
+
+func printIdentity(w io.Writer, info map[string]any) {
+	user, _ := info["user"].(map[string]any)
+	if user == nil {
+		return
+	}
+	var groups string
+	switch g := user["groups"].(type) {
+	case []any:
+		parts := make([]string, 0, len(g))
+		for _, v := range g {
+			parts = append(parts, fmt.Sprint(v))
+		}
+		groups = strings.Join(parts, ", ")
+	default:
+		groups = fmt.Sprint(g)
+	}
+	fmt.Fprintf(w, "user           : %v\n", user["email"])
+	fmt.Fprintf(w, "id             : %v\n", user["user_id"])
+	fmt.Fprintf(w, "groups         : %s\n", groups)
+}
+
+func renewCmd() *cobra.Command {
+	return &cobra.Command{
+		Use:   "renew",
+		Short: "Rotate the session and its token",
+		RunE: func(cmd *cobra.Command, args []string) error {
+			ctx := cmd.Context()
+			c := newClient()
+			st := loadState()
+			lock, err := acquireSessionLock()
+			if err != nil {
+				return err
+			}
+			defer lock.release()
+			refresh, err := loadRefreshToken()
+			if err != nil {
+				return err
+			}
+			tokens, err := c.Refresh(ctx, refresh)
+			if err != nil {
+				if isCode(err, "reuse_detected") {
+					_ = keychain.Delete(serviceName, refreshKey)
+					_ = updateState(func(d *state) { d.AccessToken = ""; d.ExpiresAt = time.Time{} })
+					return fmt.Errorf("refresh token reuse detected: all sessions revoked, run 'bastio login'")
+				}
+				return err
+			}
+			if err := keychain.Set(serviceName, refreshKey, tokens.RefreshToken); err != nil {
+				return err
+			}
+			expires := time.Now().Add(time.Duration(tokens.ExpiresIn) * time.Second)
+			if err := updateState(func(d *state) { d.AccessToken = tokens.AccessToken; d.ExpiresAt = expires }); err != nil {
+				return err
+			}
+			st.AccessToken, st.ExpiresAt = tokens.AccessToken, expires
+			if jsonOutput {
+				return printJSON(cmd, map[string]any{"renewed": true, "expires_at": expires.Format(time.RFC3339)})
+			}
+			fmt.Printf("Session renewed; expires %s\n", st.ExpiresAt.Format(time.RFC3339))
+			return nil
+		},
+	}
+}
+
+func policyCmd() *cobra.Command {
+	var dest, proto string
+	var port int
+	cmd := &cobra.Command{
+		Use:   "policy",
+		Short: "Evaluate policy for a destination",
+		RunE: func(cmd *cobra.Command, args []string) error {
+			ctx := cmd.Context()
+			c := newClient()
+			st := loadState()
+			access, err := ensureAccess(ctx, c, &st)
+			if err != nil {
+				return err
+			}
+			decision, err := c.Policy(ctx, access, dest, port, proto)
+			if err != nil {
+				return err
+			}
+			b, _ := json.MarshalIndent(decision, "", "  ")
+			fmt.Println(string(b))
+			return nil
+		},
+	}
+	cmd.Flags().StringVar(&dest, "dest", "", "destination IP to check")
+	cmd.Flags().IntVar(&port, "port", 0, "destination port")
+	cmd.Flags().StringVar(&proto, "proto", "", "protocol (tcp/udp)")
+	return cmd
+}

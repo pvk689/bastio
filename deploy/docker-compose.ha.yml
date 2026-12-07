@@ -1,0 +1,105 @@
+# HA control-plane example: two stateless bastiod replicas behind nginx, backed
+# by shared PostgreSQL + Redis. No Keycloak service is required here.
+#
+# Required application env:
+#   BASTIO_DATABASE_URL  Postgres DSN visible from inside the compose network
+#   BASTIO_REDIS_ADDR    Redis host:port visible from inside the compose network
+#   BASTIO_ADMIN_JWT_SECRET  Secret for short-lived admin JWTs (OVERRIDE THE DEFAULT!)
+#   BASTIO_SERVER_PUBLIC_URL https URL clients use (production validation requires https)
+#   BASTIO_EMBEDDED_DATAPLANE 0 (default here) = control plane only, WireGuard runs on
+#                         bastiogw gateways; production validation stays ON.
+#   BASTIO_DEV_MODE          1 = local demo only: fake WireGuard + skips every
+#                         production check. Do not set it for real deployments.
+#
+# Copy this file's defaults into a .env file (next to this compose file, or in
+# the project root) and change BASTIO_ADMIN_JWT_SECRET before exposing the LB. The nginx port is published on 127.0.0.1 only
+# (BASTIO_HA_BIND to change it); terminate TLS in front of it.
+# All replicas must use the same secret; admin access comes from SSO device
+# login and an IdP-sourced group (BASTIO_ADMIN_GROUP, default bastio-admins).
+name: bastio-ha
+
+x-bastiod-env: &bastiod-env
+  BASTIO_SERVER_ADDR: ":8080"
+  BASTIO_DATABASE_URL: "${BASTIO_DATABASE_URL:-postgres://bastio:bastio@postgres:5432/bastio?sslmode=disable}"
+  BASTIO_REDIS_ADDR: "${BASTIO_REDIS_ADDR:-redis:6379}"
+  BASTIO_ADMIN_JWT_SECRET: "${BASTIO_ADMIN_JWT_SECRET:?set BASTIO_ADMIN_JWT_SECRET before starting the HA example}"
+  BASTIO_ADMIN_GROUP: "${BASTIO_ADMIN_GROUP:-bastio-admins}"
+  BASTIO_SERVER_PUBLIC_URL: "${BASTIO_SERVER_PUBLIC_URL:-https://bastio.example.com}"
+  # TLS is terminated by the proxy in front of nginx; bastiod trusts that.
+  BASTIO_TLS_UPSTREAM: "1"
+  # nginx is the only HTTP peer of bastiod: believe its X-Forwarded-For so the
+  # per-IP rate limits count real clients instead of one shared proxy address.
+  # Narrow this to the compose network's subnet when you know it.
+  BASTIO_TRUSTED_PROXIES: "${BASTIO_TRUSTED_PROXIES:-172.16.0.0/12,192.168.0.0/16,10.0.0.0/8}"
+  BASTIO_EMBEDDED_DATAPLANE: "${BASTIO_EMBEDDED_DATAPLANE:-0}"
+  BASTIO_DEV_MODE: "${BASTIO_DEV_MODE:-0}"
+  BASTIO_WG_KEY_FILE: "/data/wg0.key"
+  # config.Validate requires an OIDC issuer and client ID. The placeholder is
+  # only enough to boot; device login needs a real IdP (set BASTIO_OIDC_ISSUER).
+  BASTIO_OIDC_ISSUER: "${BASTIO_OIDC_ISSUER:-https://idp.invalid/realms/bastio}"
+  BASTIO_OIDC_CLIENT_ID: "${BASTIO_OIDC_CLIENT_ID:-bastio-cli}"
+
+services:
+  postgres:
+    image: postgres:16-alpine
+    environment:
+      POSTGRES_USER: bastio
+      # Local-only credentials. For production point BASTIO_DATABASE_URL at a
+      # managed database and remove this service instead of changing them.
+      POSTGRES_PASSWORD: "bastio"
+      POSTGRES_DB: bastio
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U bastio -d bastio"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+
+  redis:
+    image: redis:7-alpine
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+
+  # Both replicas run the same image and the same config. Migrations are
+  # idempotent and advisory-lock protected, so concurrent starts are safe.
+  bastiod-1:
+    build:
+      context: ..
+      dockerfile: deploy/Dockerfile.bastiod
+    environment: *bastiod-env
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    restart: unless-stopped
+
+  bastiod-2:
+    build:
+      context: ..
+      dockerfile: deploy/Dockerfile.bastiod
+    environment: *bastiod-env
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    restart: unless-stopped
+
+  nginx:
+    image: nginx:1.27-alpine
+    ports:
+      - "${BASTIO_HA_BIND:-127.0.0.1}:8080:8080"
+    volumes:
+      - ./ha-nginx.conf:/etc/nginx/conf.d/default.conf:ro
+    depends_on:
+      - bastiod-1
+      - bastiod-2
+    restart: unless-stopped
+
+volumes:
+  pgdata:

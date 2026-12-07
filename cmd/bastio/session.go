@@ -1,0 +1,238 @@
+package main
+
+import (
+	"fmt"
+	"os"
+	"path/filepath"
+	"sort"
+	"strconv"
+	"strings"
+	"time"
+
+	"github.com/pvk689/bastio/internal/keychain"
+	"golang.zx2c4.com/wireguard/wgctrl/wgtypes"
+)
+
+const refreshLockName = "refresh.lock"
+
+var (
+	// Bounded wait for another CLI process refreshing the same session.
+	refreshLockTimeout = 5 * time.Second
+	refreshLockRetry   = 25 * time.Millisecond
+	// A lock left behind by a crashed process is safe to remove after this.
+	refreshLockStaleAfter = 2 * time.Minute
+)
+
+// sessionLock is an advisory, cross-platform lock file. Exclusive creation
+// works on Linux, macOS and Windows without OS-specific APIs.
+type sessionLock struct {
+	path string
+}
+
+// acquireSessionLock serialises refresh-token rotation across CLI processes.
+// The caller must release the lock with release() (normally via defer).
+func acquireSessionLock() (*sessionLock, error) { return acquireLock(refreshLockName) }
+
+// acquireLock takes the named lock file in the config directory. state.lock
+// serialises every read-modify-write of state.json; refresh.lock serialises
+// refresh-token rotation (and is held across a network round trip).
+func acquireLock(name string) (*sessionLock, error) {
+	dir := configDir()
+	if err := os.MkdirAll(dir, 0700); err != nil {
+		return nil, fmt.Errorf("create config directory: %w", err)
+	}
+	path := filepath.Join(dir, name)
+	deadline := time.Now().Add(refreshLockTimeout)
+	for {
+		f, err := os.OpenFile(path, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0600)
+		if err == nil {
+			_, _ = fmt.Fprintf(f, "%d\n", os.Getpid())
+			_ = f.Close()
+			return &sessionLock{path: path}, nil
+		}
+		if !os.IsExist(err) {
+			return nil, fmt.Errorf("create session lock: %w", err)
+		}
+		if info, statErr := os.Stat(path); statErr == nil && time.Since(info.ModTime()) > refreshLockStaleAfter {
+			if rmErr := os.Remove(path); rmErr == nil || os.IsNotExist(rmErr) {
+				continue
+			}
+		}
+		if time.Now().After(deadline) {
+			return nil, fmt.Errorf("timed out waiting for another bastio process to refresh the session; retry shortly")
+		}
+		time.Sleep(refreshLockRetry)
+	}
+}
+
+func (l *sessionLock) release() {
+	if l != nil && l.path != "" {
+		_ = os.Remove(l.path)
+	}
+}
+
+// validRefreshToken rejects empty or malformed locally stored secrets before
+// they are sent to the token endpoint. Such a value is a broken local secret,
+// not evidence of token theft.
+func validRefreshToken(token string) bool {
+	token = strings.TrimSpace(token)
+	if len(token) < 16 || len(token) > 4096 {
+		return false
+	}
+	return !strings.ContainsAny(token, " \t\r\n")
+}
+
+// loadRefreshToken returns a usable refresh token, clearing an invalid local
+// secret so later commands report "not logged in" instead of calling the API.
+func loadRefreshToken() (string, error) {
+	token, err := keychain.Get(serviceName, refreshKey)
+	if err != nil {
+		return "", fmt.Errorf("%w: run 'bastio login' first (%v)", errNoSession, err)
+	}
+	token = strings.TrimSpace(token)
+	if !validRefreshToken(token) {
+		_ = keychain.Delete(serviceName, refreshKey)
+		return "", fmt.Errorf("%w: run 'bastio login' first (invalid stored refresh token)", errNoSession)
+	}
+	return token, nil
+}
+
+// recoveredProfile is one WireGuard interface reconstructed from the config
+// files left on disk after a connect. All profiles share the single peer key
+// in wg.key, which is why only the key is returned separately.
+type recoveredProfile struct {
+	Interface  string
+	AssignedIP string
+}
+
+// configProfileIndex maps wg.conf to profile 0 and wg-N.conf to profile N.
+// Other wg*.conf files are ignored rather than torn down blindly.
+func configProfileIndex(name string) (int, bool) {
+	if name == "wg.conf" {
+		return 0, true
+	}
+	if !strings.HasPrefix(name, "wg-") || !strings.HasSuffix(name, ".conf") {
+		return 0, false
+	}
+	stem := strings.TrimSuffix(strings.TrimPrefix(name, "wg-"), ".conf")
+	n, err := strconv.Atoi(stem)
+	if err != nil || n <= 0 {
+		return 0, false
+	}
+	return n, true
+}
+
+// parseWGConfig extracts an explicit interface name (when present) and the
+// IPv4 lease from one wg-quick config. wg-quick has no Interface key, so the
+// usual case is to derive the interface from the file name instead.
+func parseWGConfig(path string) (iface, address string) {
+	b, err := os.ReadFile(path)
+	if err != nil {
+		return "", ""
+	}
+	for _, line := range strings.Split(string(b), "\n") {
+		line = strings.TrimSpace(line)
+		key, value, ok := strings.Cut(line, "=")
+		if !ok {
+			continue
+		}
+		key, value = strings.TrimSpace(key), strings.TrimSpace(value)
+		if value == "" {
+			continue
+		}
+		switch key {
+		case "Interface":
+			if iface == "" {
+				iface = value
+			}
+		case "Address":
+			// A config may list both families on one line. The server's
+			// disconnect API is keyed by the IPv4 lease, so prefer that.
+			for _, addr := range strings.Split(value, ",") {
+				addr = strings.TrimSpace(addr)
+				if addr == "" {
+					continue
+				}
+				if !strings.Contains(addr, ":") {
+					address = addr
+					break
+				}
+				if address == "" {
+					address = addr
+				}
+			}
+		}
+	}
+	return iface, address
+}
+
+// recoverConnectionFromFiles reconstructs every profile when state.json was
+// deleted. wg.key holds the shared private key (its public half identifies the
+// peer); wg.conf and wg-N.conf hold one address lease each.
+func recoverConnectionFromFiles() (publicKey string, profiles []recoveredProfile, err error) {
+	dir := configDir()
+	var missing []string
+	keyBytes, keyErr := os.ReadFile(filepath.Join(dir, "wg.key"))
+	if keyErr == nil {
+		if key, perr := wgtypes.ParseKey(strings.TrimSpace(string(keyBytes))); perr == nil {
+			publicKey = key.PublicKey().String()
+		}
+	}
+	if publicKey == "" {
+		missing = append(missing, "wg.key")
+	}
+
+	type entry struct {
+		index   int
+		address string
+		iface   string
+	}
+	var entries []entry
+	matches, _ := filepath.Glob(filepath.Join(dir, "wg*.conf"))
+	for _, path := range matches {
+		index, ok := configProfileIndex(filepath.Base(path))
+		if !ok {
+			continue
+		}
+		confIface, address := parseWGConfig(path)
+		if address == "" {
+			continue
+		}
+		entries = append(entries, entry{index: index, address: address, iface: confIface})
+	}
+	sort.SliceStable(entries, func(i, j int) bool { return entries[i].index < entries[j].index })
+
+	// wg.conf carries the base interface when it has an explicit Interface
+	// key; otherwise keep the historical "wg0" default. Later profiles append
+	// their index to that name's stem, exactly as connect does.
+	base := "wg0"
+	for _, e := range entries {
+		if e.index == 0 && e.iface != "" {
+			base = e.iface
+			break
+		}
+	}
+	used := map[string]bool{}
+	for _, e := range entries {
+		name := e.iface
+		if name == "" {
+			if e.index == 0 {
+				name = base
+			} else {
+				name = profileInterface(base, e.index)
+			}
+		}
+		if used[name] {
+			name = fmt.Sprintf("%s-%d", name, e.index)
+		}
+		used[name] = true
+		profiles = append(profiles, recoveredProfile{Interface: name, AssignedIP: e.address})
+	}
+	if len(profiles) == 0 {
+		missing = append(missing, "wg.conf")
+	}
+	if len(missing) > 0 {
+		return "", nil, fmt.Errorf("cannot recover the peer from %s; run 'bastio connect' to establish a session", strings.Join(missing, " and "))
+	}
+	return publicKey, profiles, nil
+}

@@ -1,0 +1,16 @@
+# Keep secrets and local state out of image build contexts and source tarballs.
+.env
+.env.*
+config.yaml
+wg0.key
+gateway.key
+*.key
+*.token
+*.pem
+bin/
+node_modules/
+web/admin/node_modules/
+*.test
+coverage.out
+__pycache__/
+*.pyc

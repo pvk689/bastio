@@ -1,0 +1,263 @@
+package config
+
+import (
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+)
+
+func TestDefaultsAreValid(t *testing.T) {
+	cfg := Default()
+	if err := cfg.Validate(); err != nil {
+		t.Fatalf("defaults should be valid: %v", err)
+	}
+	if cfg.Policy.DefaultAction != "deny" {
+		t.Fatalf("default action must be deny, got %q", cfg.Policy.DefaultAction)
+	}
+	if cfg.Admin.Group != "bastio-admins" || cfg.Admin.TTL != time.Hour || cfg.Admin.JWTSecret != "" {
+		t.Fatalf("unexpected admin defaults: %+v", cfg.Admin)
+	}
+}
+
+func TestValidateProductionRequiresTLSAndStrongAdmin(t *testing.T) {
+	cfg := Default()
+	if err := cfg.ValidateProduction(); err == nil {
+		t.Fatal("default config must not pass production validation")
+	}
+	cfg.Server.TLSTerminatedUpstream = true
+	cfg.OIDC.Issuer = "https://sso.example.com/realms/bastio"
+	if err := cfg.ValidateProduction(); err == nil {
+		t.Fatal("empty admin JWT secret must be rejected")
+	}
+	cfg.Admin.JWTSecret = "dev-admin"
+	if err := cfg.ValidateProduction(); err == nil {
+		t.Fatal("well-known admin JWT secret must be rejected")
+	}
+	cfg.Admin.JWTSecret = "random-long-secret"
+	if err := cfg.ValidateProduction(); err != nil {
+		t.Fatalf("TLS-terminating proxy + strong JWT secret should pass: %v", err)
+	}
+	cfg.Server.PublicURL = "http://bastio.example.com"
+	if err := cfg.ValidateProduction(); err == nil {
+		t.Fatal("plaintext public URL must be rejected")
+	}
+	cfg.Server.DevMode = true
+	if err := cfg.ValidateProduction(); err != nil {
+		t.Fatalf("dev mode is exempt: %v", err)
+	}
+}
+
+func TestStrongAdminJWTSecret(t *testing.T) {
+	for _, secret := range []string{"", "  ", "admin", "change-me", "dev-admin", "dev-admin-jwt-secret", DevAdminJWTSecret, strings.ToUpper(DevAdminJWTSecret), "short", "   DEv-AdmIn   "} {
+		if strongAdminJWTSecret(secret) {
+			t.Errorf("weak secret %q was accepted", secret)
+		}
+	}
+	for _, secret := range []string{"random-long-secret", "openssl-rand-hex-32-bytes-here", "  MixedCase-Long-Secret-Value  "} {
+		if !strongAdminJWTSecret(secret) {
+			t.Errorf("strong secret %q was rejected", secret)
+		}
+	}
+}
+
+func TestAdminEnvOverride(t *testing.T) {
+	t.Setenv("BASTIO_ADMIN_JWT_SECRET", "env-admin-jwt-secret-long")
+	t.Setenv("BASTIO_ADMIN_GROUP", "sre-admins")
+	t.Setenv("BASTIO_ADMIN_TTL", "15m")
+	cfg, err := Load("")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.Admin.JWTSecret != "env-admin-jwt-secret-long" ||
+		cfg.Admin.Group != "sre-admins" || cfg.Admin.TTL != 15*time.Minute {
+		t.Fatalf("admin env overrides lost: %+v", cfg.Admin)
+	}
+	if err := cfg.Validate(); err != nil {
+		t.Fatalf("overridden config must be valid: %v", err)
+	}
+}
+
+func TestLoadFileAndEnvOverride(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "config.yaml")
+	body := "server:\n  addr: \":9000\"\noidc:\n  issuer: https://issuer.example\n  client_id: bastio-cli\nwireguard:\n  subnet: 10.99.0.0/24\n"
+	if err := os.WriteFile(path, []byte(body), 0600); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("BASTIO_SERVER_ADDR", ":9090")
+	t.Setenv("BASTIO_SESSION_TTL", "2h")
+	t.Setenv("BASTIO_REAPER_INTERVAL", "1s")
+
+	cfg, err := Load(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.Server.Addr != ":9090" {
+		t.Fatalf("env should override file, got %q", cfg.Server.Addr)
+	}
+	if cfg.OIDC.ClientID != "bastio-cli" {
+		t.Fatalf("file value lost: %q", cfg.OIDC.ClientID)
+	}
+	if cfg.WireGuard.Subnet != "10.99.0.0/24" {
+		t.Fatalf("subnet override lost: %q", cfg.WireGuard.Subnet)
+	}
+	if cfg.Policy.SessionTTL != 2*time.Hour {
+		t.Fatalf("duration override lost: %s", cfg.Policy.SessionTTL)
+	}
+	if cfg.Maintenance.ReaperInterval != time.Second {
+		t.Fatalf("reaper interval override lost: %s", cfg.Maintenance.ReaperInterval)
+	}
+}
+
+func TestPostureClaimDefaultsAndOverride(t *testing.T) {
+	cfg := Default()
+	if cfg.OIDC.ManagedClaim != "bastio_managed" ||
+		cfg.OIDC.ClientVersionClaim != "bastio_client_version" ||
+		cfg.OIDC.DeviceOSClaim != "bastio_device_os" {
+		t.Fatalf("unexpected posture claim defaults: %+v", cfg.OIDC)
+	}
+	t.Setenv("BASTIO_OIDC_MANAGED_CLAIM", "custom_managed")
+	loaded, err := Load("")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if loaded.OIDC.ManagedClaim != "custom_managed" {
+		t.Fatalf("claim override lost: %q", loaded.OIDC.ManagedClaim)
+	}
+}
+
+func TestValidateRejectsBadValues(t *testing.T) {
+	tests := []struct {
+		name   string
+		mutate func(*Config)
+	}{
+		{"bad addr", func(c *Config) { c.Server.Addr = "not-an-addr" }},
+		{"missing issuer", func(c *Config) { c.OIDC.Issuer = "" }},
+		{"bad subnet", func(c *Config) { c.WireGuard.Subnet = "10.0.0.0" }},
+		{"ttl inverted", func(c *Config) { c.Policy.SessionTTL = 31 * 24 * time.Hour }},
+		{"empty admin group", func(c *Config) { c.Admin.Group = "" }},
+		{"zero admin ttl", func(c *Config) { c.Admin.TTL = 0 }},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			cfg := Default()
+			tt.mutate(&cfg)
+			if err := cfg.Validate(); err == nil {
+				t.Fatal("expected validation error")
+			}
+		})
+	}
+}
+
+func prodConfig() Config {
+	cfg := Default()
+	cfg.Server.TLSTerminatedUpstream = true
+	cfg.Admin.JWTSecret = "a-strong-random-admin-secret-0123456789"
+	cfg.OIDC.Issuer = "https://sso.example.com/realms/bastio"
+	return cfg
+}
+
+// groups and admin membership come from the IdP, so production must not
+// talk to it in cleartext.
+func TestValidateProductionRejectsHTTPIssuer(t *testing.T) {
+	cfg := prodConfig()
+	if err := cfg.ValidateProduction(); err != nil {
+		t.Fatalf("https issuer rejected: %v", err)
+	}
+	for name, mutate := range map[string]func(*Config){
+		"issuer":     func(c *Config) { c.OIDC.Issuer = "http://sso.example.com/realms/bastio" },
+		"device":     func(c *Config) { c.OIDC.DeviceAuthEndpoint = "http://sso.example.com/device" },
+		"token":      func(c *Config) { c.OIDC.TokenEndpoint = "http://sso.example.com/token" },
+		"bad scheme": func(c *Config) { c.OIDC.Issuer = "ftp://sso.example.com" },
+		"no host":    func(c *Config) { c.OIDC.Issuer = "https:///realms/bastio" },
+		"override only": func(c *Config) {
+			c.OIDC.Issuer = "http://sso.example.com/realms/bastio"
+			c.OIDC.AllowInsecureIssuer = false
+		},
+	} {
+		c := prodConfig()
+		mutate(&c)
+		if err := c.ValidateProduction(); err == nil {
+			t.Errorf("%s: an http/invalid OIDC URL passed production validation", name)
+		}
+	}
+	// The explicit escape hatch is for internal-only hosts, never public ones.
+	for _, ok := range []string{
+		"http://fakeidp:8089/realms/bastio", "http://10.0.0.5:8080/realms/bastio",
+		"http://localhost:8088/realms/bastio", "http://keycloak.internal/realms/bastio", "http://[::1]:8080/r",
+	} {
+		c := prodConfig()
+		c.OIDC.Issuer, c.OIDC.AllowInsecureIssuer = ok, true
+		if err := c.ValidateProduction(); err != nil {
+			t.Errorf("%s with BASTIO_OIDC_ALLOW_INSECURE_ISSUER: %v", ok, err)
+		}
+	}
+	for _, bad := range []string{"http://sso.example.com/r", "http://8.8.8.8/r", "http://idp.example.net:8080/r"} {
+		c := prodConfig()
+		c.OIDC.Issuer, c.OIDC.AllowInsecureIssuer = bad, true
+		if err := c.ValidateProduction(); err == nil {
+			t.Errorf("%s: public host accepted over http even with the override", bad)
+		}
+	}
+	dev := Default()
+	dev.Server.DevMode = true
+	if err := dev.ValidateProduction(); err != nil {
+		t.Fatalf("dev mode stays exempt: %v", err)
+	}
+}
+
+func TestValidateProductionRejectsWeakBootstrapToken(t *testing.T) {
+	cfg := prodConfig()
+	cfg.Gateway.BootstrapToken = ""
+	if err := cfg.ValidateProduction(); err != nil {
+		t.Fatalf("no bootstrap token (gateways disabled) must be fine: %v", err)
+	}
+	for _, weak := range []string{"gw-bootstrap", "change-me", "bootstrap", "short-token", strings.Repeat("a", 31)} {
+		cfg.Gateway.BootstrapToken = weak
+		if err := cfg.ValidateProduction(); err == nil {
+			t.Errorf("weak bootstrap token %q accepted", weak)
+		}
+	}
+	cfg.Gateway.BootstrapToken = strings.Repeat("ab", 32)
+	if err := cfg.ValidateProduction(); err != nil {
+		t.Fatalf("strong bootstrap token rejected: %v", err)
+	}
+}
+
+func TestAdminTTLIsCapped(t *testing.T) {
+	cfg := Default()
+	cfg.Admin.TTL = MaxAdminTTL
+	if err := cfg.Validate(); err != nil {
+		t.Fatalf("the maximum TTL must be valid: %v", err)
+	}
+	cfg.Admin.TTL = MaxAdminTTL + time.Second
+	if err := cfg.Validate(); err == nil {
+		t.Fatal("an admin JWT TTL above the cap must be rejected")
+	}
+	cfg.Admin.TTL = 0
+	if err := cfg.Validate(); err == nil {
+		t.Fatal("a zero TTL must be rejected")
+	}
+}
+
+func TestTrustedProxiesParsing(t *testing.T) {
+	t.Setenv("BASTIO_TRUSTED_PROXIES", " 172.18.0.0/16, 10.0.0.1 ,fd00::/8 ")
+	cfg := Default()
+	applyEnv(&cfg)
+	if len(cfg.Server.TrustedProxies) != 3 {
+		t.Fatalf("trusted proxies = %v", cfg.Server.TrustedProxies)
+	}
+	prefixes, err := ParseTrustedProxies(cfg.Server.TrustedProxies)
+	if err != nil || len(prefixes) != 3 || prefixes[1].String() != "10.0.0.1/32" {
+		t.Fatalf("prefixes = %v, err = %v", prefixes, err)
+	}
+	if err := cfg.Validate(); err != nil {
+		t.Fatalf("valid proxies rejected: %v", err)
+	}
+	cfg.Server.TrustedProxies = []string{"not-an-ip"}
+	if err := cfg.Validate(); err == nil {
+		t.Fatal("an invalid trusted proxy must fail validation")
+	}
+}
