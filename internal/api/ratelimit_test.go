@@ -16,18 +16,18 @@ func TestRateLimitPerScopeAndIP(t *testing.T) {
 	s := &Server{rdb: redis.NewClient(&redis.Options{Addr: mr.Addr()})}
 	ctx := context.Background()
 
-	for i := 0; i < rateLimits["device_code"].limit; i++ {
-		if !s.allowRate(ctx, "device_code", "127.0.0.1") {
+	for i := 0; i < rateLimits["login_start"].limit; i++ {
+		if !s.allowRate(ctx, "login_start", "127.0.0.1") {
 			t.Fatalf("request %d was limited too early", i+1)
 		}
 	}
-	if s.allowRate(ctx, "device_code", "127.0.0.1") {
+	if s.allowRate(ctx, "login_start", "127.0.0.1") {
 		t.Fatal("expected 429 threshold to be reached")
 	}
 	if !s.allowRate(ctx, "token", "127.0.0.1") {
 		t.Fatal("a second endpoint must have its own counter")
 	}
-	if !s.allowRate(ctx, "device_code", "10.0.0.2") {
+	if !s.allowRate(ctx, "login_start", "10.0.0.2") {
 		t.Fatal("another client IP must have its own counter")
 	}
 }
@@ -39,10 +39,10 @@ func TestRateLimitMiddlewareReturns429(t *testing.T) {
 		w.WriteHeader(http.StatusOK)
 	}))
 	ctx := context.Background()
-	for i := 0; i < rateLimits["device_code"].limit; i++ {
-		s.allowRate(ctx, "device_code", "127.0.0.1")
+	for i := 0; i < rateLimits["login_start"].limit; i++ {
+		s.allowRate(ctx, "login_start", "127.0.0.1")
 	}
-	r := httptest.NewRequest(http.MethodPost, "/device/code", nil)
+	r := httptest.NewRequest(http.MethodGet, "/auth/google/start?context=cli", nil)
 	r.RemoteAddr = "127.0.0.1:12345"
 	w := httptest.NewRecorder()
 	h.ServeHTTP(w, r)
@@ -64,7 +64,7 @@ func trustedServer(t *testing.T, proxies ...string) *Server {
 }
 
 func reqFrom(remote string, headers map[string]string) *http.Request {
-	r := httptest.NewRequest(http.MethodPost, "/device/code", nil)
+	r := httptest.NewRequest(http.MethodGet, "/auth/google/start?context=cli", nil)
 	r.RemoteAddr = remote
 	for k, v := range headers {
 		r.Header.Set(k, v)
@@ -160,7 +160,7 @@ func TestRateLimitMiddlewareSeparatesClientsBehindProxy(t *testing.T) {
 		h.ServeHTTP(w, r)
 		return w.Code
 	}
-	for i := 0; i < rateLimits["device_code"].limit; i++ {
+	for i := 0; i < rateLimits["login_start"].limit; i++ {
 		do("203.0.113.7")
 	}
 	if code := do("203.0.113.7"); code != http.StatusTooManyRequests {

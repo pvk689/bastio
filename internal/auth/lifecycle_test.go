@@ -54,8 +54,8 @@ func TestRefreshExtendsSession(t *testing.T) {
 // stolen refresh token cannot be kept alive for ever.
 func TestRefreshExtensionIsCappedByFamilyLimit(t *testing.T) {
 	ctx := context.Background()
-	svc, store, kc, rdb := newTestService(t)
-	first := login(t, svc, kc)
+	svc, store, idp, rdb := newTestService(t)
+	first := login(t, svc, idp)
 	sess := sessionOf(t, store, svc, first)
 
 	key := refreshKey(hashToken(first.RefreshToken))
@@ -106,8 +106,8 @@ func TestRefreshExtensionIsCappedByFamilyLimit(t *testing.T) {
 // A revoked session cannot be revived by refresh.
 func TestRefreshRejectsRevokedSession(t *testing.T) {
 	ctx := context.Background()
-	svc, store, kc, _ := newTestService(t)
-	first := login(t, svc, kc)
+	svc, store, idp, _ := newTestService(t)
+	first := login(t, svc, idp)
 	sess := sessionOf(t, store, svc, first)
 	store.mu.Lock()
 	sess.revoked = true
@@ -121,8 +121,8 @@ func TestRefreshRejectsRevokedSession(t *testing.T) {
 // revoke anyone's sessions; only a real replay does.
 func TestRefreshUnknownTokenIsInvalidNotReuse(t *testing.T) {
 	ctx := context.Background()
-	svc, store, kc, _ := newTestService(t)
-	login(t, svc, kc)
+	svc, store, idp, _ := newTestService(t)
+	login(t, svc, idp)
 	if _, err := svc.Refresh(ctx, "never-issued-token"); !errors.Is(err, ErrInvalidToken) {
 		t.Fatalf("unknown refresh token = %v, want ErrInvalidToken", err)
 	}
@@ -134,10 +134,10 @@ func TestRefreshUnknownTokenIsInvalidNotReuse(t *testing.T) {
 // A real reuse revokes everything AND tears the peers down through the hook.
 func TestRefreshReuseCallsRevokeHook(t *testing.T) {
 	ctx := context.Background()
-	svc, store, kc, _ := newTestService(t)
+	svc, store, idp, _ := newTestService(t)
 	var hooked string
 	svc.SetRevokeHook(func(_ context.Context, userID string) { hooked = userID })
-	first := login(t, svc, kc)
+	first := login(t, svc, idp)
 	if _, err := svc.Refresh(ctx, first.RefreshToken); err != nil {
 		t.Fatal(err)
 	}
@@ -156,8 +156,8 @@ func TestRefreshReuseCallsRevokeHook(t *testing.T) {
 // out, only the current one.
 func TestRevokeIgnoresRotatedAccessToken(t *testing.T) {
 	ctx := context.Background()
-	svc, store, kc, _ := newTestService(t)
-	first := login(t, svc, kc)
+	svc, store, idp, _ := newTestService(t)
+	first := login(t, svc, idp)
 	next, err := svc.Refresh(ctx, first.RefreshToken)
 	if err != nil {
 		t.Fatal(err)
@@ -180,20 +180,20 @@ func TestRevokeIgnoresRotatedAccessToken(t *testing.T) {
 // refresh.
 func TestDisabledUserCannotLoginOrRefresh(t *testing.T) {
 	ctx := context.Background()
-	svc, store, kc, rdb := newTestService(t)
-	first := login(t, svc, kc)
+	svc, store, idp, _ := newTestService(t)
+	first := login(t, svc, idp)
 	store.setDisabled(first.User.UserID, true)
 
 	if _, err := svc.Refresh(ctx, first.RefreshToken); !errors.Is(err, ErrUserDisabled) {
 		t.Fatalf("refresh for a disabled user = %v, want ErrUserDisabled", err)
 	}
 	sessionsBefore := len(store.sessions)
-	if _, err := svc.StartDevice(ctx); err != nil {
-		t.Fatal(err)
+	state, code := beginLogin(t, svc, idp, ContextCLI)
+	result, err := svc.FinishLogin(ctx, state, code)
+	if err != nil {
+		t.Fatalf("FinishLogin for a disabled user: %v", err)
 	}
-	resetLastPoll(t, rdb, testDeviceCode)
-	kc.setMode(testDeviceCode, "ok")
-	if _, err := svc.PollDevice(ctx, testDeviceCode); !errors.Is(err, ErrUserDisabled) {
+	if _, err := svc.Login(ctx, result.Code); !errors.Is(err, ErrUserDisabled) {
 		t.Fatalf("login for a disabled user = %v, want ErrUserDisabled", err)
 	}
 	if len(store.sessions) != sessionsBefore {
@@ -205,8 +205,8 @@ func TestDisabledUserCannotLoginOrRefresh(t *testing.T) {
 // or the CURRENT access token; a rotated access token resolves to nothing.
 func TestSessionForToken(t *testing.T) {
 	ctx := context.Background()
-	svc, store, kc, _ := newTestService(t)
-	first := login(t, svc, kc)
+	svc, store, idp, _ := newTestService(t)
+	first := login(t, svc, idp)
 	want := sessionOf(t, store, svc, first).id
 
 	if got, err := svc.SessionForToken(ctx, first.AccessToken); err != nil || got != want {

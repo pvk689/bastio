@@ -16,7 +16,7 @@ const testAdminJWTSecret = "unit-test-admin-jwt-secret-0123456789"
 func testAdminConfig() config.Config {
 	cfg := config.Default()
 	cfg.Admin.JWTSecret = testAdminJWTSecret
-	cfg.Admin.Group = "bastio-admins"
+	cfg.Admin.Emails = []string{"Admin@Example.com", "u1@example.com"}
 	cfg.Admin.TTL = time.Hour
 	return cfg
 }
@@ -107,17 +107,14 @@ func TestAdminJWTRejectsForgedExpiredAndWrongAudience(t *testing.T) {
 	}
 }
 
-func TestAdminLoginIssuesJWTForIdPGroup(t *testing.T) {
-	a := &fakeAuth{token: "opaque-bastio-token", identity: &auth.Identity{
-		UserID: "u1", Email: "admin@example.com", Groups: []string{"bastio-admins"},
-	}}
+func TestAdminLoginIssuesJWTForAllowlistedEmail(t *testing.T) {
+	a := &fakeAuth{identity: &auth.Identity{UserID: "u1", Email: "admin@example.com"}}
 	ps := newMemStore()
-	ps.idpGroups["u1"] = []string{"bastio-admins"}
 	ts := newHardenedServer(a, ps, &recordingIPAM{})
 	t.Cleanup(ts.Close)
 
 	resp, out := doWithHeaders(t, http.MethodPost, ts.URL+"/admin/login",
-		`{"token":"opaque-bastio-token"}`, "", nil)
+		`{"login_code":"WXYZ-2345"}`, "", nil)
 	if resp.StatusCode != http.StatusOK {
 		t.Fatalf("login status = %d: %v", resp.StatusCode, out)
 	}
@@ -134,16 +131,10 @@ func TestAdminLoginIssuesJWTForIdPGroup(t *testing.T) {
 	if len(out) != 4 {
 		t.Fatalf("unexpected response fields: %v", out)
 	}
-	for key, value := range out {
-		if sv, ok := value.(string); ok && strings.Contains(sv, "opaque-bastio-token") {
-			t.Fatalf("%s leaked the opaque IdP/Bastio token", key)
-		}
-	}
 	claims, err := parseAdminJWT(testAdminJWTSecret, tok, time.Now())
 	if err != nil || claims.Sub != "u1" {
 		t.Fatalf("issued token does not verify: %+v, %v", claims, err)
 	}
-
 	// The returned token is accepted by the protected admin API.
 	resp, _ = doWithHeaders(t, http.MethodGet, ts.URL+"/admin/users", "", tok, nil)
 	if resp.StatusCode != http.StatusOK {
@@ -151,24 +142,27 @@ func TestAdminLoginIssuesJWTForIdPGroup(t *testing.T) {
 	}
 }
 
-func TestAdminLoginRejectsLocalOnlyGroupAndBadToken(t *testing.T) {
+func TestAdminLoginRejectsNonAllowlistedEmailAndBadCode(t *testing.T) {
 	for _, tc := range []struct {
 		name    string
 		body    string
-		idp     []string
+		email   string
+		err     error
+		ctx     auth.LoginContext
 		want    int
 		wantErr string
 	}{
-		{"idp group member", `{"token":"opaque"}`, []string{"bastio-admins"}, http.StatusOK, ""},
-		{"local group only", `{"token":"opaque"}`, []string{"engineering"}, http.StatusForbidden, "admin_forbidden"},
-		{"no group", `{"token":"opaque"}`, nil, http.StatusForbidden, "admin_forbidden"},
-		{"invalid access token", `{"token":"wrong"}`, []string{"bastio-admins"}, http.StatusUnauthorized, "unauthorized"},
-		{"missing token", `{}`, []string{"bastio-admins"}, http.StatusBadRequest, "invalid_request"},
+		{"allowlisted email", `{"login_code":"ABCD-EFGH"}`, "u1@example.com", nil, auth.ContextUI, http.StatusOK, ""},
+		{"case-insensitive allowlist", `{"login_code":"ABCD-EFGH"}`, "ADMIN@EXAMPLE.COM", nil, auth.ContextUI, http.StatusOK, ""},
+		{"not allowlisted", `{"login_code":"ABCD-EFGH"}`, "bob@example.com", nil, auth.ContextUI, http.StatusForbidden, "admin_forbidden"},
+		{"cli context code", `{"login_code":"ABCD-EFGH"}`, "admin@example.com", nil, auth.ContextCLI, http.StatusForbidden, "admin_forbidden"},
+		{"invalid code", `{"login_code":"BAD"}`, "", auth.ErrInvalidLoginCode, auth.ContextUI, http.StatusUnauthorized, "invalid_grant"},
+		{"missing code", `{}`, "admin@example.com", nil, auth.ContextUI, http.StatusBadRequest, "invalid_request"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			a := &fakeAuth{token: "opaque", identity: &auth.Identity{UserID: "u1", Email: "u@example.com"}}
+			a := &fakeAuth{identity: &auth.Identity{UserID: "u1", Email: tc.email},
+				adminErr: tc.err, adminContext: tc.ctx}
 			ps := newMemStore()
-			ps.idpGroups["u1"] = tc.idp
 			ts := newHardenedServer(a, ps, &recordingIPAM{})
 			t.Cleanup(ts.Close)
 			resp, out := doWithHeaders(t, http.MethodPost, ts.URL+"/admin/login", tc.body, "", nil)

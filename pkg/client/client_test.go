@@ -74,32 +74,42 @@ func TestSessionConfigMultiProfileJSON(t *testing.T) {
 	}
 }
 
-func TestStartDeviceAndErrorMapping(t *testing.T) {
+func TestLoginAndErrorMapping(t *testing.T) {
+	var got map[string]any
 	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		switch r.URL.Path {
-		case "/device/code":
-			w.Header().Set("Content-Type", "application/json")
-			_, _ = w.Write([]byte(`{"device_code":"dc","user_code":"ABCD","verification_uri":"http://idp/device","interval":5000000000,"expires_in":600}`))
-		case "/token":
-			w.WriteHeader(http.StatusConflict)
-			w.Header().Set("Content-Type", "application/json")
-			_, _ = w.Write([]byte(`{"error":"authorization_pending","error_description":"wait"}`))
-		default:
+		if r.URL.Path != "/auth/login" || r.Method != http.MethodPost {
 			http.NotFound(w, r)
+			return
 		}
+		got = map[string]any{}
+		_ = json.NewDecoder(r.Body).Decode(&got)
+		if got["code"] == "BAD" {
+			w.WriteHeader(http.StatusUnauthorized)
+			_, _ = w.Write([]byte(`{"error":"invalid_grant","error_description":"expired"}`))
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"access_token":"a","refresh_token":"r","expires_in":28800,` +
+			`"user":{"user_id":"u1","email":"alice@example.com","groups":[]}}`))
 	}))
 	defer ts.Close()
 
 	c := New(ts.URL)
-	dc, err := c.StartDevice(context.Background())
+	tokens, err := c.Login(context.Background(), "ABCD-EFGH")
 	if err != nil {
 		t.Fatal(err)
 	}
-	if dc.UserCode != "ABCD" || dc.Interval != 5_000_000_000 {
-		t.Fatalf("unexpected device code %+v", dc)
+	if tokens.AccessToken != "a" || tokens.User == nil || tokens.User.Email != "alice@example.com" {
+		t.Fatalf("unexpected tokens %+v", tokens)
 	}
-	_, err = c.PollDevice(context.Background(), "dc")
-	if !isAPIError(err, "authorization_pending", http.StatusConflict) {
+	if got["code"] != "ABCD-EFGH" {
+		t.Fatalf("login body = %v", got)
+	}
+	if u := c.LoginURL("cli"); u != ts.URL+"/auth/google/start?context=cli" {
+		t.Fatalf("LoginURL = %q", u)
+	}
+	_, err = c.Login(context.Background(), "BAD")
+	if !isAPIError(err, "invalid_grant", http.StatusUnauthorized) {
 		t.Fatalf("expected mapped API error, got %v", err)
 	}
 }
@@ -110,7 +120,8 @@ func isAPIError(err error, code string, status int) bool {
 }
 
 // TestNoSelfAssertedDeviceHeaders checks that the client sends no device
-// posture claims: the server trusts IdP-sourced posture only.
+// posture claims: posture was removed with the Google migration and the server
+// never trusted client assertions.
 func TestNoSelfAssertedDeviceHeaders(t *testing.T) {
 	var seen http.Header
 	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -120,7 +131,6 @@ func TestNoSelfAssertedDeviceHeaders(t *testing.T) {
 	defer ts.Close()
 
 	c := New(ts.URL)
-	c.SetDevice("test-os", "9.9.9", true)
 	if err := c.Logout(context.Background(), "token"); err != nil {
 		t.Fatal(err)
 	}

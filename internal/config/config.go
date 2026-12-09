@@ -22,7 +22,6 @@ type Config struct {
 	OIDC        OIDCConfig        `yaml:"oidc"`
 	WireGuard   WireGuardConfig   `yaml:"wireguard"`
 	Policy      PolicyConfig      `yaml:"policy"`
-	DeviceFlow  DeviceFlowConfig  `yaml:"device_flow"`
 	Admin       AdminConfig       `yaml:"admin"`
 	Gateway     GatewayConfig     `yaml:"gateway"`
 	Maintenance MaintenanceConfig `yaml:"maintenance"`
@@ -57,12 +56,13 @@ type ServerConfig struct {
 }
 
 // AdminConfig guards the administrative API with an admin JWT minted after an
-// SSO device-flow login. JWTSecret must be shared by every bastiod replica so a
-// token minted on one replica verifies on another; Group is an IdP-sourced
-// group whose members are allowed to obtain admin tokens.
+// OIDC login. JWTSecret must be shared by every bastiod replica so a token
+// minted on one replica verifies on another; Emails is the operator-managed
+// allowlist of Google accounts that may obtain admin tokens (there is no IdP
+// group that grants admin any more).
 type AdminConfig struct {
 	JWTSecret string        `yaml:"jwt_secret"`
-	Group     string        `yaml:"group"`
+	Emails    []string      `yaml:"emails"`
 	TTL       time.Duration `yaml:"ttl"`
 }
 
@@ -89,33 +89,38 @@ type RedisConfig struct {
 	DB       int    `yaml:"db"`
 }
 
+// OIDCConfig is a standard OIDC authorization-code client. Google is the
+// default provider; the issuer stays configurable so the fake IdP of the E2E
+// suite can drive the same code path.
 type OIDCConfig struct {
-	Issuer             string   `yaml:"issuer"`
-	ClientID           string   `yaml:"client_id"`
-	ClientSecret       string   `yaml:"client_secret"`
-	DeviceAuthEndpoint string   `yaml:"device_authorization_endpoint"`
-	TokenEndpoint      string   `yaml:"token_endpoint"`
-	Scopes             []string `yaml:"scopes"`
-	GroupsClaim        string   `yaml:"groups_claim"`
+	Issuer       string   `yaml:"issuer"`
+	ClientID     string   `yaml:"client_id"`
+	ClientSecret string   `yaml:"client_secret"`
+	Scopes       []string `yaml:"scopes"`
 	// AllowInsecureIssuer (BASTIO_OIDC_ALLOW_INSECURE_ISSUER=1) lets production
-	// use an http:// issuer/endpoints, but only when their host is not public
-	// (loopback, private address, or a single-label/.internal/.local name such
-	// as a docker service). Groups and admin membership come from userinfo, so
-	// an issuer reachable in cleartext over the internet would let anyone on
-	// the path mint admin.
+	// use an http:// issuer, but only when its host is not public (loopback,
+	// private address, or a single-label/.internal/.local name such as a docker
+	// service). The ID token decides the user identity, so an issuer reachable
+	// in cleartext over the internet would let anyone on the path forge it.
 	AllowInsecureIssuer bool `yaml:"allow_insecure_issuer"`
-	// Posture claims are read from the IdP userinfo response. They are the
-	// only trusted source of device posture; HTTP headers from the client are
-	// ignored. Values are normalised to the policy keys managed,
-	// client_version and os.
-	ManagedClaim       string `yaml:"managed_claim"`
-	ClientVersionClaim string `yaml:"client_version_claim"`
-	DeviceOSClaim      string `yaml:"device_os_claim"`
 }
 
-type DeviceFlowConfig struct {
-	PollInterval time.Duration `yaml:"poll_interval"`
-	CodeTTL      time.Duration `yaml:"code_ttl"`
+// DefaultOIDCScopes is the minimum claim set for identity: sub, email, name.
+var DefaultOIDCScopes = []string{"openid", "email", "profile"}
+
+// IsAdminEmail reports whether email is in the admin allowlist. The comparison
+// is case-insensitive because Google addresses are too.
+func (c AdminConfig) IsAdminEmail(email string) bool {
+	email = strings.ToLower(strings.TrimSpace(email))
+	if email == "" {
+		return false
+	}
+	for _, want := range c.Emails {
+		if strings.ToLower(strings.TrimSpace(want)) == email {
+			return true
+		}
+	}
+	return false
 }
 
 type WireGuardConfig struct {
@@ -150,17 +155,8 @@ func Default() Config {
 			Addr: "localhost:6379",
 		},
 		OIDC: OIDCConfig{
-			Issuer:             "http://localhost:8088/realms/bastio",
-			ClientID:           "bastio-cli",
-			Scopes:             []string{"openid", "profile", "email", "groups"},
-			GroupsClaim:        "groups",
-			ManagedClaim:       "bastio_managed",
-			ClientVersionClaim: "bastio_client_version",
-			DeviceOSClaim:      "bastio_device_os",
-		},
-		DeviceFlow: DeviceFlowConfig{
-			PollInterval: 5 * time.Second,
-			CodeTTL:      10 * time.Minute,
+			Issuer: "https://accounts.google.com",
+			Scopes: append([]string(nil), DefaultOIDCScopes...),
 		},
 		WireGuard: WireGuardConfig{
 			Interface: "wg0",
@@ -180,8 +176,7 @@ func Default() Config {
 			StaleAfter: 2 * time.Minute,
 		},
 		Admin: AdminConfig{
-			Group: "bastio-admins",
-			TTL:   time.Hour,
+			TTL: time.Hour,
 		},
 		Maintenance: MaintenanceConfig{
 			ReaperInterval: time.Minute,
@@ -234,7 +229,9 @@ func applyEnv(cfg *Config) {
 		cfg.OIDC.AllowInsecureIssuer = true
 	}
 	setStr(&cfg.Admin.JWTSecret, "BASTIO_ADMIN_JWT_SECRET")
-	setStr(&cfg.Admin.Group, "BASTIO_ADMIN_GROUP")
+	if v := os.Getenv("BASTIO_ADMIN_EMAILS"); v != "" {
+		cfg.Admin.Emails = splitList(v)
+	}
 	setDuration(&cfg.Admin.TTL, "BASTIO_ADMIN_TTL")
 	setStr(&cfg.Gateway.Region, "BASTIO_GATEWAY_REGION")
 	setStr(&cfg.Gateway.BootstrapToken, "BASTIO_GATEWAY_BOOTSTRAP_TOKEN")
@@ -251,15 +248,11 @@ func applyEnv(cfg *Config) {
 	setStr(&cfg.OIDC.Issuer, "BASTIO_OIDC_ISSUER")
 	setStr(&cfg.OIDC.ClientID, "BASTIO_OIDC_CLIENT_ID")
 	setStr(&cfg.OIDC.ClientSecret, "BASTIO_OIDC_CLIENT_SECRET")
-	setStr(&cfg.OIDC.DeviceAuthEndpoint, "BASTIO_OIDC_DEVICE_AUTH_ENDPOINT")
-	setStr(&cfg.OIDC.TokenEndpoint, "BASTIO_OIDC_TOKEN_ENDPOINT")
-	setStr(&cfg.OIDC.GroupsClaim, "BASTIO_OIDC_GROUPS_CLAIM")
-	setStr(&cfg.OIDC.ManagedClaim, "BASTIO_OIDC_MANAGED_CLAIM")
-	setStr(&cfg.OIDC.ClientVersionClaim, "BASTIO_OIDC_CLIENT_VERSION_CLAIM")
-	setStr(&cfg.OIDC.DeviceOSClaim, "BASTIO_OIDC_DEVICE_OS_CLAIM")
-
-	setDuration(&cfg.DeviceFlow.PollInterval, "BASTIO_DEVICE_POLL_INTERVAL")
-	setDuration(&cfg.DeviceFlow.CodeTTL, "BASTIO_DEVICE_CODE_TTL")
+	// BASTIO_OIDC_SCOPES accepts the space-separated form of the OAuth scope
+	// parameter as well as a comma-separated list.
+	if v := os.Getenv("BASTIO_OIDC_SCOPES"); strings.TrimSpace(v) != "" {
+		cfg.OIDC.Scopes = splitScopes(v)
+	}
 
 	setStr(&cfg.WireGuard.Interface, "BASTIO_WG_INTERFACE")
 	setStr(&cfg.WireGuard.Endpoint, "BASTIO_WG_ENDPOINT")
@@ -285,8 +278,8 @@ func (c Config) Validate() error {
 	if c.Redis.Addr == "" {
 		return fmt.Errorf("redis.addr is empty")
 	}
-	if c.OIDC.Issuer == "" || c.OIDC.ClientID == "" {
-		return fmt.Errorf("oidc.issuer and oidc.client_id are required")
+	if c.OIDC.Issuer == "" {
+		return fmt.Errorf("oidc.issuer is required")
 	}
 	if _, _, err := net.ParseCIDR(c.WireGuard.Subnet); err != nil {
 		return fmt.Errorf("wireguard.subnet %q is not a CIDR: %w", c.WireGuard.Subnet, err)
@@ -300,11 +293,13 @@ func (c Config) Validate() error {
 	if c.Policy.SessionTTL > c.Policy.RefreshTTL {
 		return fmt.Errorf("policy.session_ttl cannot exceed policy.refresh_ttl")
 	}
-	if strings.TrimSpace(c.Admin.Group) == "" {
-		return fmt.Errorf("admin.group is empty")
-	}
 	if c.Admin.TTL <= 0 {
 		return fmt.Errorf("admin.ttl must be positive")
+	}
+	for _, email := range c.Admin.Emails {
+		if !validEmail(email) {
+			return fmt.Errorf("admin.emails: %q is not an email address", email)
+		}
 	}
 	if c.Admin.TTL > MaxAdminTTL {
 		return fmt.Errorf("admin.ttl %s exceeds the maximum of %s: an admin JWT is a bearer credential for the whole admin API", c.Admin.TTL, MaxAdminTTL)
@@ -322,6 +317,12 @@ const MaxAdminTTL = 12 * time.Hour
 // token. The token is one secret shared by the whole gateway fleet and
 // /gateway/register accepts it from the network.
 const minBootstrapTokenLen = 32
+
+// splitScopes accepts both "openid email profile" (the OAuth scope syntax) and
+// "openid,email,profile".
+func splitScopes(v string) []string {
+	return splitList(strings.ReplaceAll(v, " ", ","))
+}
 
 func splitList(v string) []string {
 	var out []string
@@ -485,14 +486,14 @@ func (c Config) ValidateProduction() error {
 		return fmt.Errorf("the database password is empty or a well-known value: set a strong password in BASTIO_DATABASE_URL " +
 			"(or BASTIO_ALLOW_WEAK_DB_PASSWORD=1 for a throwaway database on a private network)")
 	}
-	for name, raw := range map[string]string{
-		"oidc.issuer":                        c.OIDC.Issuer,
-		"oidc.device_authorization_endpoint": c.OIDC.DeviceAuthEndpoint,
-		"oidc.token_endpoint":                c.OIDC.TokenEndpoint,
-	} {
-		if err := c.checkOIDCURL(name, raw); err != nil {
-			return err
-		}
+	if err := c.checkOIDCURL("oidc.issuer", c.OIDC.Issuer); err != nil {
+		return err
+	}
+	if strings.TrimSpace(c.OIDC.ClientSecret) == "" {
+		return fmt.Errorf("oidc.client_secret is required: Google only issues ID tokens to a confidential web client")
+	}
+	if len(c.Admin.Emails) == 0 {
+		return fmt.Errorf("admin.emails is empty: set BASTIO_ADMIN_EMAILS so at least one operator can sign in to /ui/")
 	}
 	if t := c.Gateway.BootstrapToken; t != "" {
 		if len(t) < minBootstrapTokenLen || weakBootstrapTokens[strings.ToLower(t)] {
@@ -501,6 +502,23 @@ func (c Config) ValidateProduction() error {
 		}
 	}
 	return nil
+}
+
+// validEmail is a deliberately small check: one @, no spaces, a dot in the
+// domain. It only guards against typos in an operator allowlist, not against
+// every RFC 5322 form.
+func validEmail(email string) bool {
+	email = strings.TrimSpace(email)
+	at := strings.LastIndexByte(email, '@')
+	if at <= 0 || at == len(email)-1 {
+		return false
+	}
+	local, domain := email[:at], email[at+1:]
+	if strings.ContainsAny(email, " \t\r\n") || !strings.Contains(domain, ".") ||
+		strings.HasPrefix(domain, ".") || strings.HasSuffix(domain, ".") {
+		return false
+	}
+	return local != ""
 }
 
 func setStr(dst *string, key string) {

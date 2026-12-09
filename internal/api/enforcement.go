@@ -61,7 +61,7 @@ type enforcedPeer struct {
 	Client   peer.ClientPolicy
 }
 
-// evaluatePeers re-evaluates the trusted identity (IdP groups, device
+// evaluatePeers re-evaluates the trusted identity (local groups, legacy device
 // posture stored in the database) of every live peer against the current
 // rules and returns the enforcement state for each. A peer whose user is no
 // longer allowed gets an empty policy, which the firewall renders as "drop

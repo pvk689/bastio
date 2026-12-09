@@ -14,9 +14,10 @@ curl -fsS http://localhost:8080/readyz    # {"status":"ready"} only while PG + R
 ```
 
 The admin console is served at `/ui/` by each replica (static assets). Admin
-access is SSO device login followed by `POST /admin/login`; there is no shared
-admin token and no admin CLI. Only users in the IdP-sourced group named by
-`BASTIO_ADMIN_GROUP` (default `bastio-admins`) can obtain a JWT.
+access is a Google login (`context=ui`) followed by `POST /admin/login`; there
+is no shared admin token and no admin CLI. Only addresses in the case-insensitive
+`BASTIO_ADMIN_EMAILS` allowlist can obtain a JWT, and every request re-checks the
+user's current email.
 
 Both replicas run `store.Migrate` on startup. Migrations are idempotent and
 advisory-lock protected, so concurrent starts are safe.
@@ -30,10 +31,10 @@ both replicas:
 | --- | --- | --- |
 | `BASTIO_POSTGRES_PASSWORD` | *(random secret)* | Password of the bundled `postgres` service and of the default DSN. Required by the example file; bastiod rejects an empty or well-known password (`bastio`, `postgres`, ...) outside dev mode. |
 | `BASTIO_DATABASE_URL` | `postgres://bastio:<password>@postgres:5432/bastio?sslmode=disable` | Shared Postgres DSN (sessions, users, rules, audit). Overrides the default that points at the bundled service; the bundled `postgres` still needs `BASTIO_POSTGRES_PASSWORD` (remove that service when you use a managed database). |
-| `BASTIO_REDIS_ADDR` | `redis:6379` | Shared Redis address (device codes, token index, IP leases). |
+| `BASTIO_REDIS_ADDR` | `redis:6379` | Shared Redis address (OIDC state, one-time login codes, token index, IP leases). |
 | `BASTIO_REDIS_DB` | `0` | Redis DB index; E2E uses `2` so it never collides with a dev control plane. |
 | `BASTIO_ADMIN_JWT_SECRET` | *(random secret)* | HS256 key for short-lived admin JWTs. Required: the compose file refuses to start until it is set, and all replicas must use the same value. |
-| `BASTIO_ADMIN_GROUP` | `bastio-admins` | IdP-sourced group whose members may mint an admin JWT via SSO device login. |
+| `BASTIO_ADMIN_EMAILS` | `admin@example.com,ops@example.com` | Case-insensitive Google email allowlist allowed to mint an admin JWT. All replicas must share it. |
 | `BASTIO_ADMIN_TTL` | `1h` | Admin JWT lifetime. |
 | `BASTIO_SERVER_PUBLIC_URL` | `https://bastio.example.com` | Must be `https` (production validation). The compose file defaults to a placeholder; set the real URL. |
 | `BASTIO_EMBEDDED_DATAPLANE` | `0` | `0` (compose default) runs the replicas as a pure control plane: no WireGuard/nftables inside bastiod, tunnels live on `bastiogw` gateways, and production validation stays on. Destinations no gateway covers get `503 no_gateway`. |
@@ -44,9 +45,10 @@ both replicas:
 | `BASTIO_TRUSTED_PROXIES` | docker ranges (compose) | Proxies whose `X-Forwarded-For` is believed for per-IP rate limiting (right-most untrusted entry). nginx overwrites `X-Forwarded-For` with `$remote_addr`; without this variable every client behind nginx shares one bucket. Narrow it to the compose network subnet when known; behind another proxy/LB enable nginx `real_ip`. |
 | `BASTIO_TLS_UPSTREAM` | `1` (compose) | Set to `1` only when a trusted TLS-terminating proxy sits in front of each replica. Without it, a non-dev replica must have `BASTIO_TLS_CERT`/`BASTIO_TLS_KEY`. Rate-limit counters and IP leases already live in the shared Redis. |
 
-`BASTIO_OIDC_ISSUER` and `BASTIO_OIDC_CLIENT_ID` also have placeholder defaults:
-`config.Validate` requires them, but no Keycloak is started in
-this stack. Device login needs a real external IdP.
+`BASTIO_OIDC_ISSUER` defaults to `https://accounts.google.com`; `BASTIO_OIDC_CLIENT_ID`,
+`BASTIO_OIDC_CLIENT_SECRET` and `BASTIO_ADMIN_EMAILS` must be provided (the compose
+placeholder values do not pass production validation). No IdP is started in this
+stack.
 
 ## Stateless replicas, shared PG/Redis
 
@@ -158,9 +160,9 @@ nginx OSS will otherwise return 502 during the gap.
   tunnels need a Linux host with WireGuard + nftables and `CAP_NET_ADMIN`,
   stable server keys, and a coordinated IPAM/routing plan. These gateways are a
   separate fleet from the stateless control-plane replicas.
-- IdP: this stack intentionally omits Keycloak. Real device-flow login
-  requires an external OIDC provider and matching `BASTIO_OIDC_*` settings; its
-  userinfo must expose the admin group (`BASTIO_ADMIN_GROUP`) for admin UI login.
+- IdP: this stack intentionally omits the IdP. Real login requires a Google OAuth
+  web client and matching `BASTIO_OIDC_*` settings; admin rights come from
+  `BASTIO_ADMIN_EMAILS`, not from a group.
 - Shared-state HA: run PostgreSQL and Redis as managed multi-AZ services
   (or configure replication/failover, backups and monitoring) before calling
   the example highly available.

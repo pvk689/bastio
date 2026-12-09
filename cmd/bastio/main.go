@@ -1,4 +1,4 @@
-// bastio is the WireGuard client CLI with SSO device-flow login.
+// bastio is the WireGuard client CLI with Google OIDC login.
 package main
 
 import (
@@ -258,8 +258,8 @@ var jsonOutput bool
 func main() {
 	root := &cobra.Command{
 		Use:   "bastio",
-		Short: "WireGuard Bastio client with SSO",
-		Long: "Bastio client: sign in with SSO using the device flow, then connect WireGuard " +
+		Short: "WireGuard Bastio client with Google sign-in",
+		Long: "Bastio client: sign in with Google (browser + one-time code), then connect WireGuard " +
 			"under user/group policy.\nConfig: BASTIO_API_URL or ~/.config/bastio/config.yaml (api_url).\n" +
 			"Secrets are stored in the OS keychain; state, key and config files are mode 0600.",
 		Example:       "  bastio login\n  bastio connect --dry-run\n  bastio status --json\n  bastio disconnect",
@@ -321,15 +321,7 @@ func apiURL() string {
 func newClient() *client.Client {
 	c := client.New(apiURL())
 	c.RequireSecure = os.Getenv("BASTIO_ALLOW_INSECURE_HTTP") != "1"
-	c.SetDevice(goOS(), clientVersion, os.Getenv("BASTIO_MANAGED") == "1")
 	return c
-}
-
-func goOS() string {
-	if v := os.Getenv("BASTIO_DEVICE_OS"); v != "" {
-		return v
-	}
-	return runtime.GOOS
 }
 
 func statePath() string { return filepath.Join(configDir(), "state.json") }
@@ -534,9 +526,15 @@ func rollbackConnect(ctx context.Context, errOut io.Writer, c *client.Client,
 }
 
 func loginCmd() *cobra.Command {
-	return &cobra.Command{
+	var noBrowser bool
+	var code string
+	cmd := &cobra.Command{
 		Use:   "login",
-		Short: "Authenticate with SSO (device flow)",
+		Short: "Sign in with Google in your browser",
+		Long: "Open the Bastio sign-in URL in your browser, finish the Google login,\n" +
+			"then paste the one-time code the server shows back into the terminal.\n" +
+			"The browser can be skipped with --no-browser (the URL is printed) and the\n" +
+			"code supplied with --code or BASTIO_LOGIN_CODE for scripts.",
 		RunE: func(cmd *cobra.Command, args []string) error {
 			ctx := cmd.Context()
 			if cur := loadState(); cur.Connected || cur.PublicKey != "" || len(cur.Profiles) > 0 {
@@ -545,75 +543,56 @@ func loginCmd() *cobra.Command {
 				return fmt.Errorf("already connected; run bastio disconnect first\nhint: bastio disconnect (works even when the session has expired)")
 			}
 			c := newClient()
-			dc, err := c.StartDevice(ctx)
+			loginURL := c.LoginURL("cli")
+			// Instructions are progress, not result: in --json mode stdout must
+			// contain only the JSON object so scripts can pipe to jq.
+			errOut := cmd.ErrOrStderr()
+			fmt.Fprintf(errOut, "Open this URL to sign in:\n  %s\n", loginURL)
+			if !noBrowser && os.Getenv("BASTIO_NO_BROWSER") != "1" {
+				if err := openBrowser(loginURL); err != nil {
+					fmt.Fprintf(errOut, "could not open a browser (%v); open the URL above yourself.\n", err)
+				}
+			}
+			loginCode, err := resolveLoginCode(cmd, code)
 			if err != nil {
-				return fmt.Errorf("start device flow: %w", err)
+				return err
 			}
-			// Instructions are progress, not result: in --json mode stdout
-			// must contain only the JSON object so scripts can pipe to jq.
-			progress := cmd.OutOrStdout()
+			tokens, err := c.Login(ctx, loginCode)
+			if err != nil {
+				return fmt.Errorf("login failed: %w", err)
+			}
+			if err := keychain.Set(serviceName, refreshKey, tokens.RefreshToken); err != nil {
+				return fmt.Errorf("store refresh token: %w", err)
+			}
+			expires := time.Now().Add(time.Duration(tokens.ExpiresIn) * time.Second)
+			if err := updateState(func(d *state) {
+				*d = state{AccessToken: tokens.AccessToken, ExpiresAt: expires}
+			}); err != nil {
+				return err
+			}
 			if jsonOutput {
-				progress = cmd.ErrOrStderr()
-			}
-			fmt.Fprintf(progress, "Open %s and enter the code: %s\n", dc.VerificationURI, dc.UserCode)
-			if dc.ExpiresIn > 0 {
-				fmt.Fprintf(progress, "Code expires in %d seconds.\n", dc.ExpiresIn)
-			}
-			// Progress goes to stderr so scripts can still capture the code
-			// and result on stdout without scraping spinner output.
-			fmt.Fprintln(cmd.ErrOrStderr(), "Waiting for approval in the browser... (Ctrl-C to cancel)")
-			interval := time.Duration(dc.Interval) * time.Nanosecond
-			if interval < time.Second || interval > 30*time.Second {
-				interval = 5 * time.Second
-			}
-			timeout := time.Duration(dc.ExpiresIn) * time.Second
-			if timeout <= 0 {
-				timeout = 10 * time.Minute
-			}
-			waitCtx, cancel := context.WithTimeout(ctx, timeout)
-			defer cancel()
-			ticker := time.NewTicker(interval)
-			defer ticker.Stop()
-			for {
-				tokens, err := c.PollDevice(waitCtx, dc.DeviceCode)
-				if err == nil {
-					if err := keychain.Set(serviceName, refreshKey, tokens.RefreshToken); err != nil {
-						return fmt.Errorf("store refresh token: %w", err)
-					}
-					expires := time.Now().Add(time.Duration(tokens.ExpiresIn) * time.Second)
-					if err := updateState(func(d *state) {
-						*d = state{AccessToken: tokens.AccessToken, ExpiresAt: expires}
-					}); err != nil {
-						return err
-					}
-					if jsonOutput {
-						out := map[string]any{"logged_in": true}
-						if tokens.User != nil {
-							out["user"] = tokens.User.Email
-							out["groups"] = tokens.User.Groups
-						}
-						return printJSON(cmd, out)
-					}
-					if tokens.User != nil {
-						fmt.Fprintf(cmd.OutOrStdout(), "Logged in: %s (%s)\n",
-							tokens.User.Email, strings.Join(tokens.User.Groups, ", "))
-					} else {
-						fmt.Fprintln(cmd.OutOrStdout(), "Logged in.")
-					}
-					return nil
+				out := map[string]any{"logged_in": true}
+				if tokens.User != nil {
+					out["user"] = tokens.User.Email
+					out["groups"] = tokens.User.Groups
 				}
-				if isCode(err, "authorization_pending") {
-					select {
-					case <-waitCtx.Done():
-						return fmt.Errorf("login timed out")
-					case <-ticker.C:
-						continue
-					}
-				}
-				return fmt.Errorf("device auth failed: %w", err)
+				return printJSON(cmd, out)
 			}
+			if tokens.User != nil {
+				groups := strings.Join(tokens.User.Groups, ", ")
+				if groups == "" {
+					groups = "no groups yet (ask an admin to assign one)"
+				}
+				fmt.Fprintf(cmd.OutOrStdout(), "Logged in: %s (%s)\n", tokens.User.Email, groups)
+			} else {
+				fmt.Fprintln(cmd.OutOrStdout(), "Logged in.")
+			}
+			return nil
 		},
 	}
+	cmd.Flags().BoolVar(&noBrowser, "no-browser", false, "print the URL instead of opening a browser")
+	cmd.Flags().StringVar(&code, "code", "", "one-time login code from the browser (skips the prompt)")
+	return cmd
 }
 
 func logoutCmd() *cobra.Command {

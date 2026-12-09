@@ -14,18 +14,16 @@ redis:
   addr: "localhost:6379"
   # db: 0              # BASTIO_REDIS_DB — E2E uses its own index (2), dev keeps 0
 
+# Google is the identity provider. Create one OAuth client of type
+# "Web application" in the Google Cloud console and register
+# {server.public_url}/auth/google/callback as an authorized redirect URI.
+# Personal Gmail accounts are allowed (there is no hd/Workspace restriction).
 oidc:
-  issuer: "http://localhost:8088/realms/bastio"
-  client_id: "bastio-cli"
+  issuer: "https://accounts.google.com"
+  client_id: "1234567890-abcdef.apps.googleusercontent.com"
   client_secret: "change-me"
-  device_authorization_endpoint: "http://localhost:8088/realms/bastio/protocol/openid-connect/auth/device"
-  token_endpoint: "http://localhost:8088/realms/bastio/protocol/openid-connect/token"
-  scopes: ["openid", "profile", "email", "groups"]
-  groups_claim: "groups"
-
-device_flow:
-  poll_interval: 5s
-  code_ttl: 10m
+  # openid is mandatory: the ID token is the only identity source.
+  scopes: ["openid", "email", "profile"]
 
 wireguard:
   interface: "wg0"
@@ -39,14 +37,15 @@ policy:
   session_ttl: 8h
   refresh_ttl: 720h
 
-# Admin API is protected by a short-lived JWT minted after SSO device login.
-# Only users in an IdP-sourced group named below can obtain an admin JWT.
-# All replicas must share jwt_secret; production rejects weak/empty values.
-# ttl is capped at 12h; every /admin request also re-checks that the user is
-# still in the admin group, so removing someone from it revokes their JWT.
+# Admin API is protected by a short-lived JWT minted after a Google login from
+# /ui/. Admin rights are the operator-managed email allowlist below (there is
+# no IdP group); matching is case-insensitive. All replicas must share
+# jwt_secret and the same allowlist; production rejects a weak/empty secret and
+# an empty allowlist. ttl is capped at 12h; every /admin request also re-checks
+# the user's current email, so removing someone from the list revokes their JWT.
 admin:
   jwt_secret: "change-me"
-  group: "bastio-admins"
+  emails: ["admin@example.com"]
   ttl: 1h
 
 # Rate limiting by client address behind a reverse proxy (BASTIO_TRUSTED_PROXIES,
@@ -56,8 +55,8 @@ admin:
 #server:
 #  trusted_proxies: ["172.16.0.0/12"]
 
-# Production requires https OIDC endpoints. An internal-only IdP on a
-# non-public host (docker service name, private IP) may opt out explicitly:
+# Production requires an https issuer. The E2E fake IdP on a non-public host
+# (docker service name, private IP, loopback) may opt out explicitly:
 #oidc:
 #  allow_insecure_issuer: true     # BASTIO_OIDC_ALLOW_INSECURE_ISSUER=1
 

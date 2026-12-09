@@ -12,11 +12,13 @@ import (
 	"net/http"
 	"strings"
 	"time"
+
+	"github.com/pvk689/bastio/internal/auth"
 )
 
 // Admin JWTs are short-lived bearer credentials for the /admin/* API. They are
-// minted only after an OIDC device-flow login whose user belongs to an IdP
-// group named by AdminConfig.Group. HS256 is implemented with the standard
+// minted only after a Google login whose email is in the operator-managed
+// AdminConfig.Emails allowlist. HS256 is implemented with the standard
 // library on purpose: no new dependency is needed for a single symmetric
 // issuer/verifier pair, and every replica shares AdminConfig.JWTSecret.
 const (
@@ -144,40 +146,39 @@ func adminActorFrom(ctx context.Context) (string, bool) {
 	return userID, ok && userID != ""
 }
 
-// adminLogin exchanges a valid opaque Bastio access token for a short-lived
-// admin JWT. The token is checked through auth.Validate (so revoked and
-// rotated tokens are rejected) and the user must belong to the configured
-// IdP-sourced admin group. The upstream IdP token is never returned.
+// adminLogin exchanges a one-time UI login code for a short-lived admin JWT.
+// The code is bound to context=ui by the OAuth callback, so a code the CLI
+// would paste into a terminal cannot be replayed against the admin API. The
+// user must be active and their (current) email must be in the allowlist.
+// The upstream Google token is never returned or stored.
 func (s *Server) adminLogin(w http.ResponseWriter, r *http.Request) {
 	var req struct {
-		Token string `json:"token"`
+		LoginCode string `json:"login_code"`
 	}
-	if err := decode(r, &req); err != nil || req.Token == "" {
-		writeErr(w, http.StatusBadRequest, "invalid_request", "token is required")
+	if err := decode(r, &req); err != nil || req.LoginCode == "" {
+		writeErr(w, http.StatusBadRequest, "invalid_request", "login_code is required")
 		return
 	}
-	id, err := s.auth.Validate(r.Context(), req.Token)
-	if err != nil || id == nil || id.UserID == "" {
-		writeErr(w, http.StatusUnauthorized, "unauthorized", "invalid access token")
+	id, loginContext, err := s.auth.ConsumeLoginCode(r.Context(), req.LoginCode)
+	switch {
+	case errors.Is(err, auth.ErrInvalidLoginCode):
+		writeErr(w, http.StatusUnauthorized, "invalid_grant", "login code is invalid or expired")
 		return
-	}
-	// A disabled user can still complete a device flow and get an access
-	// token. Never turn that token into an admin credential.
-	status, err := s.store.UserStatus(r.Context(), id.UserID)
-	if err != nil {
-		writeErr(w, http.StatusBadGateway, "store_error", "user status lookup failed")
-		return
-	}
-	if status != "active" {
+	case errors.Is(err, auth.ErrUserDisabled):
+		// A disabled user can still complete the OAuth flow and get a login
+		// code. Never turn that code into an admin credential.
 		writeErr(w, http.StatusForbidden, "user_disabled", "user is disabled")
 		return
-	}
-	allowed, err := s.store.UserHasIdPGroup(r.Context(), id.UserID, s.cfg.Admin.Group)
-	if err != nil {
-		writeErr(w, http.StatusBadGateway, "store_error", "admin group lookup failed")
+	case err != nil:
+		log.Printf("api: admin login: %v", err)
+		writeErr(w, http.StatusBadGateway, "store_error", "could not complete the admin login")
 		return
 	}
-	if !allowed {
+	if loginContext != auth.ContextUI {
+		writeErr(w, http.StatusForbidden, "admin_forbidden", "start the admin login from /ui/")
+		return
+	}
+	if id == nil || id.UserID == "" || !s.cfg.Admin.IsAdminEmail(id.Email) {
 		writeErr(w, http.StatusForbidden, "admin_forbidden", "user is not an admin")
 		return
 	}
@@ -215,15 +216,15 @@ func (s *Server) requireAdmin(w http.ResponseWriter, r *http.Request) bool {
 		writeErr(w, http.StatusForbidden, "user_disabled", "admin user is disabled")
 		return false
 	}
-	// Admin rights are decided by CURRENT membership of the IdP-sourced admin
-	// group, not only at login: removing someone from bastio-admins must cut their
-	// JWT off at once instead of letting it run to its expiry.
-	allowed, err := s.store.UserHasIdPGroup(r.Context(), claims.Sub, s.cfg.Admin.Group)
+	// Admin rights are decided by the CURRENT email allowlist, not only at
+	// login: removing someone from BASTIO_ADMIN_EMAILS must cut their JWT off
+	// at once instead of letting it run to its expiry.
+	email, err := s.store.UserEmail(r.Context(), claims.Sub)
 	if err != nil {
-		writeErr(w, http.StatusBadGateway, "store_error", "admin group lookup failed")
+		writeErr(w, http.StatusBadGateway, "store_error", "user lookup failed")
 		return false
 	}
-	if !allowed {
+	if !s.cfg.Admin.IsAdminEmail(email) {
 		writeErr(w, http.StatusForbidden, "admin_forbidden", "user is no longer an admin")
 		return false
 	}

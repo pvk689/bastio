@@ -3,6 +3,7 @@ package config
 import (
 	"os"
 	"path/filepath"
+	"reflect"
 	"strings"
 	"testing"
 	"time"
@@ -16,8 +17,11 @@ func TestDefaultsAreValid(t *testing.T) {
 	if cfg.Policy.DefaultAction != "deny" {
 		t.Fatalf("default action must be deny, got %q", cfg.Policy.DefaultAction)
 	}
-	if cfg.Admin.Group != "bastio-admins" || cfg.Admin.TTL != time.Hour || cfg.Admin.JWTSecret != "" {
+	if len(cfg.Admin.Emails) != 0 || cfg.Admin.TTL != time.Hour || cfg.Admin.JWTSecret != "" {
 		t.Fatalf("unexpected admin defaults: %+v", cfg.Admin)
+	}
+	if cfg.OIDC.Issuer != "https://accounts.google.com" || !reflect.DeepEqual(cfg.OIDC.Scopes, DefaultOIDCScopes) {
+		t.Fatalf("unexpected OIDC defaults: %+v", cfg.OIDC)
 	}
 }
 
@@ -37,6 +41,12 @@ func TestValidateProductionRequiresTLSAndStrongAdmin(t *testing.T) {
 		t.Fatal("well-known admin JWT secret must be rejected")
 	}
 	cfg.Admin.JWTSecret = "random-long-secret"
+	cfg.Admin.Emails = []string{"admin@example.com"}
+	if err := cfg.ValidateProduction(); err == nil {
+		t.Fatal("an empty OIDC client secret must be rejected")
+	}
+	cfg.OIDC.ClientID = "bastio.apps.googleusercontent.com"
+	cfg.OIDC.ClientSecret = "google-client-secret"
 	if err := cfg.ValidateProduction(); err != nil {
 		t.Fatalf("TLS-terminating proxy + strong JWT secret should pass: %v", err)
 	}
@@ -58,11 +68,7 @@ const (
 )
 
 func TestValidateProductionRejectsWeakDatabasePassword(t *testing.T) {
-	cfg := Default()
-	cfg.Server.TLSTerminatedUpstream = true
-	cfg.OIDC.Issuer = "https://sso.example.com/realms/bastio"
-	cfg.Admin.JWTSecret = "random-long-secret"
-	cfg.Database.URL = strongDSN
+	cfg := prodConfig()
 	if err := cfg.ValidateProduction(); err != nil {
 		t.Fatalf("strong DSN rejected: %v", err)
 	}
@@ -119,15 +125,19 @@ func TestStrongAdminJWTSecret(t *testing.T) {
 
 func TestAdminEnvOverride(t *testing.T) {
 	t.Setenv("BASTIO_ADMIN_JWT_SECRET", "env-admin-jwt-secret-long")
-	t.Setenv("BASTIO_ADMIN_GROUP", "sre-admins")
+	t.Setenv("BASTIO_ADMIN_EMAILS", "Sre@Example.com, ops@example.com")
 	t.Setenv("BASTIO_ADMIN_TTL", "15m")
 	cfg, err := Load("")
 	if err != nil {
 		t.Fatal(err)
 	}
 	if cfg.Admin.JWTSecret != "env-admin-jwt-secret-long" ||
-		cfg.Admin.Group != "sre-admins" || cfg.Admin.TTL != 15*time.Minute {
+		!reflect.DeepEqual(cfg.Admin.Emails, []string{"Sre@Example.com", "ops@example.com"}) ||
+		cfg.Admin.TTL != 15*time.Minute {
 		t.Fatalf("admin env overrides lost: %+v", cfg.Admin)
+	}
+	if !cfg.Admin.IsAdminEmail("sre@example.com") || cfg.Admin.IsAdminEmail("other@example.com") {
+		t.Fatalf("email allowlist must be case-insensitive: %+v", cfg.Admin.Emails)
 	}
 	if err := cfg.Validate(); err != nil {
 		t.Fatalf("overridden config must be valid: %v", err)
@@ -166,20 +176,22 @@ func TestLoadFileAndEnvOverride(t *testing.T) {
 	}
 }
 
-func TestPostureClaimDefaultsAndOverride(t *testing.T) {
-	cfg := Default()
-	if cfg.OIDC.ManagedClaim != "bastio_managed" ||
-		cfg.OIDC.ClientVersionClaim != "bastio_client_version" ||
-		cfg.OIDC.DeviceOSClaim != "bastio_device_os" {
-		t.Fatalf("unexpected posture claim defaults: %+v", cfg.OIDC)
-	}
-	t.Setenv("BASTIO_OIDC_MANAGED_CLAIM", "custom_managed")
+func TestOIDCScopesEnv(t *testing.T) {
+	t.Setenv("BASTIO_OIDC_SCOPES", "openid email")
 	loaded, err := Load("")
 	if err != nil {
 		t.Fatal(err)
 	}
-	if loaded.OIDC.ManagedClaim != "custom_managed" {
-		t.Fatalf("claim override lost: %q", loaded.OIDC.ManagedClaim)
+	if !reflect.DeepEqual(loaded.OIDC.Scopes, []string{"openid", "email"}) {
+		t.Fatalf("space-separated scopes lost: %v", loaded.OIDC.Scopes)
+	}
+	t.Setenv("BASTIO_OIDC_SCOPES", "openid,profile")
+	loaded, err = Load("")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !reflect.DeepEqual(loaded.OIDC.Scopes, []string{"openid", "profile"}) {
+		t.Fatalf("comma-separated scopes lost: %v", loaded.OIDC.Scopes)
 	}
 }
 
@@ -192,7 +204,7 @@ func TestValidateRejectsBadValues(t *testing.T) {
 		{"missing issuer", func(c *Config) { c.OIDC.Issuer = "" }},
 		{"bad subnet", func(c *Config) { c.WireGuard.Subnet = "10.0.0.0" }},
 		{"ttl inverted", func(c *Config) { c.Policy.SessionTTL = 31 * 24 * time.Hour }},
-		{"empty admin group", func(c *Config) { c.Admin.Group = "" }},
+		{"bad admin email", func(c *Config) { c.Admin.Emails = []string{"not-an-email"} }},
 		{"zero admin ttl", func(c *Config) { c.Admin.TTL = 0 }},
 	}
 	for _, tt := range tests {
@@ -211,7 +223,9 @@ func prodConfig() Config {
 	cfg.Database.URL = strongDSN
 	cfg.Server.TLSTerminatedUpstream = true
 	cfg.Admin.JWTSecret = "a-strong-random-admin-secret-0123456789"
+	cfg.Admin.Emails = []string{"admin@example.com"}
 	cfg.OIDC.Issuer = "https://sso.example.com/realms/bastio"
+	cfg.OIDC.ClientSecret = "test-client-secret"
 	return cfg
 }
 
@@ -224,8 +238,6 @@ func TestValidateProductionRejectsHTTPIssuer(t *testing.T) {
 	}
 	for name, mutate := range map[string]func(*Config){
 		"issuer":     func(c *Config) { c.OIDC.Issuer = "http://sso.example.com/realms/bastio" },
-		"device":     func(c *Config) { c.OIDC.DeviceAuthEndpoint = "http://sso.example.com/device" },
-		"token":      func(c *Config) { c.OIDC.TokenEndpoint = "http://sso.example.com/token" },
 		"bad scheme": func(c *Config) { c.OIDC.Issuer = "ftp://sso.example.com" },
 		"no host":    func(c *Config) { c.OIDC.Issuer = "https:///realms/bastio" },
 		"override only": func(c *Config) {

@@ -16,7 +16,7 @@ dev environment is still open at `:18080` / DB `bastio` / Redis DB `0`. The
 in (use a separate DB/service in CI).
 
 ```bash
-bash e2e/main.sh       # SSO -> policy -> connect -> push -> revoke -> rotation/reuse
+bash e2e/main.sh       # Google login -> policy -> connect -> push -> revoke -> rotation/reuse
 bash e2e/gateway.sh    # multi-gateway: auto_connect/explicit selection, destination profiles, ack
 bash e2e/ha.sh         # readiness + background reaper on really expired sessions
 sudo bash e2e/dataplane.sh  # real WireGuard + nftables (needs CAP_NET_ADMIN)
@@ -26,24 +26,36 @@ bash e2e/vm/dataplane-vm.sh # real WireGuard + nftables in a KVM VM (needs /dev/
 ## Admin API in E2E
 
 There is no shared admin token. Every script obtains an admin JWT through the helper
-`e2e_admin_token` in `e2e/lib.sh`: `POST /device/code` → curl the `verification_uri`
-on `fakeidp` to approve → poll `POST /token` to get an opaque Bastio access token →
-`POST /admin/login` to get the JWT. The JWT is cached in `$E2E_BIN/admin.jwt` (together with the API
-URL), so each script logs in only once even if the helper is called from many subshells;
-call `e2e_admin_token_forget` after `e2e_truncate` because the users/DB were just wiped.
+`e2e_admin_token` in `e2e/lib.sh`. It drives the browser half with
+`e2e_login_code <api> alice ui`: `GET /auth/google/start?context=ui` → follow the
+redirect to `fakeidp` (which immediately redirects back with a code) → call
+`/auth/google/callback` and read the `login_code` from the `/ui/` redirect → post
+`{"login_code": ...}` to `POST /admin/login`. The JWT is cached in
+`$E2E_BIN/admin.jwt` (together with the API URL), so each script logs in only once
+even if the helper is called from many subshells; call `e2e_admin_token_forget`
+after `e2e_truncate` because the users/DB were just wiped.
 
-`fakeidp` gives alice the groups `engineering` + `bastio-admins`. Approving
-the device flow with `?user=bob` (only `engineering`) checks that a regular user
-is denied an admin JWT (403). Dev mode automatically uses a fixed JWT secret; `dataplane.sh`
-runs the real control plane, so it sets a random `BASTIO_ADMIN_JWT_SECRET` itself.
+`e2e_login` does the same for the CLI (`context=cli`) and runs
+`bastio login --code <code>`, so every scenario exercises the real paste-back path.
+`e2e_bastio_access_token` redeems a CLI code directly (no CLI state) for API-level
+assertions. `e2e_seed_engineering` creates the local `engineering` group and assigns
+alice: Google logins create users with **no groups** (default deny), and the
+assignment must survive later logins. Alice's email is in
+`BASTIO_ADMIN_EMAILS=alice@example.com`; bob (`bob@example.com`) is not, which is
+what the admin 403 assertion uses. Dev mode automatically uses a fixed JWT secret;
+`dataplane.sh` runs the real control plane, so it sets a random
+`BASTIO_ADMIN_JWT_SECRET` itself.
 
-`fakeidp` only approves device codes that it issued itself (random, 128-bit) and, when
-`BASTIO_FAKEIDP_PUBLIC_URL` is not localhost, requires `BASTIO_FAKEIDP_APPROVE_SECRET`. E2E
-runs on localhost, so it needs no secret and the default user is alice. If this variable is set
-for a gated `fakeidp`, `e2e_approve` (`e2e/lib.sh`) sends it as the basic-auth password.
-Regressions are in `cmd/fakeidp/main_test.go` (`TestApproveRequiresSecretWhenPublic`,
+`fakeidp` signs real RS256 ID tokens, verifies the client id/secret, redirect URI,
+state and PKCE S256, and burns a code on the first exchange. `?user=alice|bob`
+selects the identity; without it the default is alice on localhost and bob when the
+fake IdP is public. When `BASTIO_FAKEIDP_PUBLIC_URL` points at a public host it
+requires `BASTIO_FAKEIDP_APPROVE_SECRET` (header or basic-auth password) on
+`/authorize`. Localhost, private IPs and single-label names need no secret, so the
+dataplane netns works. Regressions are in `cmd/fakeidp/main_test.go`
+(`TestAuthorizeValidatesRequest`, `TestTokenRejectsBadSecretPKCEAndReplay`,
 `TestStartupRefusesPublicWithoutSecret`, `TestPublicDefaultUserIsNotAdmin`,
-`TestDeviceCodesAreRandom`, `TestTokenRejectsUnknownGrant`).
+`TestCodesAreRandomAndGuessingFails`, `TestJWKSContainsSigningKey`).
 
 With `BASTIO_E2E_EXTERNAL=1` the helpers only call the API at the URL passed in and
 do not start an IdP themselves; `e2e_start_fakeidp` only spawns `fakeidp` if no
@@ -63,7 +75,7 @@ plane. The script sets up:
 - a real tunnel in `dp-cli` built by `e2e/dataplane/wgclient` (it shares the
   `netlink`/`wgctrl` libraries with production, so no `wg` config file is needed).
 
-Scenario: SSO device flow → allow rule for TCP 44443/UDP 40053 to `10.10.0.0/24`
+Scenario: Google login → allow rule for TCP 44443/UDP 40053 to `10.10.0.0/24`
 → `POST /sessions` → handshake → allowed TCP/UDP pass (PASS), other ports, other
 UDP, ICMP and destinations outside the policy are blocked (even when the route is forced through the tunnel) → disconnect
 removes the peer/rule/lease. Requires `root`, `wg`, `nft`, `ip` and the `wireguard` module.
@@ -126,14 +138,14 @@ reports a skip notice when it is still missing, never a pass); otherwise it is a
 
 | Flow | Where it is checked |
 |---|---|
-| Device flow, `whoami`, `status` | `main.sh` |
+| Google login (browser code + `bastio login --code`), `whoami`, `status` | `main.sh` |
 | Admin rules, allow/deny policy, `admin/policy/test` | `main.sh` |
 | Server rejects a second `POST /sessions` for the same session (no peer/lease leak) | `main.sh` |
 | `bastio status --json` | `main.sh` |
-| Admin UI at `/ui/` returns HTML; `/admin/users` without a Bearer returns 401; a user outside `bastio-admins` is denied an admin JWT (403) | `main.sh` |
-| Rate limit on `/device/code` returns 429 on flood | `main.sh` |
+| Admin UI at `/ui/` returns HTML; `/admin/users` without a Bearer returns 401; a user outside `BASTIO_ADMIN_EMAILS` is denied an admin JWT (403) | `main.sh` |
+| Rate limit on `/auth/google/start` returns 429 on flood | `main.sh` |
 | Malformed rules rejected, `enabled:false` kept | `main.sh` |
-| Posture taken from IdP claims; client headers ignored | `main.sh` |
+| A `device_posture` rule is rejected with `400 invalid_rule`; client posture headers change nothing | `main.sh`, `hardening_test.go` |
 | Policy version pushed via `/policy/stream` | `main.sh` |
 | Connecting twice: `connect` replaces the old session first (server-side `409` still blocks a raw second `POST /sessions`); full tunnel has a default route | `main.sh` |
 | Disconnect and admin revoke (repeating still returns 200) invalidate the token | `main.sh` |
@@ -143,9 +155,9 @@ reports a skip notice when it is still missing, never a pass); otherwise it is a
 | Teardown independent of the token, full tunnel rollback restores the default route, interface from the server is not trusted, DNS/Address/interface validation, atomic state/0600/no lost update | unit `cmd/bastio/hardening_test.go`, `internal/tunnel/hardening_test.go` |
 | Audit, `/healthz`, `/readyz` | `main.sh`, `ha.sh` |
 | Admin: changing a rule (`PUT /admin/rules/{id}`) keeps `enabled` when omitted + audit action | `main.sh`, `hardening_test.go` |
-| Admin: group create/update, local membership survives IdP login | `main.sh`, `policy_store_test.go` |
+| Admin: group create/update, local membership survives the Google login | `main.sh`, `policy_store_test.go`, `internal/auth/pg_test.go` |
 | Admin UI source contract: rules use the group name as subject, creating a group refreshes the list, IdP groups are read-only, no Vietnamese left in code | `main.sh` |
-| Admin: a disabled user cannot get an admin JWT; an old admin JWT is blocked immediately; IdP group membership cannot be edited/deleted; no `source=idp` group can be created | `hardening_test.go` |
+| Admin: a disabled user cannot get an admin JWT; an old admin JWT is blocked immediately; legacy `source=idp` groups stay read-only; no `source=idp` group can be created | `hardening_test.go` |
 | Admin: disabling a user revokes sessions + removes peers, blocks `POST /sessions` with 403 | `main.sh`, `hardening_test.go` |
 | Admin revoke cleans up the peer immediately (embedded lease + gateway queue) | `main.sh`, `hardening_test.go` |
 | Gateway register/bootstrap recovery, region preference, round-robin, ack | `gateway.sh` |
@@ -195,11 +207,11 @@ reports a skip notice when it is still missing, never a pass); otherwise it is a
 | Bootstrap token cannot take over an online gateway (409); admin arm → rebind with the same public key; a different key is still 409; single use; stale → rebind without admin | `gateway.sh` + PG test `internal/store/gateway_pg_test.go` |
 | `/gateway/register` validates interface/endpoint/public_key/name | `gateway.sh` + unit `maintenance_test.go` |
 | Auth: refresh extends the session (capped by the family), unknown token ≠ reuse, reuse calls the peer cleanup hook, `Revoke` ignores a rotated access token, a disabled user cannot log in/refresh, internal errors are not exposed to the client | unit `internal/auth/lifecycle_test.go`, `internal/api/lifecycle_test.go` |
-| Admin: removed from `bastio-admins` → old JWT gets `403 admin_forbidden`; a local group with the same name as the admin group is rejected; `UpsertUser` does not turn a local group into idp | unit `internal/api/lifecycle_test.go`; PG test `internal/auth/pg_test.go` |
+| Admin: the user's email leaves `BASTIO_ADMIN_EMAILS` → old JWT gets `403 admin_forbidden`; login code context is enforced (a CLI code cannot mint an admin JWT); `UpsertUser` only refreshes the profile | unit `internal/api/lifecycle_test.go`; PG test `internal/auth/pg_test.go` |
 | Production config: OIDC issuer/endpoint must be https (escape hatch `BASTIO_OIDC_ALLOW_INSECURE_ISSUER` only for non-public hosts), bootstrap token ≥32 characters, `BASTIO_ADMIN_TTL` ≤ 12h | unit `internal/config/config_test.go` |
 | Rate limit behind a proxy: `BASTIO_TRUSTED_PROXIES`, X-Forwarded-For trusted only from a trusted proxy, IPv6 /64, `/gateway/register` + `/logout` are scoped; two clients behind the same proxy are counted separately, the second replica shares the Redis counter | unit `internal/api/ratelimit_test.go`, `ha.sh` |
 | `POST /logout` with a refresh token (CLI) still cleans up the session's peers (the session is found from either token type) | unit `internal/api/lifecycle_test.go` (`TestLogoutWithRefreshTokenStillCleansPeers`), `internal/auth/lifecycle_test.go` (`TestSessionForToken`) |
-| A disabled user cannot complete a new device login (`403 user_disabled`, no session created); the connect-time check is kept as defense in depth | `main.sh` + unit `internal/auth/lifecycle_test.go`, `hardening_test.go` |
+| A disabled user can finish the Google flow but cannot redeem the login code (`403 user_disabled`, no session created); the connect-time check is kept as defense in depth | `main.sh` + unit `internal/auth/lifecycle_test.go`, `hardening_test.go` |
 | Guest boots with KVM, kernel/cpu differ from the host, WireGuard crypto in the guest | `vm/dataplane-vm.sh` |
 | nftables enforces in the guest kernel (TCP/UDP/ICMP, policy change, IPv6, counters) using the ruleset generated by the production renderer (`e2e/dataplane/fwrender` baked into the initramfs, not a hand-copied ruleset); restart with an "empty client list" still drops the VPN interface | `vm/dataplane-vm.sh` |
 
@@ -244,7 +256,8 @@ then fails if there is any `--- SKIP`. Migrations are run by the tests themselve
 - bastiogw resync on real WireGuard: `gateway.sh` runs the agent with `BASTIO_GW_DRY_RUN=1` (FakeManager + noop firewall);
   real firewall/peer resync is covered for embedded (`dataplane.sh`) and for the renderer in the guest kernel
   (`vm/dataplane-vm.sh`), but there is no scenario that restarts a real `bastiogw` yet.
-- Real Keycloak: E2E uses `fakeidp`, the mock IdP, by design.
+- Real Google: E2E uses `fakeidp`, a mock OIDC provider that speaks the same
+  authorization-code + PKCE + RS256 ID-token flow, by design.
 - Forwarding/route/SNAT on the gateway host: `bastiogw` only renders the nftables firewall;
   E2E runs the gateway with `BASTIO_GW_DRY_RUN=1`, so it does not prove `ip_forward`, return
   routes or masquerade; those belong to the gateway machine's configuration.

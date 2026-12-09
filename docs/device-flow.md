@@ -1,58 +1,98 @@
-# SSO Device Flow & connect sequence
+# Google OIDC login & connect sequence
 
-Decisions already made: self-hosted Keycloak, OIDC Device Authorization Grant (RFC 8628), Linux/macOS clients, split tunnel by default.
+Decisions already made: **Google is the only IdP**, a standard OIDC
+authorization-code flow with PKCE owned by the Bastio server, personal Gmail
+accounts allowed, Linux/macOS clients, split tunnel by default. Keycloak, the
+device authorization grant (RFC 8628) and IdP-sourced groups/device posture are
+gone. Deployment changes (compose, installer, admin UI) follow in phase 2.
 
-## 1. `bastio login`: Device Flow
+## 1. `bastio login`: browser + one-time code (Firezone paste-back)
+
+The server owns the OAuth client and the redirect URI; the CLI never receives a
+Google token. The browser finishes the login, the control plane shows a
+one-time code, the user pastes it into the terminal.
 
 ```mermaid
 sequenceDiagram
     autonumber
     participant CLI as bastio CLI
+    participant B as Browser
     participant API as bastiod (control plane)
     participant R as Redis
     participant DB as PostgreSQL
-    participant KC as Keycloak
-    participant U as User / Browser
+    participant G as Google (issuer)
 
-    CLI->>API: POST /device/code {client_id}
-    API->>KC: POST /realms/bastio/protocol/openid-connect/auth/device
-    KC-->>API: device_code, user_code, verification_uri, expires_in, interval
-    API->>R: SET device_code → pending (TTL 10m)
-    API-->>CLI: user_code + verification_uri + interval
-    CLI-->>U: "Open <verification_uri>, enter code <user_code>"
-
-    U->>KC: Login (SSO) + approve client "bastio-cli"
-    KC-->>API: device_code approved (approved=true)
-
-    loop poll every interval (5s), up to expires_in
-        CLI->>API: POST /token {device_code}
-        API->>R: lookup + rate-limit check
-        alt not yet approved
-            API->>KC: exchange device_code
-            KC-->>API: authorization_pending
-            API-->>CLI: 409 authorization_pending
-        else approved
-            API->>KC: exchange device_code
-            KC-->>API: access_token, refresh_token, id_token
-            API->>DB: UPSERT user(sub, email), sync groups from claim
-            API->>DB: INSERT session(token_hash, expires_at)
-            API->>R: SET session_id → TTL, store token_hash
-            API-->>CLI: opaque access_token + refresh_token + expires_in
-        end
-    end
-
+    CLI->>B: open {public_url}/auth/google/start?context=cli
+    B->>API: GET /auth/google/start?context=cli
+    API->>R: SET oidc:state:<state> {context, verifier, nonce} (TTL 10m)
+    API-->>B: 302 to Google authorization_endpoint<br/>(state, nonce, PKCE S256, scope, redirect_uri)
+    B->>G: Google login + consent (account picker)
+    G-->>B: 302 to {public_url}/auth/google/callback?code&state
+    B->>API: GET /auth/google/callback?code&state
+    API->>R: GETDEL state (single use; replay finds nothing)
+    API->>G: POST token_endpoint {code, redirect_uri, client_id, client_secret, code_verifier}
+    G-->>API: id_token (RS256) + access_token
+    API->>G: GET jwks_uri (cached; unknown kid → refetch)
+    API->>API: verify signature, alg=RS256, iss, aud, azp, exp/iat±2m, nonce
+    API->>DB: UPSERT user(sub, email, name); no groups, no posture
+    API->>R: SET oidc:logincode:<hash> {user_id, context} (TTL 5m)
+    API-->>B: HTML page: "Paste this code into the terminal: XXXX-XXXX"
+    B-->>CLI: user copies the code
+    CLI->>API: POST /auth/login {code}
+    API->>R: GETDEL login code (single use)
+    API->>DB: INSERT session(token_hash, expires_at = now+8h)
+    API->>R: store access + refresh state (family limit now+30d)
+    API-->>CLI: opaque access_token + refresh_token + expires_in + user
     CLI->>CLI: Store refresh_token in the OS keychain (Keychain / libsecret / DPAPI)
-    Note over CLI,API: Never write tokens or private keys to logs/config files
+    Note over CLI,API: Google tokens never reach the CLI; tokens/keys never go to logs
 ```
+
+Headless use: `bastio login --no-browser` only prints the URL, and
+`--code <code>` / `BASTIO_LOGIN_CODE` skips the prompt
+(`echo XXXX-XXXX | bastio login --no-browser`). `--json` keeps stdout to one
+JSON object; the URL and prompt are written to stderr.
+
+The admin UI uses the same flow with `context=ui`: the callback redirects to
+`{public_url}/ui/?login_code=...`, and the UI exchanges the code at
+`POST /admin/login {"login_code": "..."}` for a short-lived admin JWT. A code
+is bound to the context it was minted for, so a CLI code cannot be replayed
+against the admin API. (The UI change ships in phase 2; the API already
+enforces this.)
 
 Login flow security:
 
-- `device_code` and `user_code` have a short TTL (10 minutes), and the number of polls is limited to mitigate brute force.
-- The CLI generates the WG keypair at the connect step and never sends the private key to the server.
-- Refresh tokens rotate (rotation + reuse detection); on detected reuse, all of the user's sessions are revoked and their peers are cleaned up immediately. An unknown/expired token gives only `invalid_grant` (nobody is revoked).
-- Session 8h, refresh 30 days: each refresh extends `sessions.expires_at = now + 8h`, capped by the fixed "family" limit set at login (login + 30 days), so an active user stays for at most 30 days and then has to device-login again. A session that has been revoked (admin, logout, reaper) cannot refresh; a running tunnel needs `bastio renew`/some command to refresh before expiry (the reaper removes the peer of an expired session). The control plane extends the IP lease accordingly.
-- Disabled user: device login and refresh return `403 user_disabled`.
-- Fallback: Authorization Code + PKCE via a `127.0.0.1` callback for environments where a browser runs on the same machine.
+- **State**: 32 random bytes, stored only as a hash, single use (Redis `GETDEL`),
+  10 minute TTL. A replayed callback is rejected before the token endpoint is
+  called.
+- **PKCE**: S256 verifier/challenge; the verifier never leaves the server and is
+  sent only in the token exchange. The client secret is required too, so a
+  leaked authorization code alone is useless.
+- **ID token**: RS256 only (no `none`/HS256), signature verified against the
+  issuer JWKS, issuer/audience/authorized-party checked, `exp`/`iat` with 2
+  minutes of clock skew, and the nonce must match the state entry.
+- **One-time code**: 8 symbols from an unambiguous alphabet, stored as a hash,
+  5 minute TTL, consumed atomically. `--json`, keychain and 0600 file handling
+  are unchanged.
+- **User creation**: first login creates the user with no groups. Default deny
+  means a new account cannot connect until an admin assigns a local group to a
+  rule.
+- **Admin rights**: `BASTIO_ADMIN_EMAILS`, case-insensitive, checked at
+  `/admin/login` and on every `/admin/*` request against the user's current
+  email. There are no IdP groups.
+- **Refresh tokens** rotate (rotation + reuse detection); on detected reuse all
+  of the user's sessions are revoked and their peers are cleaned up
+  immediately. An unknown/expired token gives only `invalid_grant` (nobody is
+  revoked).
+- **Session 8h, refresh 30 days**: each refresh extends
+  `sessions.expires_at = now + 8h`, capped by the fixed "family" limit set at
+  login (login + 30 days), so an active user stays for at most 30 days and then
+  has to sign in again. A session that has been revoked (admin, logout, reaper)
+  cannot refresh; a running tunnel needs `bastio renew`/some command to refresh
+  before expiry (the reaper removes the peer of an expired session). The control
+  plane extends the IP lease accordingly.
+- Disabled user: login and refresh return `403 user_disabled`.
+- No localhost listener is opened by the CLI: the paste-back pattern works over
+  SSH, in containers and in the dataplane E2E network namespaces.
 
 ## 2. `bastio connect`: issue a peer & apply policy
 
@@ -70,7 +110,7 @@ sequenceDiagram
     CLI->>CLI: Generate an ephemeral WG keypair
     CLI->>API: POST /sessions {access_token, public_key, gateways?}
     API->>R: validate session + rate limit
-    API->>DB: load user + groups + gateways(destinations, auto_connect)
+    API->>DB: load user + local groups + gateways(destinations, auto_connect)
     API->>P: Evaluate(user, groups, rules, policy_version)
     P-->>API: allowed CIDRs, ports, protocols, DNS, full_tunnel=false
     API->>API: Gateway selection: explicit names, else auto_connect ones; unselected destinations are dropped
@@ -96,4 +136,4 @@ sequenceDiagram
     API->>DB: mark revoked_at + audit event
 ```
 
-> Technical note: WireGuard's `AllowedIPs` only routes packets *to* the peer and accepts packets *from* the peer whose source is in the set. It does not restrict the destinations the client accesses, so server-side policy enforcement must live in nftables (see PLAN.md §6). The `allowed_ips` returned to the client is used for split tunnel and does not replace the firewall.
+> Technical note: WireGuard's `AllowedIPs` only routes packets *to* the peer and accepts packets *from* the peer whose source is in the set. It does not restrict the destinations the client accesses, so server-side policy enforcement must live in nftables (see AGENTS.md invariant 8). The `allowed_ips` returned to the client is used for split tunnel and does not replace the firewall.

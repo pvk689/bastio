@@ -41,7 +41,7 @@ go build -o bastio.exe ./cmd/bastio
 ## 2. Usage
 
 ```powershell
-.\bastio.exe login                 # device flow: open the printed URL in a browser
+.\bastio.exe login                 # open the printed Google URL, paste the code it shows
 .\bastio.exe connect --dry-run     # print the commands without changing the network
 .\bastio.exe connect               # bring up the tunnel (requires admin)
 .\bastio.exe status

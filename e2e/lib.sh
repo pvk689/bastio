@@ -77,7 +77,7 @@ e2e_services_up() {
   until docker compose -f "$COMPOSE" exec -T redis redis-cli ping >/dev/null 2>&1; do
     i=$((i + 1)); [ "$i" -ge 120 ] && e2e_fail "redis did not become ready"; sleep 0.5
   done
-  # main.sh deliberately floods /device/code to test rate limiting; clear the
+  # main.sh deliberately floods /auth/google/start to test rate limiting; clear the
   # E2E-only rate-limit keys so the next script does not start with a full
   # bucket. Never touch the dev Redis DB (index 0).
   docker compose -f "$COMPOSE" exec -T redis sh -c \
@@ -149,27 +149,80 @@ e2e_teardown() {
   e2e_services_down
 }
 
-# Approve a device code at fakeidp. When BASTIO_FAKEIDP_APPROVE_SECRET is set (a
-# gated or public fakeidp) it is sent as the basic-auth password.
-e2e_approve() {
+# e2e_location reads the Location header from curl -D output on stdin.
+e2e_location() {
+  awk 'BEGIN{IGNORECASE=1} /^location:/{sub(/^[^:]*:[[:space:]]*/,""); sub(/\r$/,""); print; exit}'
+}
+
+# e2e_login_code <api> [user] [context]
+#
+# Drives the browser half of the Google OIDC flow against fakeidp and prints the
+# one-time login code. context=cli returns the code shown on the paste-back page,
+# context=ui returns the login_code the callback redirects to /ui/ with.
+# The callback URL is rewritten onto $api so the flow also works when the
+# public URL (https://bastio.test) is not routable, as in the dataplane netns.
+e2e_login_code() {
+  local api="$1" user="${2:-alice}" ctx="${3:-cli}"
+  local start loc callback path status
+  local auth_args=(--max-time 15)
+  start=$(curl -sS --max-time 15 -o /dev/null -D - "$api/auth/google/start?context=$ctx") \
+    || e2e_fail "GET /auth/google/start failed"
+  loc=$(printf '%s\n' "$start" | e2e_location)
+  [ -n "$loc" ] || e2e_fail "login start did not redirect to the issuer"
+  # fakeidp picks the identity with ?user=; it is harmless on a real IdP.
+  case "$loc" in *\?*) loc="$loc&user=$user" ;; *) loc="$loc?user=$user" ;; esac
   if [ -n "${BASTIO_FAKEIDP_APPROVE_SECRET:-}" ]; then
-    curl -fsS -u "e2e:$BASTIO_FAKEIDP_APPROVE_SECRET" "$1"
+    auth_args+=(-H "X-Approve-Secret: $BASTIO_FAKEIDP_APPROVE_SECRET")
+  fi
+  callback=$(curl -sS -o /dev/null -D - "${auth_args[@]}" "$loc" | e2e_location)
+  [ -n "$callback" ] || e2e_fail "fakeidp did not redirect back with a code"
+  path=$(python3 -c 'import sys,urllib.parse as u; p=u.urlparse(sys.argv[1]); print(p.path + (("?" + p.query) if p.query else ""))' "$callback")
+  status=$(curl -sS --max-time 15 -D "$E2E_BIN/callback.hdr" -o "$E2E_BIN/callback.out" \
+    -w '%{http_code}' "$api$path")
+  if [ "$status" != 200 ] && [ "$status" != 302 ]; then
+    e2e_fail "GET /auth/google/callback returned $status: $(cat "$E2E_BIN/callback.out")"
+  fi
+  if [ "$ctx" = "ui" ]; then
+    python3 - "$E2E_BIN/callback.hdr" <<'PY'
+import sys, urllib.parse
+for line in open(sys.argv[1], encoding="utf-8", errors="replace"):
+    if line.lower().startswith("location:"):
+        q = urllib.parse.urlparse(line.split(":", 1)[1].strip()).query
+        print(urllib.parse.parse_qs(q).get("login_code", [""])[0])
+        break
+PY
   else
-    curl -fsS "$1"
+    grep -o 'login-code">[^<]*' "$E2E_BIN/callback.out" | head -1 | cut -d'>' -f2
   fi
 }
 
-# Automated OIDC device flow against fakeidp on :8089.
+# e2e_login [user]: paste the browser code into a real `bastio login`.
 e2e_login() {
-  "$E2E_BIN/bastio" login >"$E2E_BIN/login.log" 2>&1 &
-  local pid=$!
-  sleep 2
-  local code
-  code=$(grep -o 'code=[^ ]*' "$E2E_BIN/login.log" | head -1 | cut -d= -f2 || true)
-  [ -n "$code" ] || e2e_fail "no device code in login.log"
-  e2e_approve "http://localhost:8089/approve?code=$code" >/dev/null
-  wait "$pid"
-  e2e_assert "device-flow login" e2e_contains "$(cat "$E2E_BIN/login.log")" 'Logged in'
+  local user="${1:-alice}" code
+  code=$(e2e_login_code "${BASTIO_API_URL:-}" "$user" cli)
+  [ -n "$code" ] || e2e_fail "no login code in the callback page"
+  "$E2E_BIN/bastio" login --code "$code" >"$E2E_BIN/login.log" 2>&1 \
+    || e2e_fail "bastio login failed: $(cat "$E2E_BIN/login.log")"
+  e2e_assert "Google login" e2e_contains "$(cat "$E2E_BIN/login.log")" 'Logged in'
+}
+
+# e2e_seed_engineering gives alice membership of the local "engineering" group,
+# which every scenario's rules use. Google logins create users without groups
+# (default deny), so the membership must be assigned explicitly.
+e2e_seed_engineering() {
+  local group="${1:-engineering}" gid uid
+  e2e_sql "WITH ins AS (
+      INSERT INTO \"groups\" (name, source) VALUES ('$group', 'local')
+      ON CONFLICT (name) DO UPDATE SET name = EXCLUDED.name RETURNING id
+    ) SELECT id FROM ins;" >/dev/null
+  gid=$(e2e_sql "SELECT id::text FROM \"groups\" WHERE name='$group';")
+  uid=$(e2e_sql "WITH ins AS (
+      INSERT INTO users (external_subject, email, display_name)
+      VALUES ('user-1', 'alice@example.com', 'Alice')
+      ON CONFLICT (external_subject) DO UPDATE SET email = EXCLUDED.email RETURNING id
+    ) SELECT id FROM ins;")
+  e2e_sql "INSERT INTO user_groups (user_id, group_id) VALUES ('$uid'::uuid, '$gid'::uuid)
+           ON CONFLICT DO NOTHING;" >/dev/null
 }
 
 # state.json holds the internal access token; the refresh token is in the
@@ -178,44 +231,25 @@ e2e_access_token() {
   python3 -c 'import json,os;print(json.load(open(os.environ["XDG_CONFIG_HOME"]+"/bastio/state.json"))["access_token"])'
 }
 
-# Admin API auth: device flow against fakeidp -> internal access token ->
-# POST /admin/login -> short-lived admin JWT. The JWT is cached per API URL so
-# each script logs in once, even though helpers are called in subshells.
+# Admin API auth: UI login code -> POST /admin/login -> short-lived admin JWT.
+# The JWT is cached per API URL so each script logs in once, even though helpers
+# are called in subshells.
 # Call e2e_admin_token_forget after e2e_truncate (users just got wiped).
 e2e_admin_token_forget() {
   rm -f "$E2E_BIN/admin.jwt" "$E2E_BIN/admin.jwt.api"
 }
 
 # e2e_bastio_access_token <api_url> [fakeidp_user]
-# Drives the device flow directly (no CLI state). "alice" has bastio-admins;
-# "bob" is an ordinary user, used to assert the admin gate returns 403.
+# Redeems a CLI login code directly (no CLI state). "alice" is allowlisted as an
+# admin; "bob" is an ordinary user, used to assert the admin gate returns 403.
 e2e_bastio_access_token() {
   local api="$1" user="${2:-alice}"
-  local out="$E2E_BIN/device-code-$user.json" poll="$E2E_BIN/token-poll-$user.json"
-  local body device_code uri interval approve status i
-  body=$(curl -fsS -X POST -H 'Content-Type: application/json' -d '{}' "$api/device/code") \
-    || e2e_fail "POST /device/code failed for $user"
-  printf '%s\n' "$body" >"$out"
-  device_code=$(printf '%s\n' "$body" | e2e_json_field device_code)
-  uri=$(printf '%s\n' "$body" | e2e_json_field verification_uri)
-  # /device/code emits time.Duration in nanoseconds; normalise to seconds.
-  interval=$(printf '%s\n' "$body" | python3 -c 'import json,sys; v=json.load(sys.stdin).get("interval",1); print(v/1e9 if v>1e6 else v)')
-  [ -n "$device_code" ] && [ -n "$uri" ] || e2e_fail "device/code response missing code or uri"
-  # fakeidp's verification_uri is /approve?code=...; ?user= selects the identity.
-  approve="$uri"
-  if [ "$user" != "alice" ]; then
-    case "$approve" in *\?*) approve="$approve&user=$user" ;; *) approve="$approve?user=$user" ;; esac
-  fi
-  e2e_approve "$approve" >/dev/null || e2e_fail "could not approve device code for $user"
-  status=000
-  for i in $(seq 1 60); do
-    status=$(curl -s -o "$poll" -w '%{http_code}' -X POST -H 'Content-Type: application/json' \
-      -d "{\"grant_type\":\"device_code\",\"device_code\":\"$device_code\"}" "$api/token")
-    [ "$status" = 200 ] && break
-    sleep "$interval"
-  done
-  [ "$status" = 200 ] || e2e_fail "token poll for $user did not succeed (last HTTP $status)"
-  python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["access_token"])' "$poll"
+  local code response="$E2E_BIN/access-token-$user.json"
+  code=$(e2e_login_code "$api" "$user" cli)
+  curl -fsS -X POST -H 'Content-Type: application/json' \
+    -d "{\"code\":\"$code\"}" "$api/auth/login" >"$response" \
+    || e2e_fail "POST /auth/login failed for $user"
+  python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["access_token"])' "$response"
 }
 
 e2e_admin_token() {
@@ -226,10 +260,10 @@ e2e_admin_token() {
     cat "$cache"
     return
   fi
-  local access jwt
-  access=$(e2e_bastio_access_token "$api" alice)
+  local code jwt
+  code=$(e2e_login_code "$api" alice ui)
   curl -fsS -X POST -H 'Content-Type: application/json' \
-    -d "{\"token\":\"$access\"}" "$api/admin/login" >"$response" \
+    -d "{\"login_code\":\"$code\"}" "$api/admin/login" >"$response" \
     || e2e_fail "POST /admin/login failed"
   jwt=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["access_token"])' "$response")
   [ -n "$jwt" ] || e2e_fail "admin/login response has no access_token"

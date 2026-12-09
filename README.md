@@ -1,14 +1,14 @@
-# Bastio: WireGuard + SSO
+# Bastio: WireGuard + Google sign-in
 
 [![CI](https://github.com/pvk689/bastio/actions/workflows/ci.yml/badge.svg)](https://github.com/pvk689/bastio/actions/workflows/ci.yml)
 [![Security](https://github.com/pvk689/bastio/actions/workflows/security.yml/badge.svg)](https://github.com/pvk689/bastio/actions/workflows/security.yml)
 
-Bastio is a self-hosted VPN: a WireGuard data plane, a CLI client, SSO authentication (Keycloak/OIDC device flow), and policy by user and group.
+Bastio is a self-hosted VPN: a WireGuard data plane, a CLI client, Google authentication over a standard OIDC authorization-code flow, and policy by user and group.
 
 - [`docs/architecture.md`](docs/architecture.md): architecture, data model, policy design.
 - [`docs/deployment.md`](docs/deployment.md): deployment from dev to production (IdP, config, control plane, gateway, client).
 - [`docs/operations.md`](docs/operations.md): trying it out, administration, API.
-- [`docs/device-flow.md`](docs/device-flow.md): login/connect sequence diagrams.
+- [`docs/device-flow.md`](docs/device-flow.md): Google login + connect sequence diagrams.
 - [`docs/gateways.md`](docs/gateways.md): multi-gateway/region and the gateway agent.
 - [`docs/ha.md`](docs/ha.md): HA control plane, reaper, compose.
 - [`docs/windows.md`](docs/windows.md): Windows client (experimental; so is macOS).
@@ -17,14 +17,14 @@ Bastio is a self-hosted VPN: a WireGuard data plane, a CLI client, SSO authentic
 
 ## Features
 
-SSO device flow with Keycloak, token rotation/reuse detection, IPAM + WireGuard peers, a policy engine by user/group/time/posture, nftables enforcement, CLI client, admin web UI + admin API using JWT/SSO, audit log, multi-gateway/region, and an HA control plane (reaper + readiness + 2 replicas). The Linux client is the verified path (unit + E2E + data plane). The macOS/Windows clients are experimental: only cross-compiled and unit-tested for the command builders, never run on the corresponding machines (see `e2e/README.md`). Verification is `go test -race ./...`, build/cross-compile, and E2E against real Postgres/Redis + a mock IdP. There is no admin CLI; administration goes through the web UI.
+Google login with a paste-back one-time code (no device flow, no localhost listener), token rotation/reuse detection, IPAM + WireGuard peers, a policy engine by user/local group/time, nftables enforcement, CLI client, admin web UI + admin API using JWT + an email allowlist, audit log, multi-gateway/region, and an HA control plane (reaper + readiness + 2 replicas). A user is created on first Google login with no groups (default deny) until an admin assigns one. The Linux client is the verified path (unit + E2E + data plane). The macOS/Windows clients are experimental: only cross-compiled and unit-tested for the command builders, never run on the corresponding machines (see `e2e/README.md`). Verification is `go test -race ./...`, build/cross-compile, and E2E against real Postgres/Redis + a mock IdP. There is no admin CLI; administration goes through the web UI.
 
 See [`docs/operations.md`](docs/operations.md) and the "Quick dev" section below to try the whole flow. `cmd/fakeidp` is a mock IdP for dev/test only.
 
 ## Quick dev
 
 ```bash
-make dev-up                 # postgres + redis + keycloak (:8088)
+make dev-up                 # postgres + redis
 cp config.example.yaml config.yaml  # optional
 make check                  # validate config (locally needs BASTIO_DEV_MODE=1)
 make migrate                # apply migrations
@@ -33,9 +33,16 @@ make build                  # bin/bastiod, bin/bastio, bin/bastiogw
 make build-ui               # optional: rebuild web/admin/dist (already committed)
 ```
 
-Open the admin UI at `http://localhost:8080/ui/` (or the `bastiod` origin). Log in
-with the SSO device flow; the account must belong to the IdP group `bastio-admins`
-(`BASTIO_ADMIN_GROUP`) to receive an admin JWT. See [`docs/operations.md`](docs/operations.md) §4–5.
+Create a Google OAuth client of type **Web application** with the redirect URI
+`http://localhost:8080/auth/google/callback` (or `{public_url}/auth/google/callback`),
+then set `BASTIO_OIDC_CLIENT_ID`/`BASTIO_OIDC_CLIENT_SECRET` and list the admin
+Google addresses in `BASTIO_ADMIN_EMAILS`. Open the admin UI at
+`http://localhost:8080/ui/` (or the `bastiod` origin); the admin UI part of the
+Google flow follows in phase 2. See [`docs/operations.md`](docs/operations.md) §1–5.
+
+Sign in from the CLI with `bastio login`: it opens the Google URL (or prints it with
+`--no-browser`), you paste the one-time code the server shows, and the token is stored
+in the OS keychain. `--code` / `BASTIO_LOGIN_CODE` makes it scriptable.
 
 Deploy to production with pipe-to-shell (the installer asks interactively and by default
 sets up full Docker: postgres + redis + 2 `bastiod` + nginx. It pulls the release images from GHCR,
@@ -54,13 +61,17 @@ Compose files use the same images (`ghcr.io/pvk689/bastiod:${BASTIO_VERSION:-lat
 Environment variables all have the `BASTIO_` prefix, for example:
 
 ```bash
-export BASTIO_OIDC_ISSUER=http://localhost:8088/realms/bastio
-export BASTIO_OIDC_CLIENT_ID=bastio-cli
+export BASTIO_OIDC_ISSUER=https://accounts.google.com   # default
+export BASTIO_OIDC_CLIENT_ID=1234567890-abcdef.apps.googleusercontent.com
 export BASTIO_OIDC_CLIENT_SECRET=...
+export BASTIO_ADMIN_EMAILS=admin@example.com
 export BASTIO_DATABASE_URL='postgres://bastio:bastio@localhost:5432/bastio?sslmode=disable'
 ```
 
-Keycloak admin: `http://localhost:8088` (`admin` / `admin`). Create the realm `bastio` and the client `bastio-cli` with Device authorization grant enabled.
+Production validation requires an https issuer, a non-empty OIDC client secret and at
+least one admin email. Deployment artifacts (`deploy/`, the installer, the admin UI)
+still target Keycloak and are updated in phase 2; the API/CLI flow above is already
+Google-only.
 
 ## Layout
 

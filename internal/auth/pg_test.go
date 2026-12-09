@@ -43,58 +43,84 @@ func pgTestPool(t *testing.T) *pgxpool.Pool {
 	return pool
 }
 
-// an IdP claiming a group name that an admin created locally must not turn
-// it into an IdP group (which wiped its members on the next login, made it
-// read-only and, named like the admin group, granted admin without the IdP).
-func TestUpsertUserDoesNotConvertLocalGroup(t *testing.T) {
+// A login must only refresh the profile. Local groups are assigned by an admin
+// and there are no IdP groups left to synchronize, so memberships survive.
+func TestUpsertUserKeepsLocalGroups(t *testing.T) {
 	pool := pgTestPool(t)
 	ctx := context.Background()
 	ps := &pgStore{db: pool}
 
-	bob, err := ps.UpsertUser(ctx, "bob-sub", "bob@example.com", "Bob", nil, nil)
+	bob, err := ps.UpsertUser(ctx, "bob-sub", "bob@example.com", "Bob")
 	if err != nil {
 		t.Fatal(err)
 	}
-	var localID, adminLocalID string
+	var localID string
 	if err := pool.QueryRow(ctx, `INSERT INTO "groups" (name, source) VALUES ('ops','local') RETURNING id::text`).Scan(&localID); err != nil {
 		t.Fatal(err)
 	}
-	if err := pool.QueryRow(ctx, `INSERT INTO "groups" (name, source) VALUES ('bastio-admins','local') RETURNING id::text`).Scan(&adminLocalID); err != nil {
+	if _, err := pool.Exec(ctx, `INSERT INTO user_groups (user_id, group_id) VALUES ($1::uuid,$2::uuid)`, bob, localID); err != nil {
 		t.Fatal(err)
 	}
-	for _, g := range []string{localID, adminLocalID} {
-		if _, err := pool.Exec(ctx, `INSERT INTO user_groups (user_id, group_id) VALUES ($1::uuid,$2::uuid)`, bob, g); err != nil {
-			t.Fatal(err)
-		}
-	}
 
-	// bob logs in again and his IdP now claims both names.
-	if _, err := ps.UpsertUser(ctx, "bob-sub", "bob@example.com", "Bob", []string{"ops", "bastio-admins", "eng"}, nil); err != nil {
+	// bob logs in again with a changed display name.
+	if _, err := ps.UpsertUser(ctx, "bob-sub", "bob@example.com", "Bob Renamed"); err != nil {
 		t.Fatal(err)
 	}
 	var src string
-	for _, name := range []string{"ops", "bastio-admins"} {
-		if err := pool.QueryRow(ctx, `SELECT source FROM "groups" WHERE name=$1`, name).Scan(&src); err != nil || src != "local" {
-			t.Fatalf("group %q source = %q (%v), want it to stay local", name, src, err)
-		}
+	if err := pool.QueryRow(ctx, `SELECT source FROM "groups" WHERE id=$1::uuid`, localID).Scan(&src); err != nil || src != "local" {
+		t.Fatalf("group source = %q (%v), want local", src, err)
 	}
 	var members int
-	_ = pool.QueryRow(ctx, `SELECT count(*) FROM user_groups WHERE user_id=$1::uuid AND group_id=ANY($2::uuid[])`,
-		bob, []string{localID, adminLocalID}).Scan(&members)
-	if members != 2 {
-		t.Fatalf("local memberships after login = %d, want 2 (they must survive SSO login)", members)
+	if err := pool.QueryRow(ctx, `SELECT count(*) FROM user_groups WHERE user_id=$1::uuid`, bob).Scan(&members); err != nil {
+		t.Fatal(err)
 	}
-	// The IdP-sourced membership that DOES exist is the plain one.
-	var idpGroups []string
-	rows, _ := pool.Query(ctx, `SELECT g.name FROM user_groups ug JOIN "groups" g ON g.id=ug.group_id
-		WHERE ug.user_id=$1::uuid AND g.source='idp'`, bob)
-	for rows.Next() {
-		var n string
-		_ = rows.Scan(&n)
-		idpGroups = append(idpGroups, n)
+	if members != 1 {
+		t.Fatalf("memberships after login = %d, want 1", members)
 	}
-	rows.Close()
-	if len(idpGroups) != 1 || idpGroups[0] != "eng" {
-		t.Fatalf("idp memberships = %v, want only [eng]", idpGroups)
+	var groups int
+	if err := pool.QueryRow(ctx, `SELECT count(*) FROM "groups" WHERE source='idp'`).Scan(&groups); err != nil {
+		t.Fatal(err)
+	}
+	if groups != 0 {
+		t.Fatalf("login created %d IdP groups, want 0", groups)
+	}
+}
+
+// Device posture is no longer populated by logins. A value written before the
+// migration stays readable so rules created back then keep evaluating.
+func TestUpsertUserDoesNotTouchDevicePosture(t *testing.T) {
+	pool := pgTestPool(t)
+	ctx := context.Background()
+	ps := &pgStore{db: pool}
+
+	alice, err := ps.UpsertUser(ctx, "alice-sub", "alice@example.com", "Alice")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var posture []byte
+	if err := pool.QueryRow(ctx, `SELECT device_posture FROM users WHERE id=$1::uuid`, alice).Scan(&posture); err != nil {
+		t.Fatal(err)
+	}
+	if string(posture) != "{}" {
+		t.Fatalf("new user posture = %s, want {}", posture)
+	}
+	if _, err := pool.Exec(ctx, `UPDATE users SET device_posture='{"managed":"true"}' WHERE id=$1::uuid`, alice); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := ps.UpsertUser(ctx, "alice-sub", "alice@example.com", "Alice"); err != nil {
+		t.Fatal(err)
+	}
+	if err := pool.QueryRow(ctx, `SELECT device_posture FROM users WHERE id=$1::uuid`, alice).Scan(&posture); err != nil {
+		t.Fatal(err)
+	}
+	if string(posture) != `{"managed": "true"}` && string(posture) != `{"managed":"true"}` {
+		t.Fatalf("legacy posture was overwritten: %s", posture)
+	}
+	identity, err := ps.Identity(ctx, alice)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if identity.DevicePosture["managed"] != "true" {
+		t.Fatalf("identity posture = %+v", identity.DevicePosture)
 	}
 }

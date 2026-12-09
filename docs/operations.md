@@ -4,21 +4,35 @@ To deploy from scratch (infrastructure, production config, IdP, gateway, client,
 test checklist) see [`docs/deployment.md`](deployment.md). This document focuses on
 the API, the client flow and administration.
 
-## 1. Keycloak (self-hosted)
+## 1. Google OIDC (the only identity provider)
 
-```bash
-make dev-up   # postgres + redis + keycloak at http://localhost:8088 (admin/admin)
-```
+Bastio is a **confidential OIDC web client** of Google; Keycloak, the device
+authorization grant and IdP-sourced groups/posture were removed. In the Google
+Cloud console:
 
-In Keycloak create:
-- Realm `bastio`.
-- Client `bastio-cli`, access type **public**, with **Device authorization grant** and **Standard flow** enabled, redirect URI `http://localhost/*`.
-- Client scope `groups`: mapper "Group Membership" → token claim `groups` (or use realm groups).
-- Device posture must come from **userinfo claims issued by the IdP** (a client cannot self-declare it via headers). Add the following user attributes/mappers as claims: `bastio_managed` (boolean), `bastio_client_version` (string, e.g. `0.2.0`), `bastio_device_os` (string, e.g. `linux`). The claim names can be changed via `BASTIO_OIDC_MANAGED_CLAIM`, `BASTIO_OIDC_CLIENT_VERSION_CLAIM`, `BASTIO_OIDC_DEVICE_OS_CLAIM`.
-- Users + join a group, e.g. `engineering`. To use the admin UI, the user must belong to the
-  IdP group `bastio-admins` (change via `BASTIO_ADMIN_GROUP`); only membership issued by the IdP
-  counts as admin, a `source=local` group with the same name is not enough.
+1. Create (or reuse) a project and an **OAuth consent screen**. "Internal" is
+   not required: personal Gmail accounts are allowed (no `hd` restriction).
+2. Create **Credentials → OAuth client ID → Web application**.
+3. Add the authorized redirect URI `https://<server.public_url>/auth/google/callback`
+   (dev: `http://localhost:8080/auth/google/callback`).
+4. Put the client id/secret into `oidc.client_id` / `oidc.client_secret`
+   (`BASTIO_OIDC_CLIENT_ID`, `BASTIO_OIDC_CLIENT_SECRET`). The default issuer is
+   `https://accounts.google.com`; `oidc.scopes` defaults to
+   `openid email profile` and `openid` is mandatory (the ID token is the
+   identity).
+5. Set `admin.emails` / `BASTIO_ADMIN_EMAILS` to the Google addresses of the
+   operators who may use `/ui/` and the admin API. There is no admin group any
+   more; matching is case-insensitive.
 
+There are no groups on the IdP side. A user is created on first login with **no
+groups** and connects to nothing (default deny) until an admin assigns a local
+group to a rule. Device posture is no longer issued or populated: rules that
+contain a `device_posture` block are rejected with `400 invalid_rule`; old rows
+keep evaluating against the legacy `users.device_posture` value so an upgrade
+does not lock anybody out.
+
+Deployment artifacts (compose, installer, admin UI) still describe Keycloak and
+are updated in phase 2; use the API/CLI flow below in the meantime.
 
 ## 2. Running the control plane
 
@@ -32,7 +46,7 @@ Admin configuration (in `config.yaml` or env):
 | Config | Env | Default | Meaning |
 | --- | --- | --- | --- |
 | `admin.jwt_secret` | `BASTIO_ADMIN_JWT_SECRET` | Fixed secret in dev mode; required outside dev | Signs the HS256 admin JWT; **all replicas must share the same secret**. |
-| `admin.group` | `BASTIO_ADMIN_GROUP` | `bastio-admins` | Name of the **source=idp** group allowed to exchange an access token for an admin JWT. |
+| `admin.emails` | `BASTIO_ADMIN_EMAILS` | (none; required in production) | Comma-separated, case-insensitive allowlist of Google addresses allowed to obtain an admin JWT. Checked again on every `/admin/*` request, so removing an address revokes an already-issued JWT. |
 | `admin.ttl` | `BASTIO_ADMIN_TTL` | `1h` | Admin JWT lifetime. |
 
 There is no shared admin token: `X-Admin-Token` / `BASTIO_ADMIN_TOKEN` do not exist.
@@ -53,12 +67,13 @@ register themselves from the host, and the UI has no Add button.
 
 `BASTIO_DEV_MODE=1` still uses real Postgres/Redis, so migrations and policy run for real; only the WireGuard/nftables data plane is replaced with fakes. Dev mode assigns a fixed secret automatically so E2E does not need to set `BASTIO_ADMIN_JWT_SECRET`. Drop this flag on a gateway that has `wg` + `nft` and `CAP_NET_ADMIN`.
 
-When running **without** dev mode, `bastiod` fails closed if `server.public_url` is not HTTPS, `tls_cert`/`tls_key` are missing and `BASTIO_TLS_UPSTREAM=1` (trusted TLS proxy) is not set, or `BASTIO_ADMIN_JWT_SECRET` is empty/weak (< 16 characters or values such as `admin`, `change-me`, `dev-admin-jwt-secret`). Unauthenticated endpoints (`/device/code`, `/token`, `/admin/login`) and `/admin/*` have per-IP rate limiting using Redis Lua shared by all replicas, returning `429` with `Retry-After`.
+When running **without** dev mode, `bastiod` fails closed if `server.public_url` is not HTTPS, `tls_cert`/`tls_key` are missing and `BASTIO_TLS_UPSTREAM=1` (trusted TLS proxy) is not set, `oidc.client_secret`/`admin.emails` are empty, or `BASTIO_ADMIN_JWT_SECRET` is empty/weak (< 16 characters or values such as `admin`, `change-me`, `dev-admin-jwt-secret`). Unauthenticated endpoints (`/auth/google/start`, `/auth/google/callback`, `/auth/login`, `/token`, `/admin/login`) and `/admin/*` have per-IP rate limiting using Redis Lua shared by all replicas, returning `429` with `Retry-After`.
 
 ## 3. Client flow
 
 ```bash
-go run ./cmd/bastio login      # shows code + URL, approve in the browser
+go run ./cmd/bastio login      # opens the Google sign-in URL, then paste the code it shows
+go run ./cmd/bastio login --no-browser --code XXXX-XXXX   # headless/scripted
 go run ./cmd/bastio gateways   # NAME REGION STATUS AUTO COVERS for your policy
 go run ./cmd/bastio connect --dry-run   # prints the `ip`/`wg` commands instead of changing the network
 go run ./cmd/bastio connect --gateway dev-gw   # explicit selection (repeatable or comma-separated)
@@ -83,7 +98,7 @@ Secrets are stored in the OS keychain (`security` on macOS, `secret-tool` or a 0
 
 `bastio logout`/`bastio disconnect` always tear down the local tunnel first (restoring the default route if it was a full tunnel), and only then revoke the session on the server; if the session has already expired/been revoked, only local cleanup is done, and if the control plane is temporarily unreachable, `state.json` is kept and you are told to rerun `bastio disconnect`. `bastio login` is rejected while connected (run `bastio disconnect` first; `connect` itself replaces an existing session). The client only accepts an `https://` API URL or loopback `http://` (set `BASTIO_ALLOW_INSECURE_HTTP=1` for labs) and does not follow redirects. Interface names sent by the server are validated (an existing device is never overwritten/deleted); macOS uses `utun200+`.
 
-Output: the default is human-readable text; add `--json` to `bastio status|whoami|login` (and every `bastio` command) to get a stable JSON object for scripts. In normal mode, login/connect progress is printed to stderr, while the device-flow code and the result go to stdout. `--json` also applies to `connect|disconnect|logout|renew` (stdout is a single JSON object). With `--json`, all instructions/progress (including the device-flow code) move to stderr so that stdout contains only a single JSON object. The CLI uses Cobra output instead of adding a TUI dependency; see `AGENTS.md`. Administration is not in the CLI: use the admin web UI in §4.
+Output: the default is human-readable text; add `--json` to `bastio status|whoami|login` (and every `bastio` command) to get a stable JSON object for scripts. `login` always prints the sign-in URL and the paste prompt to stderr, so stdout is either the human result or (with `--json`) exactly one JSON object; `--code`/`BASTIO_LOGIN_CODE` skip the prompt and `--no-browser`/`BASTIO_NO_BROWSER=1` skip opening a browser. `--json` also applies to `connect|disconnect|logout|renew`. The CLI uses Cobra output instead of adding a TUI dependency; see `AGENTS.md`. Administration is not in the CLI: use the admin web UI in §4.
 
 ## 4. Administration (admin web UI)
 
@@ -91,25 +106,34 @@ There is no admin CLI. Use the admin web UI at `https://<server>/ui/`
 (dev: `http://localhost:8080/ui/`); the UI is a static asset (`web/admin/dist`, already
 committed; rebuild with `make build-ui` when changing the UI) and calls the admin API directly.
 
-Admin login flow (the same RFC 8628 device flow as the Bastio client):
+Admin login flow (the same Google OIDC flow as the Bastio client, with
+`context=ui`):
 
-1. The UI calls `POST /device/code` and shows the code + `verification_uri` to the user.
-2. The user opens `verification_uri`, signs in to Keycloak/SSO and approves.
-3. The UI polls `POST /token {"grant_type":"device_code","device_code":"..."}`
-   to get a Bastio access token (opaque).
-4. The UI calls `POST /admin/login {"token":"<access token>"}`. The server validates the
-   token and requires the user to belong to the IdP group `bastio-admins`; when satisfied it returns
+1. The UI opens `GET /auth/google/start?context=ui`; the server stores state +
+   PKCE and redirects to Google.
+2. The user signs in; Google redirects to `GET /auth/google/callback`, which
+   verifies the ID token, creates/updates the user and redirects to
+   `{public_url}/ui/?login_code=<code>` (the code is single use, 5 minutes).
+3. The UI calls `POST /admin/login {"login_code":"<code>"}`. The server consumes
+   the code, checks the **current** email against `admin.emails` (and that the
+   account is active) and returns
    `{access_token: <admin JWT>, expires_in, user_id, email}`.
-5. Every `/admin/*` call afterwards uses `Authorization: Bearer <admin JWT>`. When the JWT expires
-   (`admin.ttl`, default 1h), repeat the device flow; there is no admin refresh token.
+4. Every `/admin/*` call afterwards uses `Authorization: Bearer <admin JWT>`. When
+   the JWT expires (`admin.ttl`, default 1h), repeat the flow; there is no admin
+   refresh token. A code minted for `context=cli` is refused here (`403
+   admin_forbidden`), so a code pasted into the terminal cannot become an admin
+   credential.
 
-Example of calling the API directly from a script (assuming `ACCESS` is a Bastio access token
-belonging to the `bastio-admins` group):
+API and admin-UI changes for `login_code` ship in phase 2; the API already
+enforces the context split.
+
+Example of calling the API directly from a script (assuming `LOGIN_CODE` is a
+`context=ui` login code obtained through the flow above):
 
 ```bash
 API=https://bastio.example.com
 JWT=$(curl -fsS -X POST -H 'Content-Type: application/json' \
-  -d "{\"token\":\"$ACCESS\"}" "$API/admin/login" |
+  -d "{\"login_code\":\"$LOGIN_CODE\"}" "$API/admin/login" |
   python3 -c 'import json,sys; print(json.load(sys.stdin)["access_token"])')
 AUTH="Authorization: Bearer $JWT"
 
@@ -124,13 +148,15 @@ curl -fsS -H "$AUTH" "$API/admin/audit?action=rule.update"
 A rule can be updated in place (`PUT /admin/rules/{id}`): the rule is re-validated
 before saving and the firewall of every active peer is re-applied as on
 creation. If the PUT body has no `enabled`, the current value is kept (a disabled rule is not
-turned on automatically). Groups with `source=local` get their membership assigned by an admin via
-`PUT /admin/groups/{id}/members`; local membership **survives later
-logins**, and the IdP `UpsertUser` only refreshes membership of `source=idp` groups.
-Avoid naming a local group the same as an IdP group (the IdP will take that name). Groups
-with `source=idp` are created by the IdP at login and are read-only via the admin API: renaming, changing the source,
-deleting, or replacing membership all return `403 idp_group_readonly`; an admin cannot
-grant themselves the `bastio-admins` group. When creating a rule, the group subject is the group **name**
+turned on automatically). All groups are **local**: an admin creates them and assigns members with
+`PUT /admin/groups/{id}/members`. A Google login only refreshes the user's
+profile and **never** touches memberships, so an assigned group survives every
+login. Migration 0012 converts groups that were `source=idp` into local groups,
+so rules that reference them keep working. `source=idp` no longer exists: creating
+or converting a group to `idp` is rejected (`400 invalid_request`), and a legacy
+`source=idp` row left in the database stays read-only (`403 idp_group_readonly`).
+Admin rights cannot be granted through a group at all; they come only from
+`admin.emails`. When creating a rule, the group subject is the group **name**
 (e.g. `engineering`), not a UUID. The UI uses the name and the engine matches by name.
 
 `users disable` sets `users.status=disabled`, revokes all of the user's active
@@ -158,8 +184,7 @@ Example rule (`deploy/example-rule.json`):
   "protocols": ["tcp"],
   "dns": "10.42.0.1",
   "full_tunnel": false,
-  "time_window": {"start": "08:00", "end": "18:00", "days": ["mon","tue","wed","thu","fri"]},
-  "device_posture": {"min_client_version": "0.2.0"}
+  "time_window": {"start": "08:00", "end": "18:00", "days": ["mon","tue","wed","thu","fri"]}
 }
 ```
 
@@ -167,9 +192,10 @@ A rule with a smaller `priority` is evaluated first; a rule that matches later (
 
 The firewall enforces **per rule**, without merging: each allow rule is a grant (its own destination + port + protocol), each deny rule with a destination/port/protocol is a drop; nftables evaluates from high priority to low, first match wins. So two rules `10.0.0.5:22/tcp` and `10.9.0.0/16:443/tcp` never open `10.9.x.x:22`, and a deny rule remains effective under full tunnel. A deny that lists only a port/protocol (no destination) denies that port to every destination, not everything.
 - `protocols` must be one of `tcp, udp, icmp, icmpv6, igmp, gre, esp, ah, sctp, dccp` (stored lowercase) and `dns` is a comma-separated list of IPs; invalid → `400 invalid_rule`.
-- Changing members/name/deleting a group, disabling/enabling a user, device login, and every minute (time window) all re-apply the firewall of connected peers. Renaming/deleting a group referenced by a rule by name → `409 group_in_use` (fix the rule first). The admin API returns `warnings` when some peers could not be re-applied.
+- `device_posture` is **not supported** (Google issues no posture claims): creating or updating a rule with a non-empty block → `400 invalid_rule` ("device posture is not supported without an IdP that issues it"). Legacy rows still evaluate against `users.device_posture`.
+- Changing members/name/deleting a group, disabling/enabling a user, a login, and every minute (time window) all re-apply the firewall of connected peers. Renaming/deleting a group referenced by a rule by name → `409 group_in_use` (fix the rule first). The admin API returns `warnings` when some peers could not be re-applied.
 
-`device_posture` is matched against values authenticated from the IdP's userinfo, mapped to the keys `managed`, `client_version`, `os`. The headers `X-Bastio-Managed`, `X-Bastio-Client-Version`, `X-Bastio-Device-OS` sent by the client are **ignored entirely** (they can be forged). The admin API `POST /admin/rules` checks CIDR/port/time window/`min_client_version` before saving and returns `400 invalid_rule` if invalid; a broken rule therefore does not break the whole policy system. The `enabled` field is stored exactly as sent (not turned on automatically).
+Device posture was removed with Keycloak: the client-sent headers `X-Bastio-Managed`, `X-Bastio-Client-Version`, `X-Bastio-Device-OS` were already ignored and now there is no posture source at all. The admin API `POST /admin/rules` checks CIDR/port/time window/protocols/DNS and rejects posture before saving with `400 invalid_rule`; a broken rule therefore does not break the whole policy system. The `enabled` field is stored exactly as sent (not turned on automatically).
 
 A rule's `ports`/`protocols` are genuinely enforced in nftables (accept rules with `tcp dport`/`ip protocol`), not only part of the policy decision; remote gateways receive these two fields in the `firewall_apply` payload. A rule that specifies `ports` without a `protocol` is interpreted as both tcp and udp.
 
@@ -179,7 +205,7 @@ The firewall renders two tables: `table ip bastio` for IPv4 and `table ip6 basti
 
 ## 5. API
 
-Public: `GET /ui/` (admin web UI), `POST /device/code`, `POST /token`, `POST /admin/login`, `POST /sessions`, `GET /sessions/gateways`, `GET /sessions/current`, `DELETE /sessions/current`, `POST /logout` (revokes the token, no need to disconnect), `GET /policy`, `GET /policy/stream?version=N`. `bastio logout` calls this endpoint so the token is invalidated server-side even if it never connected.
+Public: `GET /ui/` (admin web UI), `GET /auth/google/start`, `GET /auth/google/callback`, `POST /auth/login`, `POST /token` (refresh grant only), `POST /admin/login`, `POST /sessions`, `GET /sessions/gateways`, `GET /sessions/current`, `DELETE /sessions/current`, `POST /logout` (revokes the token, no need to disconnect), `GET /policy`, `GET /policy/stream?version=N`. `bastio logout` calls this endpoint so the token is invalidated server-side even if it never connected.
 
 `POST /sessions` (Bearer access token) keeps the flat fields for **profile 0** for
 compatibility with old clients/scripts, and adds an optional `gateways` selection plus
@@ -254,4 +280,4 @@ project's Postgres/Redis/ports; the script cleans up its workdir/processes itsel
 
 - The gateway data plane only supports the Linux kernel WireGuard + nftables; the macOS client uses `wireguard-go`.
 - Realtime revocation pushed down to the client is only via the `/policy/stream` long-poll (30s); there is no instant WebSocket push yet. See [gateways.md](gateways.md) and [ha.md](ha.md) for the multi-gateway/region and control plane HA.
-- Admin access uses the SSO device flow + a short-lived JWT; before production you still need mTLS/JWT secret management and appropriate UI hardening/TLS termination (see `docs/ha.md`).
+- Admin access uses a Google login (`context=ui`) + a short-lived JWT; before production you still need mTLS/JWT secret management and appropriate UI hardening/TLS termination (see `docs/ha.md`). The admin UI still uses the old device-flow endpoints and is updated in phase 2.

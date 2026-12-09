@@ -23,13 +23,17 @@ type rateLimit struct {
 	window int // seconds
 }
 
-// Limits are per client IP and endpoint, deliberately generous enough for a
-// device-flow poll every second while still stopping mint-your-own-code DoS.
+// Limits are per client IP and endpoint. The login endpoints write state to
+// Redis and make the control plane contact the issuer/token endpoint, so they
+// are the cheapest way to make bastiod do expensive work; /token is looser
+// because refresh rotation is a normal client operation.
 var rateLimits = map[string]rateLimit{
-	"device_code": {limit: 30, window: 60},
-	"token":       {limit: 180, window: 60},
-	"sessions":    {limit: 60, window: 60},
-	"admin":       {limit: 300, window: 60},
+	"login_start":    {limit: 30, window: 60},
+	"login_callback": {limit: 60, window: 60},
+	"login_code":     {limit: 30, window: 60},
+	"token":          {limit: 180, window: 60},
+	"sessions":       {limit: 60, window: 60},
+	"admin":          {limit: 300, window: 60},
 	// /gateway/register accepts the shared bootstrap token from the network
 	// and /logout revokes a presented token; neither may be hammered.
 	"gateway_register": {limit: 30, window: 60},
@@ -128,8 +132,12 @@ func (s *Server) rateLimitMiddleware(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		scope := ""
 		switch {
-		case r.Method == http.MethodPost && r.URL.Path == "/device/code":
-			scope = "device_code"
+		case r.URL.Path == "/auth/google/start":
+			scope = "login_start"
+		case r.URL.Path == "/auth/google/callback":
+			scope = "login_callback"
+		case r.Method == http.MethodPost && r.URL.Path == "/auth/login":
+			scope = "login_code"
 		case r.Method == http.MethodPost && r.URL.Path == "/token":
 			scope = "token"
 		case r.Method == http.MethodPost && r.URL.Path == "/sessions":

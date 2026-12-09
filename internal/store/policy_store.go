@@ -364,24 +364,21 @@ func (s *PolicyStore) GroupMembers(ctx context.Context, groupID string) ([]UserR
 	return out, rows.Err()
 }
 
-// userHasIdPGroupSQL checks membership in a group that came from the IdP.
-// Local groups assigned by an admin deliberately do not grant admin JWTs: the
-// SSO login that issues an admin token is the only trusted source for this
-// decision. The UUID cast stays on the parameter side so the user_groups
-// primary key index (user_id, group_id) is used.
-const userHasIdPGroupSQL = `
-	SELECT EXISTS (
-		SELECT 1 FROM user_groups ug
-		JOIN "groups" g ON g.id = ug.group_id
-		WHERE ug.user_id = $1::uuid AND g.name = $2 AND g.source = 'idp'
-	)`
+// userEmailSQL reads the current email of a user. Admin rights come from the
+// BASTIO_ADMIN_EMAILS allowlist (configured on every replica), never from a
+// group, so a stale JWT must be checked against the database value.
+const userEmailSQL = `SELECT email FROM users WHERE id = $1::uuid`
 
-// UserHasIdPGroup reports whether userID belongs to groupName and that group
-// is IdP-sourced. It backs POST /admin/login's authorisation check.
-func (s *PolicyStore) UserHasIdPGroup(ctx context.Context, userID, groupName string) (bool, error) {
-	var has bool
-	err := s.db.QueryRow(ctx, userHasIdPGroupSQL, userID, groupName).Scan(&has)
-	return has, err
+// UserEmail returns the email an admin decision is made against.
+func (s *PolicyStore) UserEmail(ctx context.Context, userID string) (string, error) {
+	var email string
+	if err := s.db.QueryRow(ctx, userEmailSQL, userID).Scan(&email); err != nil {
+		if errors.Is(err, pgx.ErrNoRows) {
+			return "", ErrUserNotFound
+		}
+		return "", err
+	}
+	return email, nil
 }
 
 // SetGroupMembers replaces the whole membership of a group in one transaction.

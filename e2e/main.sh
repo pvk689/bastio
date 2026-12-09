@@ -27,7 +27,10 @@ e2e_services_up
 
 e2e_start_fakeidp
 
-export BASTIO_OIDC_ISSUER=http://localhost:8089/realms/bastio
+export BASTIO_OIDC_ISSUER=http://localhost:8089
+export BASTIO_OIDC_CLIENT_ID=bastio
+export BASTIO_OIDC_CLIENT_SECRET=fake-client-secret
+export BASTIO_ADMIN_EMAILS=alice@example.com
 export BASTIO_DEV_MODE=1
 export BASTIO_DATABASE_URL="${BASTIO_DATABASE_URL:-postgres://bastio:bastio@localhost:5432/$E2E_DB_NAME?sslmode=disable}"
 export BASTIO_REDIS_ADDR="${BASTIO_REDIS_ADDR:-localhost:6379}"
@@ -35,11 +38,18 @@ export BASTIO_REDIS_DB="${BASTIO_REDIS_DB:-$E2E_REDIS_DB}"
 export BASTIO_SERVER_ADDR="${BASTIO_SERVER_ADDR:-:18083}"
 export XDG_CONFIG_HOME="$E2E_BIN/config"
 export BASTIO_API_URL="http://localhost:${BASTIO_SERVER_ADDR##*:}"
+# The OAuth redirect URI is {public_url}/auth/google/callback; dev mode allows
+# the plain http URL of the local control plane.
+export BASTIO_SERVER_PUBLIC_URL="$BASTIO_API_URL"
 
 "$E2E_BIN/bastiod" >"$E2E_BIN/bastiod.log" 2>&1 & BASTIO_PID=$!
 e2e_wait_http "$BASTIO_API_URL/healthz"
 e2e_truncate
 e2e_admin_token_forget
+# Google users start with no groups (default deny); every rule below uses the
+# local "engineering" group, so assign alice to it. The assignment must survive
+# logins (there is no IdP group synchronization any more).
+e2e_seed_engineering
 
 e2e_log "health + readiness"
 e2e_assert "healthz" e2e_contains "$(curl -fsS "$BASTIO_API_URL/healthz")" '"status":"ok"'
@@ -56,11 +66,11 @@ e2e_assert "login page only links http(s) verification URIs" \
   grep -q "url.protocol === 'http:'" "$E2E_ROOT/web/admin/src/pages/Login.jsx"
 UNAUTH_CODE=$(curl -s -o "$E2E_BIN/admin-unauth.out" -w '%{http_code}' "$BASTIO_API_URL/admin/users")
 e2e_assert "admin API without Bearer returns 401" test "$UNAUTH_CODE" = 401
-BOB_ACCESS=$(e2e_bastio_access_token "$BASTIO_API_URL" bob)
+BOB_CODE=$(e2e_login_code "$BASTIO_API_URL" bob ui)
 BOB_ADMIN_CODE=$(curl -s -o "$E2E_BIN/bob-admin.out" -w '%{http_code}' -X POST \
-  -H 'Content-Type: application/json' -d "{\"token\":\"$BOB_ACCESS\"}" \
+  -H 'Content-Type: application/json' -d "{\"login_code\":\"$BOB_CODE\"}" \
   "$BASTIO_API_URL/admin/login")
-e2e_assert "user outside bastio-admins cannot get an admin JWT" test "$BOB_ADMIN_CODE" = 403
+e2e_assert "user outside BASTIO_ADMIN_EMAILS cannot get an admin JWT" test "$BOB_ADMIN_CODE" = 403
 
 e2e_log "admin: create rule"
 cat >"$E2E_BIN/rule.json" <<'JSON'
@@ -115,9 +125,9 @@ e2e_assert "rule update keeps enabled when omitted" \
 e2e_assert "admin mutations are audited" \
   e2e_contains "$(curl -fsS -H "Authorization: Bearer $(e2e_admin_token)" "$BASTIO_API_URL/admin/audit?action=rule.update")" rule.update
 
-e2e_log "SSO device flow"
+e2e_log "Google OIDC login"
 e2e_login
-e2e_assert "local group membership survives IdP login" \
+e2e_assert "local group membership survives the Google login" \
   e2e_contains "$(curl -fsS -H "Authorization: Bearer $(e2e_admin_token)" "$BASTIO_API_URL/admin/groups/$GID/members")" alice@example.com
 
 e2e_log "identity + status"
@@ -132,20 +142,24 @@ e2e_assert "status --json is machine readable" python3 -c \
 e2e_assert "admin API lists the created rule" \
   e2e_contains "$(curl -fsS -H "Authorization: Bearer $(e2e_admin_token)" "$BASTIO_API_URL/admin/rules")" e2e-engineering
 
-e2e_log "device posture comes from IdP claims, not client headers"
+e2e_log "device posture rules are rejected (Google issues no posture claims)"
 cat >"$E2E_BIN/posture-rule.json" <<'JSON'
 {"name":"e2e-managed","priority":30,"effect":"allow","subjects":{"users":["*"]},"destinations":["10.30.0.0/16"],"device_posture":{"managed":"true","min_client_version":"0.2.0"}}
 JSON
-curl -fsS -X POST -H "Authorization: Bearer $(e2e_admin_token)" -H 'Content-Type: application/json' \
-  -d @"$E2E_BIN/posture-rule.json" "$BASTIO_API_URL/admin/rules" >/dev/null
+POSTURE_CODE=$(curl -s -o "$E2E_BIN/posture-rule.out" -w '%{http_code}' -X POST \
+  -H "Authorization: Bearer $(e2e_admin_token)" -H 'Content-Type: application/json' \
+  -d @"$E2E_BIN/posture-rule.json" "$BASTIO_API_URL/admin/rules")
+e2e_assert "a posture rule is rejected with 400" test "$POSTURE_CODE" = 400
+e2e_assert "the refusal is invalid_rule" e2e_contains "$(cat "$E2E_BIN/posture-rule.out")" invalid_rule
+e2e_assert "the refusal names the missing IdP capability" \
+  e2e_contains "$(cat "$E2E_BIN/posture-rule.out")" 'device posture is not supported'
+# Client headers never granted posture and still do not: an ordinary rule is
+# evaluated the same with or without them.
 ACCESS=$(e2e_access_token)
-MANAGED_POLICY=$(curl -fsS -H "Authorization: Bearer $ACCESS" \
-  "$BASTIO_API_URL/policy?dest=10.30.1.1&port=443&proto=tcp")
-e2e_assert "IdP posture allows a managed device" e2e_contains "$MANAGED_POLICY" '"allowed":true'
 SPOOFED_POLICY=$(curl -fsS -H "Authorization: Bearer $ACCESS" \
-  -H 'X-Bastio-Managed: false' -H 'X-Bastio-Client-Version: 0.0.1' \
-  "$BASTIO_API_URL/policy?dest=10.30.1.1&port=443&proto=tcp")
-e2e_assert "client posture headers are ignored" e2e_contains "$SPOOFED_POLICY" '"allowed":true'
+  -H 'X-Bastio-Managed: true' -H 'X-Bastio-Client-Version: 99.0.0' \
+  "$BASTIO_API_URL/policy?dest=10.10.1.1&port=443&proto=tcp")
+e2e_assert "client posture headers change nothing" e2e_contains "$SPOOFED_POLICY" '"allowed":true'
 
 e2e_log "connect (dry-run: real control plane, no kernel changes)"
 CONNECT_OUT="$("$E2E_BIN/bastio" connect --dry-run)"
@@ -389,17 +403,14 @@ e2e_assert "disabled user has no peer left" \
 # The session is dead server-side: disconnect must still clean up locally
 # (login is refused while a peer is recorded).
 e2e_assert "disconnect cleans up a dead session locally" "$E2E_BIN/bastio" disconnect
-# a disabled account no longer gets a session at all (it used to
-# complete the device flow and only fail later at POST /sessions). The
-# connect-time check stays as defence in depth for a token issued just before
-# the disable (unit test hardening_test.go).
-DIS_BODY=$(curl -fsS -X POST -H 'Content-Type: application/json' -d '{}' "$BASTIO_API_URL/device/code")
-DIS_DEVICE=$(printf '%s' "$DIS_BODY" | e2e_json_field device_code)
-DIS_URI=$(printf '%s' "$DIS_BODY" | e2e_json_field verification_uri)
-e2e_approve "$DIS_URI" >/dev/null
-DIS_HTTP=$(curl -s -o "$E2E_BIN/disabled-login.out" -w '%{http_code}' -X POST -H 'Content-Type: application/json' \
-  -d "{\"grant_type\":\"device_code\",\"device_code\":\"$DIS_DEVICE\"}" "$BASTIO_API_URL/token")
-e2e_assert "a disabled user cannot complete a new login (403)" test "$DIS_HTTP" = 403
+# a disabled account no longer gets a session at all (it can complete the
+# Google flow, but redeeming the code is refused). The connect-time check stays
+# as defence in depth for a token issued just before the disable (unit test
+# hardening_test.go).
+DIS_CODE=$(e2e_login_code "$BASTIO_API_URL" alice cli)
+DIS_HTTP=$(curl -s -o "$E2E_BIN/disabled-login.out" -w '%{http_code}' -X POST \
+  -H 'Content-Type: application/json' -d "{\"code\":\"$DIS_CODE\"}" "$BASTIO_API_URL/auth/login")
+e2e_assert "a disabled user cannot redeem a login code (403)" test "$DIS_HTTP" = 403
 e2e_assert "the refusal is user_disabled" e2e_contains "$(cat "$E2E_BIN/disabled-login.out")" user_disabled
 e2e_assert "no session was created for the disabled user" \
   test "$(e2e_sql "SELECT count(*) FROM sessions s JOIN users u ON u.id=s.user_id WHERE u.external_subject='user-1' AND s.revoked_at IS NULL;")" = 0
@@ -408,9 +419,9 @@ e2e_assert "no session was created for the disabled user" \
 e2e_log "unauthenticated endpoints are rate limited"
 LAST_CODE=200
 for _ in $(seq 1 31); do
-  LAST_CODE=$(curl -s -o /dev/null -w '%{http_code}' -X POST "$BASTIO_API_URL/device/code")
+  LAST_CODE=$(curl -s -o /dev/null -w '%{http_code}' "$BASTIO_API_URL/auth/google/start?context=cli")
 done
-e2e_assert "device code flood returns 429" test "$LAST_CODE" = 429
+e2e_assert "login start flood returns 429" test "$LAST_CODE" = 429
 
 # The disable assertions above leave the shared test user disabled. Restore it
 # so the same database can be handed back for manual/dev testing.

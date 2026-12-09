@@ -32,7 +32,6 @@ func (e *Error) Error() string {
 type Client struct {
 	BaseURL string
 	HTTP    *http.Client
-	device  map[string]string
 	// RequireSecure rejects plain http:// base URLs unless the host is a
 	// loopback address, so tokens never cross the network in clear text.
 	RequireSecure bool
@@ -66,16 +65,7 @@ func New(baseURL string) *Client {
 			Timeout:       40 * time.Second,
 			CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
 		},
-		device: map[string]string{"os": "linux", "client_version": "0.2.0", "managed": "false"},
 	}
-}
-
-// SetDevice records local device metadata for callers, but the values are not
-// transmitted: server-side device posture comes only from the IdP.
-func (c *Client) SetDevice(osName, version string, managed bool) {
-	c.device["os"] = osName
-	c.device["client_version"] = version
-	c.device["managed"] = strconv.FormatBool(managed)
 }
 
 type Identity struct {
@@ -90,14 +80,6 @@ type Tokens struct {
 	RefreshToken string    `json:"refresh_token"`
 	ExpiresIn    int       `json:"expires_in"`
 	User         *Identity `json:"user"`
-}
-
-type DeviceCode struct {
-	DeviceCode      string `json:"device_code"`
-	UserCode        string `json:"user_code"`
-	VerificationURI string `json:"verification_uri"`
-	Interval        int64  `json:"interval"`
-	ExpiresIn       int    `json:"expires_in"`
 }
 
 // SessionProfile describes one WireGuard interface of an authenticated
@@ -236,17 +218,20 @@ func (c *Client) do(ctx context.Context, method, path string, token string, body
 	return json.Unmarshal(raw, out)
 }
 
-func (c *Client) StartDevice(ctx context.Context) (*DeviceCode, error) {
-	var out DeviceCode
-	err := c.do(ctx, http.MethodPost, "/device/code", "", map[string]any{}, &out)
-	return &out, err
+// LoginURL is the browser URL that starts the OAuth login. The CLI opens it
+// (or prints it) and then redeems the one-time code at Login.
+func (c *Client) LoginURL(loginContext string) string {
+	if loginContext == "" {
+		loginContext = "cli"
+	}
+	return c.BaseURL + "/auth/google/start?context=" + url.QueryEscape(loginContext)
 }
 
-func (c *Client) PollDevice(ctx context.Context, deviceCode string) (*Tokens, error) {
+// Login redeems a one-time code from the browser callback for a Bastio
+// session. The code is single use and expires after five minutes.
+func (c *Client) Login(ctx context.Context, code string) (*Tokens, error) {
 	var out Tokens
-	err := c.do(ctx, http.MethodPost, "/token", "", map[string]any{
-		"grant_type": "device_code", "device_code": deviceCode,
-	}, &out)
+	err := c.do(ctx, http.MethodPost, "/auth/login", "", map[string]any{"code": code}, &out)
 	return &out, err
 }
 

@@ -2,6 +2,7 @@ package api
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"net"
 	"net/http"
@@ -261,9 +262,10 @@ func TestStaleRowDoesNotPoisonLowestFreeIP(t *testing.T) {
 var _ = errors.New
 var _ = time.Second
 
-// an admin JWT is only as good as the CURRENT membership of the IdP admin
-// group; removing the user from bastio-admins cuts the JWT off at once.
-func TestRequireAdminRejectsUserWithoutAdminGroup(t *testing.T) {
+// An admin JWT is only as good as the CURRENT email allowlist; changing the
+// user's email (or removing it from BASTIO_ADMIN_EMAILS) cuts the JWT off at
+// once instead of letting it run to its expiry.
+func TestRequireAdminRejectsNonAllowlistedEmail(t *testing.T) {
 	ps := newMemStore()
 	ts := newHardenedServer(&fakeAuth{}, ps, &recordingIPAM{})
 	t.Cleanup(ts.Close)
@@ -271,39 +273,12 @@ func TestRequireAdminRejectsUserWithoutAdminGroup(t *testing.T) {
 
 	resp, _ := doWithHeaders(t, http.MethodGet, ts.URL+"/admin/users", "", "", headers)
 	if resp.StatusCode != http.StatusOK {
-		t.Fatalf("admin with the group = %d", resp.StatusCode)
+		t.Fatalf("allowlisted admin = %d", resp.StatusCode)
 	}
-	ps.idpGroups["admin-user"] = nil // removed from bastio-admins in the IdP
+	ps.emails["admin-user"] = "someone-else@example.com"
 	resp, out := doWithHeaders(t, http.MethodGet, ts.URL+"/admin/users", "", "", headers)
 	if resp.StatusCode != http.StatusForbidden || out["error"] != "admin_forbidden" {
-		t.Fatalf("admin JWT after losing the group = %d %v, want 403 admin_forbidden", resp.StatusCode, out)
-	}
-	// A LOCAL group of the same name does not count: UserHasIdPGroup only
-	// looks at idp-sourced groups.
-}
-
-// a local group must never take the admin group's name.
-func TestLocalGroupCannotShadowAdminGroup(t *testing.T) {
-	ps := newMemStore()
-	ps.groups = []store.GroupRow{{ID: "g1", Name: "ops", Source: "local"}}
-	ts := newHardenedServer(&fakeAuth{}, ps, &recordingIPAM{})
-	t.Cleanup(ts.Close)
-	headers := testAdminHeaders(t)
-
-	resp, out := doWithHeaders(t, http.MethodPost, ts.URL+"/admin/groups",
-		`{"name":"bastio-admins","source":"local"}`, "", headers)
-	if resp.StatusCode != http.StatusBadRequest || out["error"] != "reserved_group" {
-		t.Fatalf("create = %d %v, want 400 reserved_group", resp.StatusCode, out)
-	}
-	resp, out = doWithHeaders(t, http.MethodPost, ts.URL+"/admin/groups",
-		`{"name":" Bastio-Admins ","source":"local"}`, "", headers)
-	if resp.StatusCode != http.StatusBadRequest {
-		t.Fatalf("case/space variant = %d %v, want 400", resp.StatusCode, out)
-	}
-	resp, out = doWithHeaders(t, http.MethodPut, ts.URL+"/admin/groups/g1",
-		`{"name":"bastio-admins","source":"local"}`, "", headers)
-	if resp.StatusCode != http.StatusBadRequest || out["error"] != "reserved_group" {
-		t.Fatalf("rename = %d %v, want 400 reserved_group", resp.StatusCode, out)
+		t.Fatalf("admin JWT after losing the allowlist = %d %v, want 403 admin_forbidden", resp.StatusCode, out)
 	}
 }
 
@@ -313,16 +288,27 @@ func TestTokenEndpointHidesInternalErrorsAndMapsDisabledUser(t *testing.T) {
 	for name, tc := range map[string]struct {
 		a    *fakeAuth
 		path string
+		body string
 		want int
 		code string
 	}{
-		"token error is generic":  {&fakeAuth{pollErr: errors.New(secret)}, "/token", http.StatusBadGateway, "token_error"},
-		"device error is generic": {&fakeAuth{deviceErr: errors.New(secret)}, "/device/code", http.StatusBadGateway, "device_error"},
-		"disabled user is 403":    {&fakeAuth{pollErr: auth.ErrUserDisabled}, "/token", http.StatusForbidden, "user_disabled"},
+		"refresh error is generic": {&fakeAuth{loginErr: errors.New(secret)}, "/token", `{"grant_type":"refresh_token","refresh_token":"x"}`, http.StatusBadGateway, "token_error"},
+		"login error is generic":   {&fakeAuth{loginErr: errors.New(secret)}, "/auth/login", `{"code":"x"}`, http.StatusBadGateway, "login_error"},
+		"start error is generic":   {&fakeAuth{startErr: errors.New(secret)}, "/auth/google/start", ``, http.StatusBadGateway, "auth_error"},
+		"disabled user is 403":     {&fakeAuth{loginErr: auth.ErrUserDisabled}, "/auth/login", `{"code":"x"}`, http.StatusForbidden, "user_disabled"},
 	} {
 		ts := newTestServer(t, tc.a)
-		resp, out := postJSON(t, ts.URL+tc.path, `{"grant_type":"device_code","device_code":"x"}`)
-		if resp.StatusCode != tc.want || out["error"] != tc.code {
+		var resp *http.Response
+		var out map[string]any
+		if tc.path == "/auth/google/start" {
+			r := getNoRedirect(t, ts.URL+tc.path+"?context=cli")
+			defer r.Body.Close()
+			resp, out = r, map[string]any{}
+			_ = json.NewDecoder(r.Body).Decode(&out)
+		} else {
+			resp, out = postJSON(t, ts.URL+tc.path, tc.body)
+		}
+		if resp.StatusCode != tc.want || (tc.code != "" && out["error"] != tc.code) {
 			t.Errorf("%s: %d %v", name, resp.StatusCode, out)
 		}
 		for _, v := range out {
