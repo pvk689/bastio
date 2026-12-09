@@ -68,11 +68,12 @@ sequenceDiagram
     participant NFT as nftables
 
     CLI->>CLI: Generate an ephemeral WG keypair
-    CLI->>API: POST /sessions {access_token, public_key}
+    CLI->>API: POST /sessions {access_token, public_key, gateways?}
     API->>R: validate session + rate limit
-    API->>DB: load user + groups
+    API->>DB: load user + groups + gateways(destinations, auto_connect)
     API->>P: Evaluate(user, groups, rules, policy_version)
     P-->>API: allowed CIDRs, ports, protocols, DNS, full_tunnel=false
+    API->>API: Gateway selection: explicit names, else auto_connect ones; unselected destinations are dropped
     API->>R: IPAM: lease /32 from 10.42.0.0/24 (TTL = session)
     API->>WG: wgctrl: add peer(pubkey, allowed_ips=[assigned /32])
     API->>NFT: update set client_ip → allowed destinations

@@ -59,15 +59,29 @@ When running **without** dev mode, `bastiod` fails closed if `server.public_url`
 
 ```bash
 go run ./cmd/bastio login      # shows code + URL, approve in the browser
+go run ./cmd/bastio gateways   # NAME REGION STATUS AUTO COVERS for your policy
 go run ./cmd/bastio connect --dry-run   # prints the `ip`/`wg` commands instead of changing the network
+go run ./cmd/bastio connect --gateway dev-gw   # explicit selection (repeatable or comma-separated)
 go run ./cmd/bastio status
 go run ./cmd/bastio policy --dest 10.10.1.5 --port 443 --proto tcp
 go run ./cmd/bastio disconnect
 ```
 
+Gateway selection: with no `--gateway`, the client uses only gateways an admin marked
+**Auto connect** (`auto_connect=true`); the embedded gateway still carries destinations no
+remote gateway declares. `--gateway` takes gateway names (`embedded` is the local gateway),
+repeatable or comma-separated, and the server uses exactly those. An unknown name is
+`400 unknown_gateway`; a gateway the policy does not reach is `403 gateway_not_allowed`;
+when no auto gateway can serve the policy the connect fails with `409 no_auto_gateway` and
+a hint. Destinations served only by a gateway that was not selected are dropped from the
+session, never silently sent through embedded. A full-tunnel session always has exactly
+one profile. `bastio connect` replaces an existing session (including one left by
+`--dry-run`): it tears the old data plane and server peers down first and continues only
+if that succeeded; a normal `disconnect` still revokes the session.
+
 Secrets are stored in the OS keychain (`security` on macOS, `secret-tool` or a 0600 file on Linux). The `state.json`, `wg.key` and `wg.conf` files all live in `~/.config/bastio` with `0600` permissions.
 
-`bastio logout`/`bastio disconnect` always tear down the local tunnel first (restoring the default route if it was a full tunnel), and only then revoke the session on the server; if the session has already expired/been revoked, only local cleanup is done, and if the control plane is temporarily unreachable, `state.json` is kept and you are told to rerun `bastio disconnect`. `bastio login` is rejected while connected (run `bastio disconnect` first). The client only accepts an `https://` API URL or loopback `http://` (set `BASTIO_ALLOW_INSECURE_HTTP=1` for labs) and does not follow redirects. Interface names sent by the server are validated (an existing device is never overwritten/deleted); macOS uses `utun200+`.
+`bastio logout`/`bastio disconnect` always tear down the local tunnel first (restoring the default route if it was a full tunnel), and only then revoke the session on the server; if the session has already expired/been revoked, only local cleanup is done, and if the control plane is temporarily unreachable, `state.json` is kept and you are told to rerun `bastio disconnect`. `bastio login` is rejected while connected (run `bastio disconnect` first; `connect` itself replaces an existing session). The client only accepts an `https://` API URL or loopback `http://` (set `BASTIO_ALLOW_INSECURE_HTTP=1` for labs) and does not follow redirects. Interface names sent by the server are validated (an existing device is never overwritten/deleted); macOS uses `utun200+`.
 
 Output: the default is human-readable text; add `--json` to `bastio status|whoami|login` (and every `bastio` command) to get a stable JSON object for scripts. In normal mode, login/connect progress is printed to stderr, while the device-flow code and the result go to stdout. `--json` also applies to `connect|disconnect|logout|renew` (stdout is a single JSON object). With `--json`, all instructions/progress (including the device-flow code) move to stderr so that stdout contains only a single JSON object. The CLI uses Cobra output instead of adding a TUI dependency; see `AGENTS.md`. Administration is not in the CLI: use the admin web UI in §4.
 
@@ -165,10 +179,11 @@ The firewall renders two tables: `table ip bastio` for IPv4 and `table ip6 basti
 
 ## 5. API
 
-Public: `GET /ui/` (admin web UI), `POST /device/code`, `POST /token`, `POST /admin/login`, `POST /sessions`, `GET /sessions/current`, `DELETE /sessions/current`, `POST /logout` (revokes the token, no need to disconnect), `GET /policy`, `GET /policy/stream?version=N`. `bastio logout` calls this endpoint so the token is invalidated server-side even if it never connected.
+Public: `GET /ui/` (admin web UI), `POST /device/code`, `POST /token`, `POST /admin/login`, `POST /sessions`, `GET /sessions/gateways`, `GET /sessions/current`, `DELETE /sessions/current`, `POST /logout` (revokes the token, no need to disconnect), `GET /policy`, `GET /policy/stream?version=N`. `bastio logout` calls this endpoint so the token is invalidated server-side even if it never connected.
 
 `POST /sessions` (Bearer access token) keeps the flat fields for **profile 0** for
-compatibility with old clients/scripts, and adds:
+compatibility with old clients/scripts, and adds an optional `gateways` selection plus
+`"selection": true`:
 
 ```json
 {
@@ -184,13 +199,17 @@ compatibility with old clients/scripts, and adds:
 }
 ```
 
-Each destination part of the policy is assigned to the gateway that declares that CIDR; the session has
-a separate peer/IP lease for each gateway (`gateway_id`), and CIDRs that no gateway
-serves use embedded (`gateway_id: ""`, `gateway_name: "embedded"`). A full tunnel
-rule returns only **one** profile. The CLI's default text output still uses
-profile 0 so the format is unchanged; scripts that need all profiles should call the
-API directly (or use `--json` for a stable object). Disconnect/revoke/reaper/logout
-all release every lease and enqueue cleanup commands to every gateway that has a peer.
+Each destination part of the policy is assigned to a selected/auto-connect gateway that
+declares that CIDR; the session has a separate peer/IP lease for each gateway
+(`gateway_id`), and CIDRs that no remote gateway declares use embedded (`gateway_id: ""`,
+`gateway_name: "embedded"`). CIDRs declared only by a gateway that was not selected are
+dropped from the session, never rerouted through embedded. A full tunnel rule returns only
+**one** profile. The client learns which gateways it may use from
+`GET /sessions/gateways` (`{gateways:[{id,name,region,status,auto_connect,destinations,covered}], selection:true}`),
+which only lists gateways the user's policy reaches. The CLI's default text output still
+uses profile 0 so the format is unchanged; scripts that need all profiles should call the
+API directly (or use `--json` for a stable object). Disconnect/revoke/reaper/logout all
+release every lease and enqueue cleanup commands to every gateway that has a peer.
 
 Admin (header `Authorization: Bearer <admin JWT>`; missing/invalid JWT → `401`):
 - users: `GET /admin/users`, `GET /admin/users/{id}`, `PUT /admin/users/{id}` (`{"status":"active"|"disabled"}`)
@@ -199,7 +218,7 @@ Admin (header `Authorization: Bearer <admin JWT>`; missing/invalid JWT → `401`
 - sessions: `GET /admin/sessions`, `POST /admin/sessions/revoke` (idempotent: calling again returns `200 already_revoked`)
 - audit: `GET /admin/audit?action=<action>&limit=N`
 - gateway dead letters (read-only): `GET /admin/gateways/{id}/failed-commands?limit=&before=`. The Gateways screen shows a "Failed" column (red badge when >0, click to see id/type/target/error/created/failed, paginated with "Load more"); the raw payload is not shown; there is no retry/delete yet. Details in `docs/gateways.md`
-- gateways: `GET /admin/gateways`, `DELETE /admin/gateways/{id}` (returns `409 gateway_has_peers` if the gateway still has peers)
+- gateways: `GET /admin/gateways`, `PUT /admin/gateways/{id}` (`{"auto_connect":true|false}`, audited as `gateway.auto_connect`), `DELETE /admin/gateways/{id}` (returns `409 gateway_has_peers` if the gateway still has peers). The Gateways screen has an "Auto connect" toggle; agent re-registration never changes the flag.
 
 Admin revoke of a session releases leases, removes the peer on the embedded gateway or
 enqueues `peer_remove`/`firewall_remove` for remote gateways **immediately**;

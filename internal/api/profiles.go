@@ -27,10 +27,11 @@ type SessionProfile struct {
 }
 
 // sessionResponse embeds SessionConfig so every legacy flat field stays at
-// the top level; profiles[] is additive.
+// the top level; profiles[] and the selection capability marker are additive.
 type sessionResponse struct {
 	SessionConfig
-	Profiles []SessionProfile `json:"profiles"`
+	Profiles  []SessionProfile `json:"profiles"`
+	Selection bool             `json:"selection"`
 }
 
 // profilePlan is a computed profile before any lease or command is issued.

@@ -135,13 +135,14 @@ func postSession(t *testing.T, url, publicKey string) (int, sessionResponse, map
 
 func twoTestGateways() []store.Gateway {
 	now := time.Now()
+	make := func(id, name, region, endpoint, pub, subnet, iface, dest string) store.Gateway {
+		return store.Gateway{ID: id, Name: name, Region: region, Endpoint: endpoint,
+			PublicKey: pub, Subnet: subnet, Interface: iface,
+			Destinations: []string{dest}, AutoConnect: true, Status: "online", LastSeen: now}
+	}
 	return []store.Gateway{
-		{ID: "gw-a", Name: "a", Region: "default", Endpoint: "a.example.com:51820",
-			PublicKey: "pub-a", Subnet: "10.43.0.0/24", Interface: "wgA",
-			Destinations: []string{"10.29.0.0/16"}, Status: "online", LastSeen: now},
-		{ID: "gw-b", Name: "b", Region: "default", Endpoint: "b.example.com:51820",
-			PublicKey: "pub-b", Subnet: "10.44.0.0/24", Interface: "wgB",
-			Destinations: []string{"10.57.0.0/16"}, Status: "online", LastSeen: now},
+		make("gw-a", "a", "default", "a.example.com:51820", "pub-a", "10.43.0.0/24", "wgA", "10.29.0.0/16"),
+		make("gw-b", "b", "default", "b.example.com:51820", "pub-b", "10.44.0.0/24", "wgB", "10.57.0.0/16"),
 	}
 }
 

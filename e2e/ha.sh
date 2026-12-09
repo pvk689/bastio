@@ -35,6 +35,10 @@ BASTIO_SERVER_ADDR=:18092 "$E2E_BIN/bastiod" >"$E2E_BIN/bastiod2.log" 2>&1 & VPN
 e2e_wait_http "http://localhost:18092/healthz"
 e2e_truncate
 e2e_admin_token_forget
+# The previous script may have used a 1-minute maintenance interval; its
+# lock has a 48s TTL, while this script runs maintenance every second. All
+# previous control planes were stopped above, so clear the stale lock.
+e2e_redis DEL bastio:maintenance:lock >/dev/null 2>&1 || true
 
 e2e_assert "readyz with postgres + redis" e2e_contains "$(curl -fsS "$BASTIO_API_URL/readyz")" '"status":"ready"'
 

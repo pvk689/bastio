@@ -311,39 +311,83 @@ func TestRecoverMultipleProfilesFromFiles(t *testing.T) {
 	}
 }
 
-func TestConnectRefusesWhenAlreadyConnected(t *testing.T) {
+func TestConnectReplacesExistingSession(t *testing.T) {
 	cliEnv(t)
+	fakeNet(t)
+	orig := newTunnelManager
+	newTunnelManager = func(out io.Writer) *tunnel.Manager {
+		return &tunnel.Manager{Out: out, Configure: func(string, wgtypes.Config) error { return nil }}
+	}
+	t.Cleanup(func() { newTunnelManager = orig })
+
+	serverKey, err := wgtypes.GeneratePrivateKey()
+	if err != nil {
+		t.Fatal(err)
+	}
 	var mu sync.Mutex
-	calls := 0
+	var paths []string
+	var deleteBody, postBody map[string]any
 	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		mu.Lock()
-		calls++
+		paths = append(paths, r.Method+" "+r.URL.Path)
+		switch {
+		case r.Method == http.MethodDelete && r.URL.Path == "/sessions/current":
+			_ = json.NewDecoder(r.Body).Decode(&deleteBody)
+		case r.Method == http.MethodPost && r.URL.Path == "/sessions":
+			_ = json.NewDecoder(r.Body).Decode(&postBody)
+		}
 		mu.Unlock()
-		http.NotFound(w, r)
+		w.Header().Set("Content-Type", "application/json")
+		if r.Method == http.MethodPost && r.URL.Path == "/sessions" {
+			fmt.Fprintf(w, `{"interface":"wg0","server_public_key":%q,"endpoint":"203.0.113.7:51820",
+"assigned_ip":"10.42.0.5/32","allowed_ips":["10.10.0.0/16"],"dns":"","mtu":1420,"policy_version":1,"selection":true}`,
+				serverKey.PublicKey().String())
+			return
+		}
+		fmt.Fprint(w, `{"status":"ok"}`)
 	}))
 	defer ts.Close()
 	t.Setenv("BASTIO_API_URL", ts.URL)
 
-	for _, name := range []string{"connected", "dry-run"} {
-		t.Run(name, func(t *testing.T) {
-			st := state{Connected: name == "connected", PublicKey: "existing-peer", AccessToken: "valid", ExpiresAt: time.Now().Add(time.Hour)}
-			if err := saveState(st); err != nil {
-				t.Fatal(err)
-			}
-			cmd := connectCmd()
-			cmd.SetArgs([]string{})
-			cmd.SetOut(io.Discard)
-			cmd.SetErr(io.Discard)
-			err := cmd.Execute()
-			if err == nil || !strings.Contains(err.Error(), "already connected") {
-				t.Fatalf("connect error = %v, want 'already connected'", err)
-			}
-		})
+	// A dry-run state records the peer exactly like a real connect, so it must
+	// be replaced too. Teardown runs before the new POST /sessions.
+	if err := saveState(state{
+		AccessToken: "valid", ExpiresAt: time.Now().Add(time.Hour),
+		Connected: true, PublicKey: "old-peer", AssignedIP: "10.42.0.4/32", Interface: "wg0",
+		Profiles: []stateProfile{{Index: 0, Interface: "wg0", PublicKey: "old-peer",
+			AssignedIP: "10.42.0.4/32", Endpoint: "203.0.113.7:51820"}},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	var stdout, stderr strings.Builder
+	cmd := connectCmd()
+	cmd.SetArgs([]string{"--dry-run", "--gateway", "gw-a,gw-b", "--gateway", "embedded"})
+	cmd.SetOut(&stdout)
+	cmd.SetErr(&stderr)
+	if err := cmd.Execute(); err != nil {
+		t.Fatalf("connect replacing an existing session: %v\nstderr: %s", err, stderr.String())
+	}
+	if !strings.Contains(stderr.String(), "Previous tunnel replaced.") {
+		t.Errorf("connect did not report the replaced tunnel:\n%s", stderr.String())
 	}
 	mu.Lock()
-	defer mu.Unlock()
-	if calls != 0 {
-		t.Fatalf("connect contacted the server %d times before refusing", calls)
+	gotPaths, gotDelete, gotPost := append([]string(nil), paths...), deleteBody, postBody
+	mu.Unlock()
+	joined := strings.Join(gotPaths, ",")
+	if !strings.Contains(joined, "DELETE /sessions/current") ||
+		strings.Index(joined, "DELETE /sessions/current") > strings.Index(joined, "POST /sessions") {
+		t.Fatalf("connect must tear down before opening a new session: %q", gotPaths)
+	}
+	if gotDelete["keep_session"] != true || gotDelete["public_key"] != "old-peer" {
+		t.Errorf("old session teardown body = %v, want keep_session + old public key", gotDelete)
+	}
+	gateways, _ := gotPost["gateways"].([]any)
+	if len(gateways) != 3 || gateways[0] != "gw-a" || gateways[1] != "gw-b" || gateways[2] != "embedded" {
+		t.Errorf("gateway selection sent to the server = %v", gotPost["gateways"])
+	}
+	st := loadState()
+	if st.PublicKey == "" || st.PublicKey == "old-peer" {
+		t.Errorf("new session did not replace the recorded peer: %+v", st)
 	}
 }
 

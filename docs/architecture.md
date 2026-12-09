@@ -143,7 +143,8 @@ audit_events(id, actor_id, action, target, metadata_json, created_at)
 |---|---|
 | `bastio login` | SSO Device Flow, stores the refresh token in the OS keychain |
 | `bastio logout` | Deletes the token, revokes the session |
-| `bastio connect [--full]` | Auth → policy → set up peer + route + DNS |
+| `bastio connect [--dry-run] [--gateway NAME[,NAME]]` | Auth → policy → gateway selection → set up peer + route + DNS (replaces an existing session) |
+| `bastio gateways [--json]` | Lists the gateways the user's policy reaches: `NAME REGION STATUS AUTO COVERS` |
 | `bastio disconnect` | Brings the interface down, revokes the session, cleans up temporary files |
 | `bastio status` | State, IP, session expiry, policy version, traffic counters |
 | `bastio whoami` | User, groups, current permissions |

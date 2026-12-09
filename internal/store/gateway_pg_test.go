@@ -78,6 +78,51 @@ func TestNackedCommandsLeaveThePollWindow(t *testing.T) {
 	}
 }
 
+// Auto connect is an admin decision: identity re-registration and a bootstrap
+// rebind keep it, and an unknown id is reported as not found.
+func TestAutoConnectSurvivesReRegistration(t *testing.T) {
+	pool := pgTestPool(t)
+	ctx := context.Background()
+	gs := NewGatewayStore(pool)
+	g, err := gs.Register(ctx, "tok", newTestGateway("gw", "key1"), true, time.Minute)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if g.AutoConnect {
+		t.Fatal("new gateways must default to auto_connect=false")
+	}
+	if err := gs.SetAutoConnect(ctx, g.ID, true); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := gs.Register(ctx, "tok", newTestGateway("gw", "key1"), false, time.Minute); err != nil {
+		t.Fatal(err)
+	}
+	reg, err := gs.VerifyToken(ctx, "tok")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !reg.AutoConnect {
+		t.Fatal("identity re-registration cleared auto_connect")
+	}
+	// Bootstrap rebind after token loss keeps the admin flag too.
+	if err := gs.ArmRebind(ctx, g.ID, time.Minute); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := gs.Register(ctx, "tok2", newTestGateway("gw", "key1"), true, time.Minute); err != nil {
+		t.Fatal(err)
+	}
+	rebound, err := gs.VerifyToken(ctx, "tok2")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !rebound.AutoConnect {
+		t.Fatal("bootstrap rebind cleared auto_connect")
+	}
+	if err := gs.SetAutoConnect(ctx, "00000000-0000-0000-0000-000000000000", true); !errors.Is(err, ErrGatewayNotFound) {
+		t.Fatalf("unknown gateway auto_connect error = %v, want ErrGatewayNotFound", err)
+	}
+}
+
 // the shared bootstrap token cannot take over a live gateway.
 func TestBootstrapRebindNeedsArmOrStale(t *testing.T) {
 	pool := pgTestPool(t)

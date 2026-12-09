@@ -15,6 +15,8 @@ e2e_assert "creating a group refreshes the list" \
   grep -q 'await load()' "$E2E_ROOT/web/admin/src/pages/Groups.jsx"
 e2e_assert "IdP groups are read-only in the UI" \
   grep -q "disabled={g.source === 'idp'}" "$E2E_ROOT/web/admin/src/pages/Groups.jsx"
+e2e_assert "gateways UI toggles auto_connect through the admin API" \
+  grep -q 'auto_connect: next' "$E2E_ROOT/web/admin/src/pages/Gateways.jsx"
 e2e_assert "no Vietnamese display text remains in source" \
   e2e_no_vietnamese "$E2E_ROOT/cmd" "$E2E_ROOT/web/admin/src" "$E2E_ROOT/e2e"
 
@@ -151,10 +153,17 @@ printf '%s\n' "$CONNECT_OUT"
 e2e_assert "assigned IP from embedded subnet" e2e_contains "$CONNECT_OUT" '10.42.0.'
 e2e_assert "embedded endpoint" e2e_contains "$CONNECT_OUT" 'bastio.example.com:51820'
 
-e2e_log "double connect is rejected without contacting the server"
-SECOND_CONNECT=$( "$E2E_BIN/bastio" connect --dry-run 2>&1 || true)
-e2e_assert "second connect refused" e2e_contains "$SECOND_CONNECT" 'already connected'
+e2e_log "connect replaces an existing (dry-run) session instead of refusing"
+OLD_KEY=$(python3 -c 'import json,os; print(json.load(open(os.environ["XDG_CONFIG_HOME"]+"/bastio/state.json"))["public_key"])')
+SECOND_CONNECT=$("$E2E_BIN/bastio" connect --dry-run 2>&1)
+printf '%s\n' "$SECOND_CONNECT"
+e2e_assert "second connect succeeded and replaced the tunnel" e2e_contains "$SECOND_CONNECT" 'Previous tunnel replaced.'
+e2e_assert "replacement is connected" e2e_contains "$SECOND_CONNECT" 'Connected'
 e2e_assert "no duplicate peer created" test "$(e2e_sql 'SELECT count(*) FROM peers;')" = 1
+e2e_assert "only one lease is held after replacement" \
+  test "$(e2e_redis --scan --pattern 'iplease:*' | wc -l)" = 1
+e2e_assert "the old key's peer was torn down" \
+  test "$(e2e_sql "SELECT count(*) FROM peers WHERE public_key='$OLD_KEY';")" = 0
 
 e2e_log "server rejects a direct second /sessions call for the same session"
 ACCESS=$(e2e_access_token)

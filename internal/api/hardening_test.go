@@ -570,12 +570,13 @@ type fakeGatewayStore struct {
 	failEnqueueFor string
 	// failApplyOnly limits failEnqueueFor to peer_add/firewall_apply so the
 	// rollback's removal commands can still be queued.
-	failApplyOnly bool
-	armed         []string
-	nacked        []string
-	nackAttempts  []int
-	failed        []store.FailedCommand // newest first
-	failedQuery   [3]int64              // before, limit (calls seen: count)
+	failApplyOnly    bool
+	armed            []string
+	autoConnectCalls [][2]any
+	nacked           []string
+	nackAttempts     []int
+	failed           []store.FailedCommand // newest first
+	failedQuery      [3]int64              // before, limit (calls seen: count)
 }
 
 func (f *fakeGatewayStore) FailedCommands(_ context.Context, id string, before int64, limit int) ([]store.FailedCommand, error) {
@@ -592,6 +593,17 @@ func (f *fakeGatewayStore) FailedCommands(_ context.Context, id string, before i
 func (f *fakeGatewayStore) ArmRebind(_ context.Context, id string, _ time.Duration) error {
 	f.armed = append(f.armed, id)
 	return nil
+}
+func (f *fakeGatewayStore) SetAutoConnect(_ context.Context, id string, enabled bool) error {
+	for name, g := range f.gateways {
+		if g.ID == id {
+			g.AutoConnect = enabled
+			f.gateways[name] = g
+			f.autoConnectCalls = append(f.autoConnectCalls, [2]any{id, enabled})
+			return nil
+		}
+	}
+	return store.ErrGatewayNotFound
 }
 func (f *fakeGatewayStore) Nack(_ context.Context, gatewayID string, ids []int64, reason string, attempts int) error {
 	f.nacked = append(f.nacked, gatewayID+":"+reason)

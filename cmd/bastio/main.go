@@ -13,6 +13,7 @@ import (
 	"runtime"
 	"strconv"
 	"strings"
+	"text/tabwriter"
 	"time"
 
 	"github.com/pvk689/bastio/internal/keychain"
@@ -269,7 +270,7 @@ func main() {
 	root.PersistentFlags().BoolVar(&jsonOutput, "json", false, "print JSON for scripts")
 	root.AddCommand(
 		loginCmd(), logoutCmd(), connectCmd(), disconnectCmd(),
-		statusCmd(), whoamiCmd(), renewCmd(), policyCmd(),
+		statusCmd(), whoamiCmd(), renewCmd(), policyCmd(), gatewaysCmd(),
 	)
 	if err := root.Execute(); err != nil {
 		fmt.Fprintln(os.Stderr, "bastio:", err)
@@ -673,8 +674,66 @@ func logoutCmd() *cobra.Command {
 	}
 }
 
+// connectionStatePresent reports whether state.json records a tunnel or a peer
+// that must be torn down before a new connect. A token-only login state is not
+// a connection: leaving it alone lets `bastio connect` work right after login.
+func connectionStatePresent(st state) bool {
+	return st.Connected || st.PublicKey != "" || st.AssignedIP != "" ||
+		st.Interface != "" || len(st.Profiles) > 0
+}
+
+// replaceExistingSession tears down the recorded tunnel in the same order as
+// disconnect: data plane -> server-side peer removal -> clear local state.
+// The server keeps the access token valid (DisconnectKeepSession), so the new
+// connect can continue with the same login. Any failure aborts the
+// replacement and keeps state.json so the user can retry.
+func replaceExistingSession(ctx context.Context, cmd *cobra.Command, c *client.Client, st state) error {
+	fmt.Fprintln(cmd.ErrOrStderr(), "Replacing the existing tunnel...")
+	// A dry-run state never created an interface: render the teardown commands
+	// instead of deleting a device that may belong to something else. The
+	// server-side peer is removed either way.
+	if err := downState(ctx, cmd.ErrOrStderr(), st, !st.Connected); err != nil {
+		return fmt.Errorf("replace existing tunnel: local teardown: %w", err)
+	}
+	publicKey, assignedIP := st.PublicKey, st.AssignedIP
+	if publicKey == "" && len(st.Profiles) > 0 {
+		publicKey, assignedIP = st.Profiles[0].PublicKey, st.Profiles[0].AssignedIP
+	}
+	if publicKey != "" || assignedIP != "" {
+		access, err := ensureAccess(ctx, c, &st)
+		switch {
+		case err != nil && sessionDead(err):
+			// The old session is already gone; local cleanup was enough.
+			fmt.Fprintln(cmd.ErrOrStderr(), "note: the old server session was already gone:", err)
+		case err != nil:
+			return fmt.Errorf("replace existing tunnel: could not revoke the old session: %w\nhint: retry 'bastio connect' when the control plane is reachable", err)
+		default:
+			if err := c.DisconnectKeepSession(ctx, access, publicKey, assignedIP); err != nil {
+				if !sessionDead(err) {
+					return fmt.Errorf("replace existing tunnel: server teardown: %w", err)
+				}
+				fmt.Fprintln(cmd.ErrOrStderr(), "note: the old server session was already gone:", err)
+			}
+		}
+	}
+	if err := updateState(func(d *state) {
+		d.Connected = false
+		d.PublicKey = ""
+		d.AssignedIP = ""
+		d.Interface = ""
+		d.PolicyVersion = 0
+		d.Profiles = nil
+	}); err != nil {
+		return err
+	}
+	removeProfileConfigs()
+	fmt.Fprintln(cmd.ErrOrStderr(), "Previous tunnel replaced.")
+	return nil
+}
+
 func connectCmd() *cobra.Command {
 	var dry bool
+	var gateways []string
 	cmd := &cobra.Command{
 		Use:   "connect",
 		Short: "Establish a WireGuard tunnel",
@@ -682,11 +741,15 @@ func connectCmd() *cobra.Command {
 			ctx := cmd.Context()
 			c := newClient()
 			st := loadState()
-			// A dry-run connect also leaves a peer on the server, so any
-			// recorded public key means an active session must be torn down
-			// before a new one is created.
-			if st.PublicKey != "" {
-				return fmt.Errorf("already connected; run bastio disconnect first")
+			// A recorded peer (including one left by --dry-run) must be torn
+			// down before a new session can be opened: POST /sessions keeps
+			// returning 409 while any peer of this session exists. Continue
+			// only when every step of the old teardown succeeded.
+			if connectionStatePresent(st) {
+				if err := replaceExistingSession(ctx, cmd, c, st); err != nil {
+					return err
+				}
+				st = loadState()
 			}
 			access, err := ensureAccess(ctx, c, &st)
 			if err != nil {
@@ -698,8 +761,15 @@ func connectCmd() *cobra.Command {
 			if err != nil {
 				return err
 			}
+			selection := make([]string, 0, len(gateways))
+			for _, name := range gateways {
+				name = strings.TrimSpace(name)
+				if name != "" {
+					selection = append(selection, name)
+				}
+			}
 			fmt.Fprintln(cmd.ErrOrStderr(), "Requesting peer configuration from the control plane...")
-			sc, err := c.Connect(ctx, access, key.PublicKey().String())
+			sc, err := c.ConnectWithGateways(ctx, access, key.PublicKey().String(), selection)
 			if err != nil {
 				return fmt.Errorf("connect: %w", err)
 			}
@@ -789,7 +859,7 @@ func connectCmd() *cobra.Command {
 				return printJSON(cmd, map[string]any{
 					"connected": !dry, "assigned_ip": profiles[0].AssignedIP,
 					"policy_version": sc.PolicyVersion, "endpoint": profiles[0].Endpoint,
-					"profiles": created,
+					"profiles": created, "selection": sc.Selection,
 				})
 			}
 			fmt.Printf("Connected · %s · policy v%d · %s\n", profiles[0].AssignedIP, sc.PolicyVersion, profiles[0].Endpoint)
@@ -800,6 +870,8 @@ func connectCmd() *cobra.Command {
 		},
 	}
 	cmd.Flags().BoolVar(&dry, "dry-run", false, "write the config and print commands without changing the network")
+	cmd.Flags().StringSliceVar(&gateways, "gateway", nil,
+		"gateway to use (repeatable or comma-separated); 'embedded' selects the local gateway")
 	return cmd
 }
 
@@ -1042,6 +1114,46 @@ func renewCmd() *cobra.Command {
 			}
 			fmt.Printf("Session renewed; expires %s\n", st.ExpiresAt.Format(time.RFC3339))
 			return nil
+		},
+	}
+}
+
+func gatewaysCmd() *cobra.Command {
+	return &cobra.Command{
+		Use:   "gateways",
+		Short: "List gateways your policy can use",
+		RunE: func(cmd *cobra.Command, args []string) error {
+			ctx := cmd.Context()
+			c := newClient()
+			st := loadState()
+			access, err := ensureAccess(ctx, c, &st)
+			if err != nil {
+				return err
+			}
+			list, err := c.Gateways(ctx, access)
+			if err != nil {
+				return fmt.Errorf("gateways: %w", err)
+			}
+			if jsonOutput {
+				return printJSON(cmd, list)
+			}
+			tw := tabwriter.NewWriter(cmd.OutOrStdout(), 0, 4, 2, ' ', 0)
+			fmt.Fprintln(tw, "NAME\tREGION\tSTATUS\tAUTO\tCOVERS")
+			for _, g := range list.Gateways {
+				region, covers := g.Region, strings.Join(g.Covered, ",")
+				if region == "" {
+					region = "-"
+				}
+				if covers == "" {
+					covers = "-"
+				}
+				auto := "no"
+				if g.AutoConnect {
+					auto = "yes"
+				}
+				fmt.Fprintf(tw, "%s\t%s\t%s\t%s\t%s\n", g.Name, region, g.Status, auto, covers)
+			}
+			return tw.Flush()
 		},
 	}
 }

@@ -138,7 +138,14 @@ e2e_truncate() {
 }
 
 e2e_teardown() {
-  kill ${BASTIO_PID:-} ${IDP_PID:-} ${GW1_PID:-} ${GW2_PID:-} ${GW3_PID:-} ${GW_PID:-} 2>/dev/null || true
+  local pids="${BASTIO_PID:-} ${IDP_PID:-} ${GW1_PID:-} ${GW2_PID:-} ${GW3_PID:-} ${GW_PID:-} ${VPN2_PID:-}"
+  # shellcheck disable=SC2086 # deliberate word splitting of the PID list
+  kill $pids 2>/dev/null || true
+  # Wait for them to exit: the next script starts its own control plane on the
+  # same DB/Redis, and a lingering one can still hold the maintenance/lease
+  # locks (a 1-minute interval replica sets a 48s lock).
+  # shellcheck disable=SC2086
+  wait $pids 2>/dev/null || true
   e2e_services_down
 }
 

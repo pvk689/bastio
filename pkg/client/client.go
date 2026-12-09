@@ -130,9 +130,30 @@ type SessionConfig struct {
 	ExpiresIn     int      `json:"expires_in"`
 	PolicyVersion int      `json:"policy_version"`
 
+	// Selection is the server capability marker. Older servers omit it.
+	Selection bool `json:"selection"`
+
 	// Profiles is empty on older servers; EffectiveProfiles synthesises the
 	// single profile from the flat fields in that case.
 	Profiles []SessionProfile `json:"profiles,omitempty"`
+}
+
+// GatewayOption is one selectable gateway returned by GET /sessions/gateways.
+// Covered lists the parts of the user's policy this gateway would carry.
+type GatewayOption struct {
+	ID           string   `json:"id"`
+	Name         string   `json:"name"`
+	Region       string   `json:"region"`
+	Status       string   `json:"status"`
+	AutoConnect  bool     `json:"auto_connect"`
+	Destinations []string `json:"destinations"`
+	Covered      []string `json:"covered"`
+}
+
+// GatewaysResponse is the capability-aware gateway list for a client.
+type GatewaysResponse struct {
+	Gateways  []GatewayOption `json:"gateways"`
+	Selection bool            `json:"selection"`
 }
 
 // EffectiveProfiles returns the profiles supplied by the server, or a single
@@ -238,8 +259,28 @@ func (c *Client) Refresh(ctx context.Context, refreshToken string) (*Tokens, err
 }
 
 func (c *Client) Connect(ctx context.Context, accessToken, publicKey string) (*SessionConfig, error) {
+	return c.ConnectWithGateways(ctx, accessToken, publicKey, nil)
+}
+
+// ConnectWithGateways opens a session with an explicit gateway selection.
+// An empty selection asks the server to use its auto_connect gateways.
+func (c *Client) ConnectWithGateways(ctx context.Context, accessToken, publicKey string, gateways []string) (*SessionConfig, error) {
 	var out SessionConfig
-	err := c.do(ctx, http.MethodPost, "/sessions", accessToken, map[string]any{"public_key": publicKey}, &out)
+	body := map[string]any{"public_key": publicKey}
+	if len(gateways) > 0 {
+		// Send the selection explicitly (including duplicate-free names) so
+		// the server can reject an unknown or out-of-policy gateway instead
+		// of silently falling back.
+		body["gateways"] = gateways
+	}
+	err := c.do(ctx, http.MethodPost, "/sessions", accessToken, body, &out)
+	return &out, err
+}
+
+// Gateways lists the gateways this user may use for the current policy.
+func (c *Client) Gateways(ctx context.Context, accessToken string) (*GatewaysResponse, error) {
+	var out GatewaysResponse
+	err := c.do(ctx, http.MethodGet, "/sessions/gateways", accessToken, nil, &out)
 	return &out, err
 }
 
@@ -255,9 +296,23 @@ func (c *Client) Current(ctx context.Context, accessToken string) (map[string]an
 }
 
 func (c *Client) Disconnect(ctx context.Context, accessToken, publicKey, ip string) error {
-	return c.do(ctx, http.MethodDelete, "/sessions/current", accessToken, map[string]any{
-		"public_key": publicKey, "assigned_ip": ip,
-	}, nil)
+	return c.disconnect(ctx, accessToken, publicKey, ip, false)
+}
+
+// DisconnectKeepSession removes this session's peers/leases from the server
+// without revoking its access token. `bastio connect` uses it to replace an
+// existing tunnel and continue with the same login; a normal disconnect keeps
+// the original revoke semantics.
+func (c *Client) DisconnectKeepSession(ctx context.Context, accessToken, publicKey, ip string) error {
+	return c.disconnect(ctx, accessToken, publicKey, ip, true)
+}
+
+func (c *Client) disconnect(ctx context.Context, accessToken, publicKey, ip string, keepSession bool) error {
+	body := map[string]any{"public_key": publicKey, "assigned_ip": ip}
+	if keepSession {
+		body["keep_session"] = true
+	}
+	return c.do(ctx, http.MethodDelete, "/sessions/current", accessToken, body, nil)
 }
 
 func (c *Client) Policy(ctx context.Context, accessToken, dest string, port int, proto string) (map[string]any, error) {

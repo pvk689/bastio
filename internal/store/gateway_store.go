@@ -49,8 +49,12 @@ type Gateway struct {
 	Subnet       string
 	Interface    string
 	Destinations []string
-	Status       string
-	LastSeen     time.Time
+	// AutoConnect is an admin-controlled opt-in for automatic selection.
+	// Client requests that name no gateway use only auto-connect gateways;
+	// agent re-registration never changes this flag.
+	AutoConnect bool
+	Status      string
+	LastSeen    time.Time
 	// FailedCommands counts dead-lettered commands (given up by the agent);
 	// an operator should look at them.
 	FailedCommands int
@@ -75,7 +79,7 @@ func hashGatewayToken(token string) string {
 
 const gatewayColumns = `
 	id::text, name, region, endpoint, public_key, subnet, interface,
-	COALESCE(destinations, '{}'::text[]), status,
+	COALESCE(destinations, '{}'::text[]), auto_connect, status,
 	COALESCE(EXTRACT(EPOCH FROM last_seen)::bigint, 0),
 	(SELECT count(*) FROM gateway_commands c WHERE c.gateway_id = gateways.id AND c.failed_at IS NOT NULL)::int`
 
@@ -83,7 +87,7 @@ func scanGateway(row pgx.Row) (Gateway, error) {
 	var g Gateway
 	var seen int64
 	if err := row.Scan(&g.ID, &g.Name, &g.Region, &g.Endpoint, &g.PublicKey, &g.Subnet,
-		&g.Interface, &g.Destinations, &g.Status, &seen, &g.FailedCommands); err != nil {
+		&g.Interface, &g.Destinations, &g.AutoConnect, &g.Status, &seen, &g.FailedCommands); err != nil {
 		return g, err
 	}
 	if g.Destinations == nil {
@@ -196,6 +200,24 @@ func (s *GatewayStore) Register(ctx context.Context, token string, g Gateway, bo
 // the given duration (an admin decision after the agent lost its identity token).
 func (s *GatewayStore) ArmRebind(ctx context.Context, id string, d time.Duration) error {
 	tag, err := s.db.Exec(ctx, armRebindSQL, id, d.Seconds())
+	if err != nil {
+		return err
+	}
+	if tag.RowsAffected() == 0 {
+		return ErrGatewayNotFound
+	}
+	return nil
+}
+
+// setAutoConnectSQL is admin-only and deliberately absent from the register
+// upserts: an agent must never set or clear this flag by re-registering.
+const setAutoConnectSQL = `UPDATE gateways SET auto_connect = $2 WHERE id = $1::uuid`
+
+// SetAutoConnect turns automatic gateway selection on or off. This is an
+// admin-only decision; agent registrations never write this column, so a
+// re-registration cannot silently re-enable (or disable) it.
+func (s *GatewayStore) SetAutoConnect(ctx context.Context, id string, enabled bool) error {
+	tag, err := s.db.Exec(ctx, setAutoConnectSQL, id, enabled)
 	if err != nil {
 		return err
 	}

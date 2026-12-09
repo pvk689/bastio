@@ -130,8 +130,11 @@ Each item has a regression assertion in `e2e/` (except where a unit test is note
    (`wgtypes.ParseKey`); a wrong value → `400 invalid_request` and no gateway is created.
    Deleting a gateway that still has peers is rejected with `409 gateway_has_peers` (migration `0004`
    uses `ON DELETE SET NULL`; careless deletion loses the identity of the remote gateway).
-6. **Client** (`cmd/bastio`, `internal/tunnel`, `e2e/main.sh`): refuses to connect when
-   a peer/state already exists, including a `state.json` left behind after `--dry-run`; a failed connect
+6. **Client** (`cmd/bastio`, `internal/tunnel`, `e2e/main.sh`): `connect` replaces an
+   existing session (including a `state.json` left behind after `--dry-run`): it first tears
+   the old one down through the `downState` path (data plane → server peers → clear local
+   state) and continues only if every step succeeded; a failed teardown keeps `state.json`
+   and aborts. The server-side `409 session_already_connected` is unchanged. A failed connect
    rolls back the peer; logout/disconnect tear down the tunnel before revoking, but with full
    tunnel they must **restore the old default route before deleting the interface** (`DownWithEndpoint`
    in `internal/tunnel`, taking the gateway from the host route to the endpoint). Otherwise,
@@ -225,22 +228,32 @@ Each item has a regression assertion in `e2e/` (except where a unit test is note
     The group subject in a rule is the group **name**, not a UUID (`engine.go` matches
     by name; the UI uses `g.name`). (`e2e/main.sh`, `internal/api/hardening_test.go`,
     `internal/store/policy_store_test.go`, `internal/config/config_test.go`)
-12. **Multi-gateway by destination** (`docs/gateways.md`, `e2e/gateway.sh`): a gateway
+12. **Multi-gateway by destination and selection** (`docs/gateways.md`, `e2e/gateway.sh`): a gateway
     declares destination CIDRs (`BASTIO_GW_DESTINATIONS`, comma-separated) stored in
     `gateways.destinations TEXT[]`; `POST /gateway/register` must validate the CIDRs
     (wrong → `400`, no gateway created) and re-registering with an identity token must
-    not overwrite `destinations`. `POST /sessions` keeps the flat fields of profile 0
-    and returns `profiles[]` (`index`, `gateway_id`, `gateway_name`, `interface`,
-    `server_public_key`, `endpoint`, `assigned_ip`, `assigned_ipv6`,
-    `allowed_ips`, `dns`, `mtu`); `gateway_id=""` / `gateway_name="embedded"` is
-    embedded. Each session has exactly **one peer per `(session_id, gateway_id)`**;
-    a destination that no gateway declares falls back to embedded; a full tunnel rule returns only
-    **one** profile. Every cleanup path (disconnect, admin revoke, reaper, logout,
-    connect failure) must release **all** leases and enqueue `peer_remove`/
-    `firewall_remove` to **every** gateway that has a peer; never clean up only the first peer
-    or trust `sessions.peer_id`. The gateway subnet is a lease pool, not a destination,
-    and must not overlap the server subnet or each other. Do not use this invariant to loosen
-    invariants 0, 2, 4, 5, 8 above. (`e2e/gateway.sh`,
+    not overwrite `destinations`. Every gateway has an admin-only
+    `gateways.auto_connect BOOLEAN NOT NULL DEFAULT false` (migration 0011):
+    only an admin sets it (`PUT /admin/gateways/{id}`, audit `gateway.auto_connect`);
+    identity re-registration and bootstrap rebind must never set/overwrite it. `POST /sessions`
+    keeps the flat fields of profile 0 and returns `profiles[]` (`index`, `gateway_id`,
+    `gateway_name`, `interface`, `server_public_key`, `endpoint`, `assigned_ip`,
+    `assigned_ipv6`, `allowed_ips`, `dns`, `mtu`) plus `"selection": true`;
+    `gateway_id=""` / `gateway_name="embedded"` is embedded. The policy is evaluated first,
+    then selection only narrows: no `gateways` → only healthy gateways with `auto_connect=true`
+    plus embedded for destinations **no remote gateway declares**; explicit `gateways` →
+    exactly those (`embedded` allowed; unknown → `400 unknown_gateway`, outside policy →
+    `403 gateway_not_allowed`). Destinations served only by an unselected/offline gateway are
+    **dropped**, never rerouted via embedded; if no profile remains and no auto gateway serves
+    the policy → `409 no_auto_gateway`. `GET /sessions/gateways` lists only policy-reachable
+    gateways with `covered` CIDRs + the embedded remainder and the capability marker. Each
+    session has exactly **one peer per `(session_id, gateway_id)`**; a full tunnel rule returns
+    only **one** profile (auto gateways only, or exactly one selected). Every cleanup path
+    (disconnect, admin revoke, reaper, logout, connect failure) must release **all** leases and
+    enqueue `peer_remove`/`firewall_remove` to **every** gateway that has a peer; never clean up
+    only the first peer or trust `sessions.peer_id`. The gateway subnet is a lease pool, not a
+    destination, and must not overlap the server subnet or each other. Do not use this invariant
+    to loosen invariants 0, 2, 4, 5, 8 above. (`e2e/gateway.sh`,
     `e2e/README.md`, the implementing agent's `internal/api/*_test.go`)
 
 ## 4. Workflow & verification
@@ -263,9 +276,11 @@ the helper `e2e_admin_token` (`e2e/lib.sh`: device flow → `/admin/login`, cach
 API URL), not a shared token. Changing the UI requires running `npm --prefix web/admin run build`
 (then commit both `web/admin/dist` and the copy `internal/api/adminui/dist` so Go
 embeds it) and `bash -n e2e/*.sh` before running E2E. Besides the region/round-robin/ack checks,
-`e2e/gateway.sh` verifies per-destination profiles: disjoint CIDRs, the number of
-profiles/endpoints/AllowedIPs, embedded fallback, single-profile full tunnel, a wrong
-CIDR rejected, and peer/lease cleanup on every gateway. Run before handing over:
+`e2e/gateway.sh` verifies per-destination profiles and selection: disjoint CIDRs, mixed
+`auto_connect`, explicit/automatic selection, dropped (not embedded) unselected destinations,
+the no-auto error, exact profile/endpoints/AllowedIPs, single-profile full tunnel, the CLI
+`connect --gateway` replacement path, a wrong CIDR rejected, and peer/lease cleanup on every
+selected gateway. Run before handing over:
 
 ```bash
 bash e2e/main.sh && bash e2e/gateway.sh && bash e2e/ha.sh
@@ -362,6 +377,16 @@ Rules when making changes:
   the CLI; there is no admin CLI.
 - E2E still parses the default text output; any format change must keep the old output
   when the new flag is not passed.
+- Gateway selection: `bastio gateways [--json]` prints `NAME REGION STATUS AUTO COVERS`
+  for the gateways the user's policy reaches (plus embedded). `connect --gateway` is a
+  repeatable/comma-separated StringSlice sent as `gateways` in `POST /sessions`;
+  `embedded` is accepted. Without it the server uses only `auto_connect` gateways, so
+  errors (`unknown_gateway`, `gateway_not_allowed`, `no_auto_gateway`) must be clear and
+  keep the hint to run `bastio gateways` or pass `--gateway`. An existing session
+  (including a dry-run state) is replaced by `connect` before opening the new one; print
+  a clear line that the old tunnel was replaced, and abort + keep state if teardown fails.
+  Never change the server-side `409 session_already_connected` to do the replacement
+  implicitly.
 - Hot paths already optimized: IPAM leases an IP with 1 Lua EVAL (not N `SETNX`),
   UUID cast on the parameter side to use the index, `/policy/stream` is still a hot spot
   (see the limits below).

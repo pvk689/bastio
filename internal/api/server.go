@@ -78,6 +78,7 @@ type Store interface {
 type GatewayStore interface {
 	Register(ctx context.Context, token string, g store.Gateway, bootstrap bool, staleAfter time.Duration) (store.Gateway, error)
 	ArmRebind(ctx context.Context, id string, d time.Duration) error
+	SetAutoConnect(ctx context.Context, id string, enabled bool) error
 	Nack(ctx context.Context, gatewayID string, ids []int64, reason string, attempts int) error
 	FailedCommands(ctx context.Context, gatewayID string, before int64, limit int) ([]store.FailedCommand, error)
 	VerifyToken(ctx context.Context, token string) (store.Gateway, error)
@@ -178,6 +179,7 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("POST /device/code", s.deviceCode)
 	mux.HandleFunc("POST /token", s.token)
 	mux.HandleFunc("POST /sessions", s.createSession)
+	mux.HandleFunc("GET /sessions/gateways", s.sessionGateways)
 	mux.HandleFunc("GET /sessions/current", s.currentSession)
 	mux.HandleFunc("DELETE /sessions/current", s.deleteSession)
 	mux.HandleFunc("POST /logout", s.logout)
@@ -192,6 +194,7 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("POST /admin/gateways/", s.adminGatewayAction)
 	mux.HandleFunc("POST /admin/login", s.adminLogin)
 	mux.HandleFunc("GET /admin/gateways", s.adminGateways)
+	mux.HandleFunc("PUT /admin/gateways/", s.adminSetGatewayAutoConnect)
 	mux.HandleFunc("GET /admin/gateways/", s.adminGatewayFailedCommands)
 	mux.HandleFunc("DELETE /admin/gateways/", s.adminDeleteGateway)
 	mux.HandleFunc("GET /admin/users", s.adminUsers)
@@ -364,7 +367,8 @@ func (s *Server) createSession(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var req struct {
-		PublicKey string `json:"public_key"`
+		PublicKey string   `json:"public_key"`
+		Gateways  []string `json:"gateways"`
 	}
 	if err := decode(r, &req); err != nil {
 		writeErr(w, http.StatusBadRequest, "invalid_request", err.Error())
@@ -435,8 +439,13 @@ func (s *Server) createSession(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	plans, err := s.buildProfilePlans(r.Context(), decision)
+	plans, err := s.selectSessionPlans(r.Context(), decision, req.Gateways)
 	if err != nil {
+		var selectionErr *selectionError
+		if errors.As(err, &selectionErr) {
+			writeErr(w, selectionErr.status, selectionErr.code, selectionErr.message)
+			return
+		}
 		writeErr(w, http.StatusInternalServerError, "gateway_error", err.Error())
 		return
 	}
@@ -625,7 +634,8 @@ func (s *Server) createSession(w http.ResponseWriter, r *http.Request) {
 			DNS: dns, MTU: primary.MTU,
 			ExpiresIn: int(s.cfg.Policy.SessionTTL.Seconds()), PolicyVersion: policy.UserVersion(decision),
 		},
-		Profiles: profiles,
+		Profiles:  profiles,
+		Selection: true,
 	})
 }
 
@@ -660,6 +670,10 @@ func (s *Server) deleteSession(w http.ResponseWriter, r *http.Request) {
 	var req struct {
 		PublicKey string `json:"public_key"`
 		IP        string `json:"assigned_ip"`
+		// KeepSession removes the peers/leases but leaves the access token
+		// valid. Used by `bastio connect` to replace a tunnel without a new
+		// login; a normal disconnect still revokes the session.
+		KeepSession bool `json:"keep_session"`
 	}
 	_ = decode(r, &req)
 
@@ -701,7 +715,20 @@ func (s *Server) deleteSession(w http.ResponseWriter, r *http.Request) {
 	// Tear down every profile: data plane first, then the rows, then the
 	// leases (see teardownPeers). A failed removal keeps its row and lease; the
 	// reaper retries it for the now revoked session.
-	_ = s.teardownPeers(r.Context(), sessionID, peers)
+	teardownErr := s.teardownPeers(r.Context(), sessionID, peers)
+	if req.KeepSession {
+		// The caller continues with the same session. Reporting success while
+		// a peer row survived would only make the next POST /sessions return
+		// 409, so surface the failure and let the client keep its state.
+		if teardownErr != nil {
+			writeErr(w, http.StatusBadGateway, "teardown_error",
+				"could not remove every peer; the session was kept: "+teardownErr.Error())
+			return
+		}
+		_ = s.store.RecordAudit(r.Context(), &id.UserID, "session.replace", sessionID, nil)
+		writeJSON(w, http.StatusOK, map[string]string{"status": "disconnected"})
+		return
+	}
 	if err := s.auth.Revoke(r.Context(), tok); err != nil {
 		writeErr(w, http.StatusBadGateway, "revoke_error", err.Error())
 		return

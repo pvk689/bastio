@@ -17,7 +17,7 @@ in (use a separate DB/service in CI).
 
 ```bash
 bash e2e/main.sh       # SSO -> policy -> connect -> push -> revoke -> rotation/reuse
-bash e2e/gateway.sh    # multi-gateway: region, round-robin, destination profiles, ack, fallback
+bash e2e/gateway.sh    # multi-gateway: auto_connect/explicit selection, destination profiles, ack
 bash e2e/ha.sh         # readiness + background reaper on really expired sessions
 sudo bash e2e/dataplane.sh  # real WireGuard + nftables (needs CAP_NET_ADMIN)
 bash e2e/vm/dataplane-vm.sh # real WireGuard + nftables in a KVM VM (needs /dev/kvm)
@@ -135,7 +135,7 @@ reports a skip notice when it is still missing, never a pass); otherwise it is a
 | Malformed rules rejected, `enabled:false` kept | `main.sh` |
 | Posture taken from IdP claims; client headers ignored | `main.sh` |
 | Policy version pushed via `/policy/stream` | `main.sh` |
-| Connecting twice is rejected; full tunnel has a default route | `main.sh` |
+| Connecting twice: `connect` replaces the old session first (server-side `409` still blocks a raw second `POST /sessions`); full tunnel has a default route | `main.sh` |
 | Disconnect and admin revoke (repeating still returns 200) invalidate the token | `main.sh` |
 | Refresh rotation + reuse detection | `main.sh` |
 | Failed connect rolls back the peer; logout while connected cleans up the peer | `main.sh` |
@@ -150,15 +150,21 @@ reports a skip notice when it is still missing, never a pass); otherwise it is a
 | Admin revoke cleans up the peer immediately (embedded lease + gateway queue) | `main.sh`, `hardening_test.go` |
 | Gateway register/bootstrap recovery, region preference, round-robin, ack | `gateway.sh` |
 | Gateway declares `destinations` (CIDR validated at register, stored in DB + shown via the admin API); invalid CIDR rejected | `gateway.sh` |
-| Three gateways with disjoint CIDRs: one session has 4 profiles (3 gateways + embedded for CIDRs nobody covers), endpoint/AllowedIPs correct for each CIDR, flat fields = profile 0 | `gateway.sh` |
-| One peer per `(session_id, gateway_id)`: 3 remote peers + 1 embedded peer, one lease per peer | `gateway.sh` |
-| Disconnect/admin revoke releases all leases and enqueues `peer_remove`/`firewall_remove` to all gateways | `gateway.sh` |
-| Full tunnel returns only one profile, `allowed_ips` contains `0.0.0.0/0` | `gateway.sh` |
+| `auto_connect`: default off, admin-only PUT toggle, `GET /admin/gateways` returns it, audit `gateway.auto_connect`, identity re-registration keeps it | `gateway.sh` + unit `internal/api/selection_test.go`, `internal/store/gateway_store_test.go`, PG `gateway_pg_test.go` |
+| `GET /sessions/gateways`: only policy-reachable gateways + embedded remainder, `covered` CIDRs, `selection:true`, unauthenticated 401, out-of-policy gateway never listed | `gateway.sh` + unit `internal/api/selection_test.go` |
+| Automatic selection: only auto_connect gateways + the embedded remainder; unselected destinations dropped, not embedded | `gateway.sh` + unit `internal/api/selection_test.go` |
+| Explicit selection: 1 or 2 gateways, exact AllowedIPs, no implicit embedded, unknown name 400 `unknown_gateway`, outside policy 403 `gateway_not_allowed` | `gateway.sh` + unit `internal/api/selection_test.go` |
+| No auto gateway serving every destination → 409 `no_auto_gateway` with the `bastio gateways` / `--gateway` hint | `gateway.sh` + unit `internal/api/selection_test.go` |
+| Full tunnel stays one profile: auto choice among auto_connect gateways, or exactly one selected gateway | `gateway.sh` + unit `internal/api/selection_test.go` |
+| Three gateways with mixed auto_connect: one session has the selected/auto profiles + embedded only for undeclared CIDRs, endpoint/AllowedIPs correct, flat fields = profile 0 | `gateway.sh` |
+| One peer per `(session_id, gateway_id)`: one peer/lease per selected profile, cleanup releases all of them | `gateway.sh` |
+| Disconnect/admin revoke releases all leases and enqueues `peer_remove`/`firewall_remove` to all selected gateways | `gateway.sh` |
+| `connect --gateway` (repeatable/comma) sends the selection; connecting A then B replaces A so only B's peer/lease remain (no new login) | `gateway.sh` + unit `cmd/bastio/main_test.go` |
 | Admin offline is not overwritten by heartbeat; deleting a gateway that still has peers is rejected | `gateway.sh` |
 | A gateway cannot ack another gateway's command; a failed apply is not acked | `gateway.sh` |
 | Rule `ports`/`protocols` go into the `firewall_apply` payload | `gateway.sh` |
 | Changing a rule re-enqueues `firewall_apply` for active peers (no reconnect needed) | `gateway.sh` |
-| Enqueue `peer_add`/`firewall_apply`/`peer_remove`, embedded fallback | `gateway.sh` |
+| Enqueue `peer_add`/`firewall_apply`/`peer_remove`, embedded remainder | `gateway.sh` |
 | Reaper revokes expired sessions and removes peers | `ha.sh` |
 | Real WireGuard handshake, peer registered on the gateway | `dataplane.sh` |
 | Live nftables enforces port/protocol/destination (TCP, UDP, ICMP) | `dataplane.sh` |

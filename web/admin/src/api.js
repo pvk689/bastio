@@ -238,6 +238,7 @@ export function normalizeGateway(raw) {
     // CIDRs this gateway declares itself responsible for (BASTIO_GW_DESTINATIONS).
     destinations: asArray(pick(raw, 'destinations', 'Destinations')).map(String),
     interface: String(pick(raw, 'interface', 'Interface') || ''),
+    autoConnect: Boolean(pick(raw, 'autoConnect', 'AutoConnect', 'auto_connect')),
     status: String(pick(raw, 'status', 'Status') || ''),
     lastSeen: pick(raw, 'lastSeen', 'LastSeen', 'last_seen'),
     failedCommands: Number(pick(raw, 'failedCommands', 'FailedCommands', 'failed_commands') || 0),

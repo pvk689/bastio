@@ -398,6 +398,40 @@ func (s *Server) adminGateways(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, gateways)
 }
 
+// adminSetGatewayAutoConnect handles PUT /admin/gateways/{id}. Only an admin
+// may opt a gateway into automatic client selection; the agent cannot change
+// this flag, and re-registration keeps the stored value.
+func (s *Server) adminSetGatewayAutoConnect(w http.ResponseWriter, r *http.Request) {
+	if !s.requireAdmin(w, r) {
+		return
+	}
+	id := strings.Trim(strings.TrimPrefix(r.URL.Path, "/admin/gateways/"), "/")
+	if id == "" || strings.Contains(id, "/") || !gatewayUUIDRe.MatchString(id) {
+		writeErr(w, http.StatusNotFound, "not_found", "unknown gateway resource")
+		return
+	}
+	if s.gateways == nil {
+		writeErr(w, http.StatusServiceUnavailable, "gateway_disabled", "gateway support is disabled")
+		return
+	}
+	var req struct {
+		AutoConnect *bool `json:"auto_connect"`
+	}
+	if err := decode(r, &req); err != nil || req.AutoConnect == nil {
+		writeErr(w, http.StatusBadRequest, "invalid_request", "auto_connect must be true or false")
+		return
+	}
+	switch err := s.gateways.SetAutoConnect(r.Context(), id, *req.AutoConnect); {
+	case errors.Is(err, store.ErrGatewayNotFound):
+		writeErr(w, http.StatusNotFound, "not_found", err.Error())
+	case err != nil:
+		writeErr(w, http.StatusBadGateway, "store_error", err.Error())
+	default:
+		s.adminAuditEvent(r, "gateway.auto_connect", id, map[string]any{"auto_connect": *req.AutoConnect})
+		writeJSON(w, http.StatusOK, map[string]any{"status": "ok", "auto_connect": *req.AutoConnect})
+	}
+}
+
 var gatewayUUIDRe = regexp.MustCompile(`^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$`)
 
 // adminGatewayFailedCommands handles GET /admin/gateways/{id}/failed-commands

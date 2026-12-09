@@ -58,13 +58,36 @@ func (s *Selector) eligible(ctx context.Context) (preferred, others []store.Gate
 // round-robin are unchanged by destination-aware profiles: a full-tunnel
 // session still uses this path so it can only ever have one default route.
 func (s *Selector) Select(ctx context.Context) (*store.Gateway, error) {
+	return s.selectWhere(ctx, nil)
+}
+
+// SelectAuto returns the next eligible gateway whose admin-controlled
+// auto_connect flag is set. A client that names no gateway must not be routed
+// through a gateway an admin did not opt in, not even for a full tunnel.
+func (s *Selector) SelectAuto(ctx context.Context) (*store.Gateway, error) {
+	return s.selectWhere(ctx, func(g store.Gateway) bool { return g.AutoConnect })
+}
+
+func (s *Selector) selectWhere(ctx context.Context, keep func(store.Gateway) bool) (*store.Gateway, error) {
 	preferred, others, err := s.eligible(ctx)
 	if err != nil {
 		return nil, err
 	}
-	pool := preferred
+	filter := func(in []store.Gateway) []store.Gateway {
+		if keep == nil {
+			return in
+		}
+		out := make([]store.Gateway, 0, len(in))
+		for _, g := range in {
+			if keep(g) {
+				out = append(out, g)
+			}
+		}
+		return out
+	}
+	pool := filter(preferred)
 	if len(pool) == 0 {
-		pool = others
+		pool = filter(others)
 	}
 	if len(pool) == 0 {
 		return nil, nil

@@ -10,8 +10,8 @@ func TestLoadMigrations(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(migrations) != 10 {
-		t.Fatalf("expected 10 migrations, got %d", len(migrations))
+	if len(migrations) != 11 {
+		t.Fatalf("expected 11 migrations, got %d", len(migrations))
 	}
 	if !strings.Contains(migrations[5].Up, "idx_peers_session_id") {
 		t.Fatalf("migration 6 should link peers to sessions, got %+v", migrations[5])
@@ -50,6 +50,12 @@ func TestLoadMigrations(t *testing.T) {
 		!strings.Contains(queue.Up, "failed_at IS NULL") ||
 		!strings.Contains(queue.Down, "DROP COLUMN IF EXISTS failed_at") {
 		t.Fatalf("migration 10 must add the dead-letter and rebind columns, got %+v", queue)
+	}
+	autoConnect := migrations[10]
+	if autoConnect.Version != 11 ||
+		!strings.Contains(autoConnect.Up, "auto_connect BOOLEAN NOT NULL DEFAULT false") ||
+		!strings.Contains(autoConnect.Down, "DROP COLUMN IF EXISTS auto_connect") {
+		t.Fatalf("migration 11 must add the admin-only auto_connect flag, got %+v", autoConnect)
 	}
 	last := migrations[7]
 	if last.Version != 8 || !strings.Contains(last.Up, "gateways") ||

@@ -99,3 +99,28 @@ func TestBootstrapRebindRequiresArmOrStale(t *testing.T) {
 		t.Fatalf("a used rebind permission must be cleared:\n%s", bootstrapRebindSQL)
 	}
 }
+
+func TestGatewayAutoConnectIsStoreAdminOnly(t *testing.T) {
+	// Every gateway read must carry the flag so the API/UI can show it.
+	if !strings.Contains(gatewayColumns, "auto_connect") {
+		t.Fatalf("gateway queries must return auto_connect:\n%s", gatewayColumns)
+	}
+	// Agents must never be able to set or clear an admin decision by
+	// re-registering, with either the identity or the bootstrap token. The
+	// RETURNING clause reads the column; the INSERT/UPDATE itself must not.
+	for name, sql := range map[string]string{"register": registerSQL, "bootstrap rebind": bootstrapRebindSQL} {
+		dml, _, ok := strings.Cut(sql, "RETURNING")
+		if !ok {
+			t.Fatalf("%s SQL has no RETURNING clause:\n%s", name, sql)
+		}
+		if strings.Contains(dml, "auto_connect") {
+			t.Errorf("%s DML touches auto_connect:\n%s", name, dml)
+		}
+		if !strings.Contains(sql, "auto_connect") {
+			t.Errorf("%s SQL must return auto_connect:\n%s", name, sql)
+		}
+	}
+	if !strings.Contains(setAutoConnectSQL, "auto_connect") || !strings.Contains(setAutoConnectSQL, "id = $1::uuid") {
+		t.Fatalf("admin auto_connect update is not scoped by id:\n%s", setAutoConnectSQL)
+	}
+}

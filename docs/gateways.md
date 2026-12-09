@@ -4,8 +4,77 @@
 
 - The **control plane** (`bastiod`) does not configure remote gateways directly. It writes commands to the `gateway_commands` table.
 - The **gateway agent** (`bastiogw`) runs alongside the gateway, registers with a token, sends a heartbeat every 2s, fetches commands and applies them with `wgctrl` + nftables on that same machine.
-- **Destination-based gateway selection**: each gateway declares a list of destination CIDRs (`destinations`, stored in `gateways.destinations TEXT[]`). When a client opens a session, the control plane takes the union of the `destinations` in the policy rules, splits it across the `online` gateways that declare exactly those CIDRs, and returns **one profile/peer per gateway** serving part of the destinations. Destinations that no gateway declares use the embedded local gateway. When several gateways declare the same CIDR, the choice is made by preferred region (`BASTIO_GATEWAY_REGION`) + round-robin within the `online` group whose `last_seen` is still fresh (`BASTIO_GATEWAY_STALE_AFTER`, default 2 minutes). If no gateway qualifies → all destinations go to embedded (the same as when no remote gateway exists).
+- **Destination-based gateway selection**: each gateway declares a list of destination CIDRs (`destinations`, stored in `gateways.destinations TEXT[]`). When a client opens a session, the control plane takes the union of the `destinations` in the policy rules, splits it across the `online` gateways that declare exactly those CIDRs, and returns **one profile/peer per gateway** serving part of the destinations. Destinations that no gateway declares use the embedded local gateway. When several gateways declare the same CIDR, the choice is made by preferred region (`BASTIO_GATEWAY_REGION`) + round-robin within the `online` group whose `last_seen` is still fresh (`BASTIO_GATEWAY_STALE_AFTER`, default 2 minutes). Selection and `auto_connect` decide which of those gateways are eligible; see the section below for the drop-not-fallback rule.
+- **Opt-in automatic selection**: every gateway has an admin-only `auto_connect` flag (default **off**). A client that names no gateway uses only gateways that both serve its policy and have `auto_connect = true`; the embedded gateway remains eligible for the remainder no remote gateway declares. A client can instead select gateways explicitly. Gateways an admin has not opted in are never used just because they are online, and agent registration/re-registration never changes this flag.
 - **Multi-peer session**: each session has exactly one peer per `(session_id, gateway_id)`; every cleanup path (disconnect, revoke, reaper, logout, connect fail) releases **all** leases and queues cleanup commands to **every** gateway that has a peer. See `AGENTS.md §3`.
+
+## Gateway selection and `auto_connect`
+
+`POST /sessions` accepts an optional `gateways` array. The server always evaluates the
+user's policy first; selection can only narrow the result, never grant a destination or a
+gateway the policy does not reach.
+
+- **No selection** (`"gateways"` absent or empty): use the `online` gateways that declare
+  part of the policy and have `auto_connect = true`. The embedded gateway
+  (`gateway_id: ""`, `gateway_name: "embedded"`) is always eligible for destinations that
+  **no remote gateway declares**; the flag does not apply to embedded. If no profile remains
+  (every policy destination is declared only by remote gateways that are not opted in or
+  are offline), the request fails with `409 no_auto_gateway` and a hint to run
+  `bastio gateways` or pass `--gateway`.
+- **Explicit selection** (`"gateways": ["gw-a", "embedded"]`): use exactly the named
+  gateways. Names are gateway names, and `embedded` is the reserved local gateway.
+  An unknown name → `400 unknown_gateway`; a gateway whose declared destinations do not
+  intersect the user's policy → `403 gateway_not_allowed`. A name that exists but is
+  offline yields no profile for its destinations (they are dropped, not rerouted).
+- **Drop, never fall back**: destinations served only by an unselected gateway are
+  **removed from the session**. They never fall back to the embedded gateway and they are
+  never pushed to another selected gateway. The embedded gateway only carries destinations
+  that no remote gateway declares at all; this is what keeps the admin's routing decision
+  (for example a compliance gateway) from being bypassed.
+- **Full tunnel stays one profile**: with no selection, one `auto_connect` gateway is
+  chosen (region preference + round-robin); with a selection, exactly one profile is
+  returned from the selected usable gateways (`embedded` if that is what was selected).
+- The response carries `"selection": true` so a client can tell that the server honoured
+  the selection-capable API. A client that talks to an older server can detect the missing
+  marker and should not assume the selection was applied.
+
+The capability-aware gateway list is `GET /sessions/gateways` (Bearer Bastio access token,
+same authentication as `POST /sessions`). It returns only gateways the user's policy can
+reach, plus the embedded remainder:
+
+```json
+{
+  "selection": true,
+  "gateways": [
+    {"id": "<uuid>", "name": "dev-gw", "region": "ap", "status": "online",
+     "auto_connect": true, "destinations": ["10.29.0.0/16"],
+     "covered": ["10.29.0.0/16"]},
+    {"id": "", "name": "embedded", "region": "", "status": "online",
+     "auto_connect": false, "destinations": [], "covered": ["10.77.0.0/16"]}
+  ]
+}
+```
+
+`covered` is the part of the user's policy the gateway would carry (the intersection
+between the policy destinations and the gateway's declared destinations; for `embedded`,
+the remainder no remote gateway declares). Gateways with no intersection are not listed,
+so their names are not leaked to users who cannot use them.
+
+`auto_connect` is set only by an admin:
+
+- `PUT /admin/gateways/{id}` with `{"auto_connect": true|false}` (admin JWT; audit event
+  `gateway.auto_connect`). `GET /admin/gateways` returns the field, and the admin UI has an
+  "Auto connect" toggle per gateway.
+- `POST /gateway/register` and identity-token re-registration never set or overwrite the
+  flag, and neither does a bootstrap rebind. The migration (`0011`) adds it with
+  `NOT NULL DEFAULT false`.
+
+CLI: `bastio gateways [--json]` prints `NAME REGION STATUS AUTO COVERS`; `bastio connect
+--gateway dev-gw` (repeatable or comma-separated, `embedded` is accepted) sends the
+selection. When `connect` finds an existing session (including a `--dry-run` state) it
+tears that session down first (data plane → server peers → local state) and continues only
+if the teardown succeeded; the server-side `409 session_already_connected` is unchanged.
+
 
 ## Registering a gateway
 
@@ -85,13 +154,15 @@ agent pulls only its own commands. On disconnect/revoke/reaper/logout, the contr
 plane releases **all** leases and enqueues `peer_remove`/`firewall_remove` to **every**
 gateway that has a peer. Never clean up one peer and leave the remaining peers behind.
 
-### Embedded fallback, full tunnel and network constraints
+### Embedded remainder, full tunnel and network constraints
 
 - Destinations nobody declares: if the rule still contains `10.77.0.0/16` and no gateway
   claims that CIDR, the client gets an additional profile `gateway_id: ""`,
   `gateway_name: "embedded"`, with the server's endpoint/subnet (`10.42.0.0/24`) and
-  `allowed_ips: ["10.77.0.0/16"]`. If every gateway is offline/past
-  `last_seen`, all destinations fall back to embedded, as when there are no external gateways.
+  `allowed_ips: ["10.77.0.0/16"]`. Destinations declared by a remote gateway that is
+  offline or not selected are **not** moved to embedded: they are dropped from the
+  session (drop, never fall back). Only destinations no remote gateway declares at all
+  are embedded-eligible.
 - Full tunnel: a rule with `full_tunnel: true` returns only **one** profile
   (with a default route `0.0.0.0/0` + `::/0` and a host route to the endpoint); no
   extra profile is created per gateway. The bastiogw agent must be upgraded before enabling
@@ -195,8 +266,11 @@ The agent **does not ack a command that failed to apply** and does not advance `
 - `POST /gateway/commands/ack`
 - `POST /gateway/commands/nack` (`{ids, reason, attempts?}`, optional `attempts` 1..1000): dead-letters commands the agent gave up on
 - `POST /admin/gateways/{id}/rebind` (admin JWT): allows re-registration with the bootstrap token for 10 minutes
-- `GET /admin/gateways` (admin JWT): lists gateways, region, status, last_seen and `destinations` (the declared CIDRs; the UI shows them in the "Destination CIDRs" column)
-- `POST /sessions` (Bearer access token): returns the flat fields of profile 0 plus `profiles: [{index, gateway_id, gateway_name, interface, server_public_key, endpoint, assigned_ip, assigned_ipv6, allowed_ips, dns, mtu}]`; `gateway_id: ""` / `gateway_name: "embedded"` is the embedded gateway
+- `PUT /admin/gateways/{id}` (admin JWT): `{"auto_connect": true|false}`; audit event `gateway.auto_connect`
+- `GET /admin/gateways` (admin JWT): lists gateways, region, status, last_seen, `destinations` (the declared CIDRs; the UI shows them in the "Destination CIDRs" column) and `auto_connect`
+- `GET /sessions/gateways` (Bearer access token): the selection-aware list of gateways the user's policy can reach + the embedded remainder and `"selection": true` (see above)
+- `POST /sessions` (Bearer access token; optional `gateways: ["gw-a", "embedded"]`): returns the flat fields of profile 0 plus `profiles: [{index, gateway_id, gateway_name, interface, server_public_key, endpoint, assigned_ip, assigned_ipv6, allowed_ips, dns, mtu}]` and `"selection": true`; `gateway_id: ""` / `gateway_name: "embedded"` is the embedded gateway. Errors: `400 unknown_gateway`, `403 gateway_not_allowed`, `409 no_auto_gateway`
+- `DELETE /sessions/current` with `{"keep_session": true}` removes the caller's peers/leases but keeps its token valid; the CLI uses this internally when `connect` replaces an existing tunnel. A normal DELETE still revokes the session.
 - `DELETE /admin/gateways/{id}` (admin JWT): rejected (`409 gateway_has_peers`) if the gateway still has peers. Migration `0004` uses `ON DELETE SET NULL` for `peers.gateway_id`, so deleting while peers exist would lose the remote gateway's identity with no command to clean up the peers; disconnect/revoke the sessions first.
 
 ## Testing
@@ -207,8 +281,9 @@ BASTIO_GW_DRY_RUN=1 BASTIO_GW_DESTINATIONS=10.29.0.0/16 ... ./bin/bastiogw
 # no root/kernel WG needed, still registers + receives real commands
 ```
 
-`e2e/gateway.sh` verifies registering multiple gateways with disjoint CIDRs, the number of
-profiles/endpoints/AllowedIPs on `POST /sessions`, the embedded fallback for CIDRs
-that are not declared, full tunnel with one profile, and peer/lease cleanup on every gateway.
+`e2e/gateway.sh` verifies registering gateways with disjoint CIDRs and mixed `auto_connect`,
+explicit and automatic selection, the no-auto error, the exact profile/AllowedIPs set per
+selection, destination drops (never embedded fallback), one-profile full tunnel, peer/lease
+cleanup on every selected gateway, and the CLI `connect --gateway` replacement path.
 
 See `docs/ha.md` for running multiple control plane replicas sharing PostgreSQL/Redis.
