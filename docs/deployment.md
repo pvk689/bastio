@@ -49,7 +49,7 @@ UI, and verifying everything before going live. It complements
 
 | Component | Requirement |
 | --- | --- |
-| Build | Go 1.26+, Docker + Compose v2. Node is only needed when editing the UI (`make build-ui`); `web/admin/dist` is committed. |
+| Build | Go 1.27+, Docker + Compose v2. Node is only needed when editing the UI (`make build-ui`); `web/admin/dist` is committed. |
 | PostgreSQL | 16+ (migrations run automatically, with an advisory lock). Use managed/multi-AZ in production. |
 | Redis | 7+; device codes, token index, IP leases and rate limits. Enable persistence. |
 | IdP | OIDC supporting the **Device Authorization Grant (RFC 8628)** and returning `groups` + posture claims via userinfo. |
