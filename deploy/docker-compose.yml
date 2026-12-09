@@ -1,5 +1,17 @@
 # Dev services only: every port is bound to loopback (Redis has no auth and
-# Postgres/Keycloak use throwaway credentials). Never expose these publicly.
+# Postgres uses throwaway credentials). Never expose these publicly.
+#
+# Google is the only identity provider, and it is external: nothing here proxies
+# an IdP. The optional `trial` profile runs the mock IdP (cmd/fakeidp) from the
+# control-plane image for local experiments without a Google OAuth client:
+#
+#   docker compose -f deploy/docker-compose.yml --profile trial up -d
+#   BASTIO_DEV_MODE=1 BASTIO_OIDC_ISSUER=http://localhost:8089 \
+#     BASTIO_OIDC_CLIENT_ID=bastio BASTIO_OIDC_CLIENT_SECRET=fake-client-secret \
+#     BASTIO_ADMIN_EMAILS=alice@example.com go run ./cmd/bastiod
+#
+# The trial profile is never started by default (`make dev-up`). fakeidp refuses
+# to listen on a public host without BASTIO_FAKEIDP_APPROVE_SECRET.
 services:
   postgres:
     image: postgres:16-alpine
@@ -27,16 +39,23 @@ services:
       timeout: 3s
       retries: 10
 
-  keycloak:
-    image: quay.io/keycloak/keycloak:26.0
-    command: start-dev --import-realm
+  # Opt-in only: mock OIDC provider for local trials (alice/bob identities).
+  # Build the control-plane image locally; it contains /usr/local/bin/fakeidp.
+  fakeidp:
+    profiles: ["trial"]
+    build:
+      context: ..
+      dockerfile: deploy/Dockerfile.bastiod
+    entrypoint: ["/usr/local/bin/fakeidp"]
     environment:
-      KC_BOOTSTRAP_ADMIN_USERNAME: admin
-      KC_BOOTSTRAP_ADMIN_PASSWORD: admin
+      BASTIO_FAKEIDP_PUBLIC_URL: "${BASTIO_FAKEIDP_PUBLIC_URL:-http://localhost:8089}"
+      BASTIO_FAKEIDP_CLIENT_ID: "${BASTIO_FAKEIDP_CLIENT_ID:-bastio}"
+      BASTIO_FAKEIDP_CLIENT_SECRET: "${BASTIO_FAKEIDP_CLIENT_SECRET:-fake-client-secret}"
+      # Required as soon as BASTIO_FAKEIDP_PUBLIC_URL is a public host.
+      BASTIO_FAKEIDP_APPROVE_SECRET: "${BASTIO_FAKEIDP_APPROVE_SECRET:-}"
     ports:
-      - "127.0.0.1:8088:8080"
-    volumes:
-      - ./keycloak:/opt/keycloak/data/import:ro
+      - "127.0.0.1:8089:8089"
+    restart: unless-stopped
 
 volumes:
   pgdata:

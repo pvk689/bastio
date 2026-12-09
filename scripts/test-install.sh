@@ -80,8 +80,9 @@ BASTIO_INSTALL_DB_MODE=external
 BASTIO_INSTALL_REDIS_MODE=external
 BASTIO_DATABASE_URL=postgres://bastio:bastio@localhost:5432/bastio?sslmode=disable
 BASTIO_REDIS_ADDR=localhost:6379
-BASTIO_OIDC_ISSUER=https://idp.example.com/realms/bastio
-BASTIO_OIDC_CLIENT_ID=bastio-cli
+BASTIO_OIDC_CLIENT_ID=1234567890-abcdef.apps.googleusercontent.com
+BASTIO_OIDC_CLIENT_SECRET=google-client-secret-value
+BASTIO_ADMIN_EMAILS=admin@example.com
 BASTIO_ADMIN_JWT_SECRET=strong-admin-secret-value
 BASTIO_GATEWAY_BOOTSTRAP_TOKEN=bootstrap-secret-value"
 
@@ -107,6 +108,19 @@ if grep -q "$SECRET" "$TMP/out1"; then fail 'secret never printed'; else ok 'sec
 grep -q 'BASTIO_TLS_UPSTREAM=1' "$TMP/root/etc/bastio/bastiod.env" \
   && ok 'binary layout migrates with the same env (stub bastiod saw TLS upstream)' \
   || fail 'binary layout migrates with the same env'
+grep -q '^BASTIO_OIDC_ISSUER=https://accounts.google.com$' "$TMP/root/etc/bastio/bastiod.env" \
+  && ok 'binary layout writes the Google issuer' || fail 'binary layout writes the Google issuer'
+grep -q '^BASTIO_OIDC_CLIENT_SECRET=google-client-secret-value$' "$TMP/root/etc/bastio/bastiod.env" \
+  && ok 'binary layout writes the Google client secret' || fail 'binary layout writes the Google client secret'
+grep -q '^BASTIO_ADMIN_EMAILS=admin@example.com$' "$TMP/root/etc/bastio/bastiod.env" \
+  && ok 'binary layout writes the admin email allowlist' || fail 'binary layout writes the admin email allowlist'
+if grep -q 'BASTIO_ADMIN_GROUP' "$TMP/root/etc/bastio/bastiod.env"; then
+  fail 'binary layout has no admin group'
+else
+  ok 'binary layout has no admin group'
+fi
+grep -q 'Google OAuth redirect URI to register: https://bastio.example.com/auth/google/callback' "$TMP/out1" \
+  && ok 'binary layout prints the Google redirect URI' || fail 'binary layout prints the Google redirect URI'
 
 printf '\n=== re-install preserves secret and config ===\n'
 printf 'custom-value\n' > "$TMP/root/etc/bastio/config.yaml"
@@ -176,8 +190,10 @@ fi
 # Pinned Docker install bakes the tag (without the leading v) as the compose default.
 env BASTIO_INSTALL_ROOT="$TMP/root-pin" BASTIO_INSTALL_MODE=server BASTIO_INSTALL_LAYOUT=docker \
   BASTIO_VERSION=v0.1.0 BASTIO_SERVER_PUBLIC_URL=https://bastio.example.com BASTIO_INSTALL_TLS_MODE=proxy \
-  BASTIO_INSTALL_DB_PASSWORD=pin-db-pass-1234 BASTIO_OIDC_ISSUER=https://idp.example.com/realms/bastio \
-  BASTIO_OIDC_CLIENT_ID=bastio-cli BASTIO_ADMIN_JWT_SECRET=pinned-admin-secret-123456 \
+  BASTIO_INSTALL_DB_PASSWORD=pin-db-pass-1234 \
+  BASTIO_OIDC_CLIENT_ID=1234567890-abcdef.apps.googleusercontent.com \
+  BASTIO_OIDC_CLIENT_SECRET=google-client-secret-value BASTIO_ADMIN_EMAILS=admin@example.com \
+  BASTIO_ADMIN_JWT_SECRET=pinned-admin-secret-123456 \
   BASTIO_GATEWAY_BOOTSTRAP_TOKEN=pinned-bootstrap-token-123456 \
   sh "$REPO/scripts/install.sh" >"$TMP/out-pin" 2>&1 || { cat "$TMP/out-pin"; FAIL=$((FAIL + 1)); }
 grep -q 'bastiod:${BASTIO_VERSION:-0.1.0}' "$TMP/root-pin/opt/bastio-server/docker-compose.yml" \
@@ -201,7 +217,8 @@ env BASTIO_INSTALL_ROOT="$ROOT5" BASTIO_INSTALL_MODE=server BASTIO_INSTALL_LAYOU
   BASTIO_SERVER_PUBLIC_URL=https://bastio.example.com:8443 \
   BASTIO_INSTALL_TLS_MODE=self BASTIO_TLS_CERT="$TMP/tls.crt" BASTIO_TLS_KEY="$TMP/tls.key" \
   BASTIO_INSTALL_HTTPS_PORT=8443 BASTIO_INSTALL_DB_PASSWORD=test-db-pass \
-  BASTIO_OIDC_ISSUER=https://idp.example.com/realms/bastio BASTIO_OIDC_CLIENT_ID=bastio-cli \
+  BASTIO_OIDC_CLIENT_ID=1234567890-abcdef.apps.googleusercontent.com \
+  BASTIO_OIDC_CLIENT_SECRET=google-client-secret-value BASTIO_ADMIN_EMAILS=admin@example.com \
   BASTIO_ADMIN_JWT_SECRET=strong-admin-secret-value \
   BASTIO_GATEWAY_BOOTSTRAP_TOKEN=bootstrap-secret-value \
   sh "$REPO/scripts/install.sh" >"$TMP/out7" 2>&1 || { cat "$TMP/out7"; FAIL=$((FAIL + 1)); }
@@ -222,6 +239,33 @@ grep -q '"8443:443"' "$ROOT5/opt/bastio-server/docker-compose.yml" \
 grep -q 'listen 443 ssl' "$ROOT5/opt/bastio-server/nginx.conf" \
   && ok 'nginx listens 443 inside container' || fail 'nginx listens 443 inside container'
 grep -q 'BASTIO_TLS_UPSTREAM=1' "$ROOT5/opt/bastio-server/.env" && ok 'bastiod trusts upstream TLS' || fail 'bastiod trusts upstream TLS'
+grep -q '^BASTIO_OIDC_ISSUER=https://accounts.google.com$' "$ROOT5/opt/bastio-server/.env" \
+  && ok 'Google issuer written to .env' || fail 'Google issuer written to .env'
+grep -q '^BASTIO_OIDC_CLIENT_ID=1234567890-abcdef.apps.googleusercontent.com$' "$ROOT5/opt/bastio-server/.env" \
+  && ok 'Google client id written to .env' || fail 'Google client id written to .env'
+grep -q '^BASTIO_OIDC_CLIENT_SECRET=google-client-secret-value$' "$ROOT5/opt/bastio-server/.env" \
+  && ok 'Google client secret written to .env (0600)' || fail 'Google client secret written to .env (0600)'
+grep -q '^BASTIO_ADMIN_EMAILS=admin@example.com$' "$ROOT5/opt/bastio-server/.env" \
+  && ok 'admin email allowlist written to .env' || fail 'admin email allowlist written to .env'
+if grep -rq 'BASTIO_ADMIN_GROUP' "$ROOT5/opt/bastio-server/.env" "$ROOT5/opt/bastio-server/docker-compose.yml" "$ROOT5/opt/bastio-server/nginx.conf"; then
+  fail 'no admin group config remains'
+else
+  ok 'no admin group config remains'
+fi
+grep -q 'location /auth/' "$ROOT5/opt/bastio-server/nginx.conf" \
+  && ok 'nginx sends /auth/ to bastiod' || fail 'nginx sends /auth/ to bastiod'
+if grep -rqi 'keycloak' "$ROOT5/opt/bastio-server/docker-compose.yml" "$ROOT5/opt/bastio-server/nginx.conf" "$ROOT5/opt/bastio-server/.env"; then
+  fail 'no Keycloak in the generated stack'
+else
+  ok 'no Keycloak in the generated stack'
+fi
+grep -q 'Google OAuth redirect URI to register: https://bastio.example.com:8443/auth/google/callback' "$TMP/out7" \
+  && ok 'installer prints the Google redirect URI' || fail 'installer prints the Google redirect URI'
+if grep -q 'fakeidp' "$ROOT5/opt/bastio-server/docker-compose.yml" "$ROOT5/opt/bastio-server/nginx.conf"; then
+  fail 'mock IdP is not part of a normal install'
+else
+  ok 'mock IdP is not part of a normal install'
+fi
 grep -q 'image: ghcr.io/pvk689/bastiod:${BASTIO_VERSION:-latest}' "$ROOT5/opt/bastio-server/docker-compose.yml" \
   && ok 'compose uses the latest release image by default' || fail 'compose uses the latest release image by default'
 if grep -q 'build:' "$ROOT5/opt/bastio-server/docker-compose.yml"; then fail 'compose has no build section'; else ok 'compose has no build section'; fi
@@ -271,11 +315,12 @@ if command -v script >/dev/null 2>&1 && command -v timeout >/dev/null 2>&1; then
       script -qec "BASTIO_INSTALL_NO_TTY=0 BASTIO_INSTALL_ROOT=$ROOT8 BASTIO_INSTALL_MODE=server \
 BASTIO_INSTALL_LAYOUT=docker \
 BASTIO_SERVER_PUBLIC_URL=https://bastio.example.com BASTIO_INSTALL_TLS_MODE=proxy \
-BASTIO_INSTALL_DB_PASSWORD=db-pass-1234 BASTIO_OIDC_ISSUER=https://idp.example.com/realms/bastio \
-BASTIO_OIDC_CLIENT_ID=bastio-cli BASTIO_ADMIN_JWT_SECRET=admin-secret-123456 \
+BASTIO_INSTALL_DB_PASSWORD=db-pass-1234 BASTIO_OIDC_CLIENT_ID=1234567890-abcdef.apps.googleusercontent.com \
+BASTIO_OIDC_CLIENT_SECRET=google-client-secret-value BASTIO_ADMIN_EMAILS=admin@example.com \
+BASTIO_ADMIN_JWT_SECRET=admin-secret-123456 \
 BASTIO_GATEWAY_BOOTSTRAP_TOKEN=boot-secret-123456 sh $REPO/scripts/install.sh" /dev/null \
       >"$TMP/out10" 2>&1 \
-    && grep -q 'BASTIO_ADMIN_GROUP=bastio-admins' "$ROOT8/opt/bastio-server/.env" \
+    && grep -q 'BASTIO_ADMIN_EMAILS=admin@example.com' "$ROOT8/opt/bastio-server/.env" \
     && ok 'interactive prompts read from /dev/tty' \
     || { tail -5 "$TMP/out10"; fail 'interactive prompts read from /dev/tty'; }
 else
@@ -287,15 +332,18 @@ printf '\n=== re-run keeps DB password / OIDC secret ===\n'
 ROOT9="$TMP/root9"
 DOCKER_BASE="BASTIO_INSTALL_ROOT=$ROOT9 BASTIO_INSTALL_MODE=server BASTIO_INSTALL_LAYOUT=docker
 BASTIO_SERVER_PUBLIC_URL=https://bastio.example.com BASTIO_INSTALL_TLS_MODE=proxy
-BASTIO_OIDC_ISSUER=https://idp.example.com/realms/bastio BASTIO_OIDC_CLIENT_ID=bastio-cli
+BASTIO_OIDC_CLIENT_ID=1234567890-abcdef.apps.googleusercontent.com
+BASTIO_OIDC_CLIENT_SECRET=google-client-secret-value
+BASTIO_ADMIN_EMAILS=admin@example.com
 BASTIO_ADMIN_JWT_SECRET=strong-admin-secret-value BASTIO_GATEWAY_BOOTSTRAP_TOKEN=bootstrap-secret-value"
 # first run: generated DB password, OIDC secret supplied; BASTIO_DEV_MODE inherited through sudo -E
 env $DOCKER_BASE BASTIO_OIDC_CLIENT_SECRET=oidc-secret-one BASTIO_DEV_MODE=1 \
   sh "$REPO/scripts/install.sh" >"$TMP/out11" 2>&1 || { cat "$TMP/out11"; FAIL=$((FAIL + 1)); }
 DSN1=$(sed -n 's/^BASTIO_DATABASE_URL=//p' "$ROOT9/opt/bastio-server/.env")
 PGPW1=$(sed -n 's/^ *POSTGRES_PASSWORD: //p' "$ROOT9/opt/bastio-server/docker-compose.yml")
-# second run: nothing supplied, a different DB password is offered
-env $DOCKER_BASE BASTIO_INSTALL_DB_PASSWORD=totally-different-pass \
+# second run: no OIDC secret supplied (empty = keep the stored one), a different
+# DB password is offered
+env $DOCKER_BASE BASTIO_OIDC_CLIENT_SECRET= BASTIO_INSTALL_DB_PASSWORD=totally-different-pass \
   sh "$REPO/scripts/install.sh" >"$TMP/out12" 2>&1 || { cat "$TMP/out12"; FAIL=$((FAIL + 1)); }
 DSN2=$(sed -n 's/^BASTIO_DATABASE_URL=//p' "$ROOT9/opt/bastio-server/.env")
 PGPW2=$(sed -n 's/^ *POSTGRES_PASSWORD: //p' "$ROOT9/opt/bastio-server/docker-compose.yml")
@@ -331,6 +379,48 @@ env $DOCKER_BASE BASTIO_INSTALL_ROOT="$TMP/root10" BASTIO_INSTALL_ALLOW_DEV=1 \
   sh "$REPO/scripts/install.sh" --dev >"$TMP/out15" 2>&1 || { cat "$TMP/out15"; FAIL=$((FAIL + 1)); }
 grep -q '^BASTIO_DEV_MODE=1$' "$TMP/root10/opt/bastio-server/.env" \
   && ok 'explicit --dev + ALLOW_DEV writes BASTIO_DEV_MODE=1' || fail 'explicit --dev + ALLOW_DEV writes BASTIO_DEV_MODE=1'
+
+printf '\n=== trial mode runs the mock IdP (opt-in) ===\n'
+ROOT_TRIAL="$TMP/root-trial"
+env BASTIO_INSTALL_ROOT="$ROOT_TRIAL" BASTIO_INSTALL_MODE=server BASTIO_INSTALL_LAYOUT=docker \
+  BASTIO_SERVER_PUBLIC_URL=https://trial.example.com BASTIO_INSTALL_TLS_MODE=proxy \
+  BASTIO_INSTALL_DB_PASSWORD=trial-db-pass-1234 \
+  BASTIO_ADMIN_JWT_SECRET=strong-admin-secret-value \
+  BASTIO_GATEWAY_BOOTSTRAP_TOKEN=bootstrap-secret-value \
+  sh "$REPO/scripts/install.sh" --trial >"$TMP/out-trial" 2>&1 \
+  || { cat "$TMP/out-trial"; FAIL=$((FAIL + 1)); }
+grep -q '^BASTIO_OIDC_ISSUER=https://trial.example.com/fakeidp$' "$ROOT_TRIAL/opt/bastio-server/.env" \
+  && ok 'trial issuer is the public mock IdP path' || fail 'trial issuer is the public mock IdP path'
+grep -q '^BASTIO_OIDC_CLIENT_ID=bastio$' "$ROOT_TRIAL/opt/bastio-server/.env" \
+  && ok 'trial uses the fake client id' || fail 'trial uses the fake client id'
+grep -q '^BASTIO_ADMIN_EMAILS=alice@example.com$' "$ROOT_TRIAL/opt/bastio-server/.env" \
+  && ok 'trial admin is alice' || fail 'trial admin is alice'
+grep -q 'fakeidp:' "$ROOT_TRIAL/opt/bastio-server/docker-compose.yml" \
+  && ok 'trial compose runs the fakeidp service' || fail 'trial compose runs the fakeidp service'
+grep -q 'entrypoint: \["/usr/local/bin/fakeidp"\]' "$ROOT_TRIAL/opt/bastio-server/docker-compose.yml" \
+  && ok 'trial runs fakeidp from the control-plane image' || fail 'trial runs fakeidp from the control-plane image'
+grep -q 'BASTIO_FAKEIDP_APPROVE_SECRET: "' "$ROOT_TRIAL/opt/bastio-server/docker-compose.yml" \
+  && ok 'trial fakeidp requires the approve secret' || fail 'trial fakeidp requires the approve secret'
+grep -q 'location /fakeidp/' "$ROOT_TRIAL/opt/bastio-server/nginx.conf" \
+  && ok 'trial nginx proxies /fakeidp/ to fakeidp' || fail 'trial nginx proxies /fakeidp/ to fakeidp'
+[ -s "$ROOT_TRIAL/opt/bastio-server/fakeidp-approve.token" ] \
+  && [ "$(stat -c '%a' "$ROOT_TRIAL/opt/bastio-server/fakeidp-approve.token")" = 600 ] \
+  && ok 'trial approve secret file is 0600' || fail 'trial approve secret file is 0600'
+TRIAL_APPROVE=$(head -n 1 "$ROOT_TRIAL/opt/bastio-server/fakeidp-approve.token")
+if [ -n "$TRIAL_APPROVE" ] && ! grep -q "$TRIAL_APPROVE" "$TMP/out-trial"; then
+  ok 'trial approve secret is never printed'
+else
+  fail 'trial approve secret is never printed'
+fi
+grep -q 'TRIAL mock IdP' "$TMP/out-trial" && ok 'trial install warns it is a PoC' || fail 'trial install warns it is a PoC'
+if env BASTIO_INSTALL_ROOT="$TMP/root-trial-binary" BASTIO_INSTALL_MODE=server BASTIO_INSTALL_LAYOUT=binary \
+  BASTIO_INSTALL_BIN_DIR="$TMP/bin" BASTIO_SERVER_PUBLIC_URL=https://trial.example.com \
+  BASTIO_ADMIN_JWT_SECRET=strong-admin-secret-value \
+  sh "$REPO/scripts/install.sh" --trial >"$TMP/out-trial-binary" 2>&1; then
+  fail '--trial needs the Docker layout'
+else
+  grep -q 'Docker layout' "$TMP/out-trial-binary" && ok '--trial needs the Docker layout' || fail '--trial needs the Docker layout'
+fi
 
 printf '\n=== weak admin secrets and bad flags ===\n'
 for weak in dev-admin-jwt-secret-shared-across-dev-replicas DEV-ADMIN-JWT-SECRET short; do
@@ -393,6 +483,24 @@ grep -q 'BASTIO_HA_BIND:-127.0.0.1' "$REPO/deploy/docker-compose.ha.yml" \
   && ok 'HA compose publishes nginx on 127.0.0.1 by default' || fail 'HA compose publishes nginx on 127.0.0.1 by default'
 grep -q 'wg0.key' "$REPO/.dockerignore" && grep -q '\*.key' "$REPO/.dockerignore" \
   && ok '.dockerignore excludes keys' || fail '.dockerignore excludes keys'
+if grep -rqi 'keycloak' "$REPO/deploy/docker-compose.yml" "$REPO/deploy/docker-compose.ha.yml" "$REPO/deploy/ha-nginx.conf"; then
+  fail 'deploy files no longer mention Keycloak'
+else
+  ok 'deploy files no longer mention Keycloak'
+fi
+grep -q 'profiles: \["trial"\]' "$REPO/deploy/docker-compose.yml" \
+  && ok 'dev compose keeps fakeidp behind the trial profile' || fail 'dev compose keeps fakeidp behind the trial profile'
+if grep -q 'BASTIO_ADMIN_GROUP' "$REPO/deploy/docker-compose.ha.yml"; then
+  fail 'HA compose has no admin group'
+else
+  ok 'HA compose has no admin group'
+fi
+grep -q 'BASTIO_ADMIN_EMAILS' "$REPO/deploy/docker-compose.ha.yml" \
+  && ok 'HA compose configures the admin email allowlist' || fail 'HA compose configures the admin email allowlist'
+grep -q 'location /auth/' "$REPO/deploy/ha-nginx.conf" \
+  && ok 'HA nginx forwards /auth/ to bastiod' || fail 'HA nginx forwards /auth/ to bastiod'
+grep -q 'BASTIO_OIDC_CLIENT_SECRET:?' "$REPO/deploy/docker-compose.ha.yml" \
+  && ok 'HA compose requires the Google client secret' || fail 'HA compose requires the Google client secret'
 
 printf '\nTOTAL: %s PASS, %s FAIL\n' "$PASS" "$FAIL"
 [ "$FAIL" -eq 0 ]

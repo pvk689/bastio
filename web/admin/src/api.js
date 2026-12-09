@@ -15,13 +15,6 @@ export class ApiError extends Error {
   }
 }
 
-export class DeviceFlowCancelled extends Error {
-  constructor() {
-    super('Device login cancelled')
-    this.name = 'DeviceFlowCancelled'
-  }
-}
-
 export function getToken() {
   try {
     return sessionStorage.getItem(TOKEN_KEY) || ''
@@ -46,6 +39,31 @@ export function setSession(token, identity) {
 export function clearSession() {
   sessionStorage.removeItem(TOKEN_KEY)
   sessionStorage.removeItem(IDENTITY_KEY)
+}
+
+// The Google callback redirects to /ui/?login_code=... The code is a bearer
+// credential and must not stay in the address bar (history, screenshots, shared
+// links), so it is read once and removed with history.replaceState: the page
+// itself does not reload and the rest of the URL (hash route) is kept.
+//
+// The result is memoised for this page load: React's StrictMode dev build calls
+// a state initializer twice, and the second call would otherwise find an empty
+// code after the first one stripped the URL.
+let loginCodeHandoff = null
+export function takeLoginCodeFromURL() {
+  if (loginCodeHandoff !== null) return loginCodeHandoff
+  loginCodeHandoff = ''
+  try {
+    const url = new URL(window.location.href)
+    const code = url.searchParams.get('login_code') || ''
+    if (!code) return loginCodeHandoff
+    url.searchParams.delete('login_code')
+    window.history.replaceState({}, '', `${url.pathname}${url.search}${url.hash}`)
+    loginCodeHandoff = code
+  } catch {
+    loginCodeHandoff = ''
+  }
+  return loginCodeHandoff
 }
 
 function needsAdminJWT(path) {
@@ -100,74 +118,9 @@ export const api = {
   post: (path, body, opts) => request(path, { method: 'POST', body, ...opts }),
   put: (path, body, opts) => request(path, { method: 'PUT', body, ...opts }),
   del: (path, opts) => request(path, { method: 'DELETE', ...opts }),
-  login: (token) => request('/admin/login', { method: 'POST', body: { token }, auth: false }),
-}
-
-function sleep(ms, shouldCancel) {
-  return new Promise((resolve, reject) => {
-    const id = setTimeout(() => {
-      shouldCancel?.() ? reject(new DeviceFlowCancelled()) : resolve()
-    }, ms)
-    if (shouldCancel?.()) {
-      clearTimeout(id)
-      reject(new DeviceFlowCancelled())
-    }
-  })
-}
-
-/**
- * Runs the RFC 8628 device flow used by the CLI, then exchanges the Bastio
- * access token for an admin JWT via /admin/login. Progress is reported through
- * onState so the UI can show the user code before polling starts.
- */
-export async function startDeviceLogin({ onState = () => {}, shouldCancel = () => false } = {}) {
-  const dc = await request('/device/code', { method: 'POST', body: {}, auth: false })
-  if (shouldCancel()) throw new DeviceFlowCancelled()
-
-  onState({ phase: 'polling', device: dc })
-  // The control plane emits time.Duration as nanoseconds (e.g. 1000000000 for
-  // 1s), while older/other IdPs may report seconds. Normalise both to ms so a
-  // browser never waits ~31 years before its first /token poll.
-  const rawInterval = Number(dc.interval) || 5
-  const intervalMs = rawInterval > 1e6 ? rawInterval / 1e6 : rawInterval * 1000
-  let interval = Math.max(1000, intervalMs)
-  const deadline = Date.now() + (Number(dc.expires_in) || 600) * 1000
-
-  while (Date.now() < deadline) {
-    await sleep(interval, shouldCancel)
-    let tokens
-    try {
-      tokens = await request('/token', {
-        method: 'POST',
-        body: { grant_type: 'device_code', device_code: dc.device_code },
-        auth: false,
-      })
-    } catch (err) {
-      if (err instanceof ApiError) {
-        if (err.code === 'slow_down') {
-          interval += 5000
-          continue
-        }
-        if (err.code === 'authorization_pending') continue
-        if (err.code === 'expired_token') break
-      }
-      throw err
-    }
-
-    if (shouldCancel()) throw new DeviceFlowCancelled()
-    if (!tokens || !tokens.access_token) {
-      throw new ApiError(0, 'invalid_response', 'Token endpoint did not return an access token')
-    }
-    const identity = await api.login(tokens.access_token)
-    if (shouldCancel()) throw new DeviceFlowCancelled()
-    if (!identity || !identity.access_token) {
-      throw new ApiError(0, 'invalid_response', 'Login endpoint did not return an admin token')
-    }
-    setSession(identity.access_token, identity)
-    onState({ phase: 'success', identity })
-    return identity
-  }
-  throw new ApiError(0, 'expired_token', 'The device code expired. Start a new login.')
+  // Exchanges the one-time code of a `context=ui` Google login for a
+  // short-lived admin JWT. A code minted for the CLI is refused server-side.
+  login: (loginCode) => request('/admin/login', { method: 'POST', body: { login_code: loginCode }, auth: false }),
 }
 
 // ---- response normalization ------------------------------------------------

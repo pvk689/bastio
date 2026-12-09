@@ -139,3 +139,35 @@ func prefixAll(prefix string, names []string) []string {
 	}
 	return out
 }
+
+// The shipped bundle must implement the Google authorization-code handoff:
+// start at /auth/google/start?context=ui and redeem the ?login_code= callback
+// at /admin/login. The removed RFC 8628 device flow must not come back.
+func TestUILoginUsesGoogleAuthorizationCode(t *testing.T) {
+	var bundle strings.Builder
+	err := fs.WalkDir(adminui.FS(), "assets", func(name string, d fs.DirEntry, err error) error {
+		if err != nil || d.IsDir() || !strings.HasSuffix(name, ".js") {
+			return err
+		}
+		body, err := fs.ReadFile(adminui.FS(), name)
+		if err != nil {
+			return err
+		}
+		bundle.Write(body)
+		return nil
+	})
+	if err != nil {
+		t.Fatalf("read embedded assets: %v", err)
+	}
+	js := bundle.String()
+	for _, want := range []string{"/auth/google/start?context=ui", "login_code"} {
+		if !strings.Contains(js, want) {
+			t.Errorf("admin UI bundle lacks %q: the login page must use the Google flow", want)
+		}
+	}
+	for _, gone := range []string{"/device/code", "verification_uri", "user_code"} {
+		if strings.Contains(js, gone) {
+			t.Errorf("admin UI bundle still references %q: the device flow was removed", gone)
+		}
+	}
+}

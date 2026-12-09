@@ -19,11 +19,12 @@ redis:
 # {server.public_url}/auth/google/callback as an authorized redirect URI.
 # Personal Gmail accounts are allowed (there is no hd/Workspace restriction).
 oidc:
-  issuer: "https://accounts.google.com"
-  client_id: "1234567890-abcdef.apps.googleusercontent.com"
-  client_secret: "change-me"
-  # openid is mandatory: the ID token is the only identity source.
-  scopes: ["openid", "email", "profile"]
+  issuer: "https://accounts.google.com"          # BASTIO_OIDC_ISSUER
+  client_id: "1234567890-abcdef.apps.googleusercontent.com"  # BASTIO_OIDC_CLIENT_ID
+  client_secret: "change-me"                     # BASTIO_OIDC_CLIENT_SECRET (required)
+  # openid is mandatory: the ID token is the only identity source. email and
+  # profile fill the user's address/name; keep the list minimal.
+  scopes: ["openid", "email", "profile"]         # BASTIO_OIDC_SCOPES
 
 wireguard:
   interface: "wg0"
@@ -44,9 +45,9 @@ policy:
 # an empty allowlist. ttl is capped at 12h; every /admin request also re-checks
 # the user's current email, so removing someone from the list revokes their JWT.
 admin:
-  jwt_secret: "change-me"
-  emails: ["admin@example.com"]
-  ttl: 1h
+  jwt_secret: "change-me"            # BASTIO_ADMIN_JWT_SECRET
+  emails: ["admin@example.com"]      # BASTIO_ADMIN_EMAILS (Google addresses)
+  ttl: 1h                            # BASTIO_ADMIN_TTL (max 12h)
 
 # Rate limiting by client address behind a reverse proxy (BASTIO_TRUSTED_PROXIES,
 # comma separated CIDRs/IPs). Only when the TCP peer is listed is

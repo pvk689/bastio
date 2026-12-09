@@ -62,8 +62,14 @@ e2e_assert "admin UI sends a CSP with frame-ancestors none" e2e_contains "$UI_HE
 e2e_assert "admin UI sends X-Content-Type-Options nosniff" e2e_contains "$UI_HEADERS" 'nosniff'
 UI_MISSING=$(curl -s -o /dev/null -w '%{http_code}' "$BASTIO_API_URL/ui/assets/missing-e2e.js")
 e2e_assert "missing UI asset returns 404, not index.html" test "$UI_MISSING" = 404
-e2e_assert "login page only links http(s) verification URIs" \
-  grep -q "url.protocol === 'http:'" "$E2E_ROOT/web/admin/src/pages/Login.jsx"
+e2e_assert "admin UI starts the Google authorization-code flow" \
+  grep -q '/auth/google/start?context=ui' "$E2E_ROOT/web/admin/src/pages/Login.jsx"
+e2e_assert "admin UI redeems the one-time login_code" \
+  grep -q 'api.login(loginCode)' "$E2E_ROOT/web/admin/src/pages/Login.jsx"
+e2e_assert "admin UI strips login_code from the address bar" \
+  grep -q 'history.replaceState' "$E2E_ROOT/web/admin/src/api.js"
+e2e_assert "admin UI has no device flow left" \
+  test -z "$(grep -rl 'device/code' "$E2E_ROOT/web/admin/src" || true)"
 UNAUTH_CODE=$(curl -s -o "$E2E_BIN/admin-unauth.out" -w '%{http_code}' "$BASTIO_API_URL/admin/users")
 e2e_assert "admin API without Bearer returns 401" test "$UNAUTH_CODE" = 401
 BOB_CODE=$(e2e_login_code "$BASTIO_API_URL" bob ui)

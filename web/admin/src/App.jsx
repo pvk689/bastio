@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useState } from 'react'
-import { clearSession, getIdentity, getToken } from './api'
+import { clearSession, getIdentity, getToken, takeLoginCodeFromURL } from './api'
 import { Badge, Button, Icon, useToast } from './components'
 import Login from './pages/Login'
 import Users from './pages/Users'
@@ -37,6 +37,9 @@ export default function App() {
   const notify = useToast()
   const [token, setToken] = useState(() => getToken())
   const [identity, setIdentity] = useState(() => getIdentity())
+  // A `context=ui` Google login redirects to /ui/?login_code=...; read and
+  // strip it before the first render so the code never stays in the URL.
+  const [loginCode, setLoginCode] = useState(() => takeLoginCodeFromURL())
   const [route, setRoute] = useState(currentRoute)
   const [sidebarOpen, setSidebarOpen] = useState(false)
 
@@ -61,6 +64,7 @@ export default function App() {
   }, [notify])
 
   const onLogin = useCallback((result) => {
+    setLoginCode('')
     setToken(getToken())
     setIdentity(result)
     if (!window.location.hash || window.location.hash === '#/login') {
@@ -75,8 +79,10 @@ export default function App() {
     window.location.hash = '#/users'
   }, [])
 
-  if (!token) {
-    return <Login onLogin={onLogin} />
+  // An old token in this tab must not hide a fresh login code: the callback
+  // redirect wins and the Login page redeems the code.
+  if (!token || loginCode) {
+    return <Login loginCode={loginCode} onLogin={onLogin} />
   }
 
   const Page = PAGES[route] || Users

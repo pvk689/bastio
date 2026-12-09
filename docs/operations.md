@@ -6,7 +6,7 @@ the API, the client flow and administration.
 
 ## 1. Google OIDC (the only identity provider)
 
-Bastio is a **confidential OIDC web client** of Google; Keycloak, the device
+Bastio is a **confidential OIDC web client** of Google; the device
 authorization grant and IdP-sourced groups/posture were removed. In the Google
 Cloud console:
 
@@ -31,8 +31,10 @@ contain a `device_posture` block are rejected with `400 invalid_rule`; old rows
 keep evaluating against the legacy `users.device_posture` value so an upgrade
 does not lock anybody out.
 
-Deployment artifacts (compose, installer, admin UI) still describe Keycloak and
-are updated in phase 2; use the API/CLI flow below in the meantime.
+The compose files, the pipe-to-shell installer and the admin UI use the same
+Google flow. The only IdP container in the repo is the opt-in mock `fakeidp`
+(dev/E2E, `--trial`, or `deploy/docker-compose.yml --profile trial`); it is never
+started by a normal install.
 
 ## 2. Running the control plane
 
@@ -124,8 +126,9 @@ Admin login flow (the same Google OIDC flow as the Bastio client, with
    admin_forbidden`), so a code pasted into the terminal cannot become an admin
    credential.
 
-API and admin-UI changes for `login_code` ship in phase 2; the API already
-enforces the context split.
+The UI does this automatically: after the callback it reads `?login_code=`, posts
+it to `/admin/login` and strips the parameter with `history.replaceState`. The
+context split is enforced server-side, so a code minted for the CLI is refused.
 
 Example of calling the API directly from a script (assuming `LOGIN_CODE` is a
 `context=ui` login code obtained through the flow above):
@@ -195,7 +198,7 @@ The firewall enforces **per rule**, without merging: each allow rule is a grant 
 - `device_posture` is **not supported** (Google issues no posture claims): creating or updating a rule with a non-empty block → `400 invalid_rule` ("device posture is not supported without an IdP that issues it"). Legacy rows still evaluate against `users.device_posture`.
 - Changing members/name/deleting a group, disabling/enabling a user, a login, and every minute (time window) all re-apply the firewall of connected peers. Renaming/deleting a group referenced by a rule by name → `409 group_in_use` (fix the rule first). The admin API returns `warnings` when some peers could not be re-applied.
 
-Device posture was removed with Keycloak: the client-sent headers `X-Bastio-Managed`, `X-Bastio-Client-Version`, `X-Bastio-Device-OS` were already ignored and now there is no posture source at all. The admin API `POST /admin/rules` checks CIDR/port/time window/protocols/DNS and rejects posture before saving with `400 invalid_rule`; a broken rule therefore does not break the whole policy system. The `enabled` field is stored exactly as sent (not turned on automatically).
+Device posture was removed with the old IdP: the client-sent headers `X-Bastio-Managed`, `X-Bastio-Client-Version`, `X-Bastio-Device-OS` were already ignored and now there is no posture source at all. The admin API `POST /admin/rules` checks CIDR/port/time window/protocols/DNS and rejects posture before saving with `400 invalid_rule`; a broken rule therefore does not break the whole policy system. The `enabled` field is stored exactly as sent (not turned on automatically).
 
 A rule's `ports`/`protocols` are genuinely enforced in nftables (accept rules with `tcp dport`/`ip protocol`), not only part of the policy decision; remote gateways receive these two fields in the `firewall_apply` payload. A rule that specifies `ports` without a `protocol` is interpreted as both tcp and udp.
 
@@ -280,4 +283,4 @@ project's Postgres/Redis/ports; the script cleans up its workdir/processes itsel
 
 - The gateway data plane only supports the Linux kernel WireGuard + nftables; the macOS client uses `wireguard-go`.
 - Realtime revocation pushed down to the client is only via the `/policy/stream` long-poll (30s); there is no instant WebSocket push yet. See [gateways.md](gateways.md) and [ha.md](ha.md) for the multi-gateway/region and control plane HA.
-- Admin access uses a Google login (`context=ui`) + a short-lived JWT; before production you still need mTLS/JWT secret management and appropriate UI hardening/TLS termination (see `docs/ha.md`). The admin UI still uses the old device-flow endpoints and is updated in phase 2.
+- Admin access uses a Google login (`context=ui`) + a short-lived JWT; before production you still need JWT secret management and appropriate UI hardening/TLS termination (see `docs/ha.md`).

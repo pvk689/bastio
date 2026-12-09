@@ -433,7 +433,7 @@ func (s *Server) token(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusBadRequest, "invalid_request", err.Error())
 		return
 	}
-	// The device-code grant was removed with Keycloak. Refreshing is the only
+	// The device-code grant was removed with the old IdP. Refreshing is the only
 	// remaining grant; browser logins use /auth/login.
 	if req.GrantType != "refresh_token" {
 		writeErr(w, http.StatusBadRequest, "unsupported_grant_type", req.GrantType)

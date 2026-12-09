@@ -8,7 +8,7 @@ Bastio is a self-hosted VPN: a WireGuard data plane, a CLI client, Google authen
 - [`docs/architecture.md`](docs/architecture.md): architecture, data model, policy design.
 - [`docs/deployment.md`](docs/deployment.md): deployment from dev to production (IdP, config, control plane, gateway, client).
 - [`docs/operations.md`](docs/operations.md): trying it out, administration, API.
-- [`docs/device-flow.md`](docs/device-flow.md): Google login + connect sequence diagrams.
+- [`docs/auth.md`](docs/auth.md): Google login (CLI + admin UI) and connect sequence diagrams.
 - [`docs/gateways.md`](docs/gateways.md): multi-gateway/region and the gateway agent.
 - [`docs/ha.md`](docs/ha.md): HA control plane, reaper, compose.
 - [`docs/windows.md`](docs/windows.md): Windows client (experimental; so is macOS).
@@ -37,15 +37,17 @@ Create a Google OAuth client of type **Web application** with the redirect URI
 `http://localhost:8080/auth/google/callback` (or `{public_url}/auth/google/callback`),
 then set `BASTIO_OIDC_CLIENT_ID`/`BASTIO_OIDC_CLIENT_SECRET` and list the admin
 Google addresses in `BASTIO_ADMIN_EMAILS`. Open the admin UI at
-`http://localhost:8080/ui/` (or the `bastiod` origin); the admin UI part of the
-Google flow follows in phase 2. See [`docs/operations.md`](docs/operations.md) §1–5.
+`http://localhost:8080/ui/` (or the `bastiod` origin) and press **Sign in with
+Google**: the callback returns to `/ui/?login_code=…`, which the UI exchanges for
+a short-lived admin JWT. See [`docs/operations.md`](docs/operations.md) §1–5.
 
 Sign in from the CLI with `bastio login`: it opens the Google URL (or prints it with
 `--no-browser`), you paste the one-time code the server shows, and the token is stored
 in the OS keychain. `--code` / `BASTIO_LOGIN_CODE` makes it scriptable.
 
 Deploy to production with pipe-to-shell (the installer asks interactively and by default
-sets up full Docker: postgres + redis + 2 `bastiod` + nginx. It pulls the release images from GHCR,
+sets up full Docker: postgres + redis + 2 `bastiod` + nginx. It asks for the Google OAuth
+client id/secret and the admin email allowlist, pulls the release images from GHCR,
 verifies SHA-256 for downloaded artifacts, generates 0600 secrets and runs migrations; `--mode=gateway`
 adds an agent to an existing cluster; see [`docs/deployment.md`](docs/deployment.md) §4):
 
@@ -54,6 +56,8 @@ curl -fsSL https://github.com/pvk689/bastio/releases/latest/download/install.sh 
 # pin a release instead of latest: BASTIO_VERSION=v0.1.0 (use sudo -E to keep it)
 # client only (CLI into ~/.local/bin, no Docker, no root):
 curl -fsSL https://github.com/pvk689/bastio/releases/latest/download/install.sh | BASTIO_INSTALL_MODE=client BASTIO_API_URL=https://vpn.example.com sh
+# PoC without a Google client: --trial runs the mock IdP (never for real data)
+curl -fsSL https://github.com/pvk689/bastio/releases/latest/download/install.sh | sudo -E sh -s -- --trial
 ```
 
 Compose files use the same images (`ghcr.io/pvk689/bastiod:${BASTIO_VERSION:-latest}`). To build from the working tree, add `-f deploy/docker-compose.build.yml`.
@@ -69,9 +73,10 @@ export BASTIO_DATABASE_URL='postgres://bastio:bastio@localhost:5432/bastio?sslmo
 ```
 
 Production validation requires an https issuer, a non-empty OIDC client secret and at
-least one admin email. Deployment artifacts (`deploy/`, the installer, the admin UI)
-still target Keycloak and are updated in phase 2; the API/CLI flow above is already
-Google-only.
+least one admin email. Everything is Google-only: the compose files and the installer
+run no identity-provider container. The mock IdP (`cmd/fakeidp`) is opt-in
+(`deploy/docker-compose.yml --profile trial` or `install.sh --trial`) and refuses to
+serve a public host without `BASTIO_FAKEIDP_APPROVE_SECRET`.
 
 ## Layout
 

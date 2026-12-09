@@ -1,18 +1,26 @@
 # Multi-stage build for the stateless Bastio control plane (cmd/bastiod).
 # Build from the repository root:
 #   docker build -f deploy/Dockerfile.bastiod -t bastiod:local .
+#
+# The image also carries cmd/fakeidp, the mock OIDC provider. It is never started
+# by the default entrypoint: only the opt-in `trial` compose profile (and
+# `scripts/install.sh --trial`) runs it, so a PoC can be tested without a Google
+# OAuth client.
 FROM golang:1.27-alpine AS build
 WORKDIR /src
 COPY go.mod go.sum ./
 RUN go mod download
 COPY . .
-RUN CGO_ENABLED=0 GOOS=linux go build -trimpath -ldflags="-s -w" -o /out/bastiod ./cmd/bastiod
+RUN CGO_ENABLED=0 GOOS=linux go build -trimpath -ldflags="-s -w" -o /out/bastiod ./cmd/bastiod \
+    && CGO_ENABLED=0 GOOS=linux go build -trimpath -ldflags="-s -w" -o /out/fakeidp ./cmd/fakeidp
 
 FROM alpine:3.25
 RUN apk add --no-cache ca-certificates \
     && mkdir -p /data \
     && chown 65532:65532 /data
 COPY --from=build /out/bastiod /usr/local/bin/bastiod
+# Mock IdP for the opt-in trial profile only; never used by the default command.
+COPY --from=build /out/fakeidp /usr/local/bin/fakeidp
 WORKDIR /data
 USER 65532:65532
 EXPOSE 8080

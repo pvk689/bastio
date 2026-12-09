@@ -34,7 +34,9 @@ both replicas:
 | `BASTIO_REDIS_ADDR` | `redis:6379` | Shared Redis address (OIDC state, one-time login codes, token index, IP leases). |
 | `BASTIO_REDIS_DB` | `0` | Redis DB index; E2E uses `2` so it never collides with a dev control plane. |
 | `BASTIO_ADMIN_JWT_SECRET` | *(random secret)* | HS256 key for short-lived admin JWTs. Required: the compose file refuses to start until it is set, and all replicas must use the same value. |
-| `BASTIO_ADMIN_EMAILS` | `admin@example.com,ops@example.com` | Case-insensitive Google email allowlist allowed to mint an admin JWT. All replicas must share it. |
+| `BASTIO_ADMIN_EMAILS` | `admin@example.com,ops@example.com` | Case-insensitive Google email allowlist allowed to mint an admin JWT. Required by the compose file; all replicas must share it. |
+| `BASTIO_OIDC_CLIENT_ID` | `1234567890-abcdef.apps.googleusercontent.com` | Google OAuth **Web application** client id. Required by the compose file. |
+| `BASTIO_OIDC_CLIENT_SECRET` | *(Google client secret)* | Client secret for the same web client. Required by the compose file; there is no default. |
 | `BASTIO_ADMIN_TTL` | `1h` | Admin JWT lifetime. |
 | `BASTIO_SERVER_PUBLIC_URL` | `https://bastio.example.com` | Must be `https` (production validation). The compose file defaults to a placeholder; set the real URL. |
 | `BASTIO_EMBEDDED_DATAPLANE` | `0` | `0` (compose default) runs the replicas as a pure control plane: no WireGuard/nftables inside bastiod, tunnels live on `bastiogw` gateways, and production validation stays on. Destinations no gateway covers get `503 no_gateway`. |
@@ -45,16 +47,16 @@ both replicas:
 | `BASTIO_TRUSTED_PROXIES` | docker ranges (compose) | Proxies whose `X-Forwarded-For` is believed for per-IP rate limiting (right-most untrusted entry). nginx overwrites `X-Forwarded-For` with `$remote_addr`; without this variable every client behind nginx shares one bucket. Narrow it to the compose network subnet when known; behind another proxy/LB enable nginx `real_ip`. |
 | `BASTIO_TLS_UPSTREAM` | `1` (compose) | Set to `1` only when a trusted TLS-terminating proxy sits in front of each replica. Without it, a non-dev replica must have `BASTIO_TLS_CERT`/`BASTIO_TLS_KEY`. Rate-limit counters and IP leases already live in the shared Redis. |
 
-`BASTIO_OIDC_ISSUER` defaults to `https://accounts.google.com`; `BASTIO_OIDC_CLIENT_ID`,
-`BASTIO_OIDC_CLIENT_SECRET` and `BASTIO_ADMIN_EMAILS` must be provided (the compose
-placeholder values do not pass production validation). No IdP is started in this
-stack.
+`BASTIO_OIDC_ISSUER` defaults to `https://accounts.google.com`. The compose file
+refuses to start until `BASTIO_OIDC_CLIENT_ID`, `BASTIO_OIDC_CLIENT_SECRET` and
+`BASTIO_ADMIN_EMAILS` are set. Register `{BASTIO_SERVER_PUBLIC_URL}/auth/google/callback`
+in the Google client. No IdP container is started in this stack.
 
 ## Stateless replicas, shared PG/Redis
 
 Replicas keep no session or policy state in process memory:
 
-- Access/refresh token indexes, device-code state and IP leases live in Redis.
+- Access/refresh token indexes, OIDC login state/one-time codes and IP leases live in Redis.
 - Sessions (including `expires_at` / `revoked_at`), users, groups, rules and
   audit events live in PostgreSQL.
 - Policy streaming (`GET /policy/stream`) reads `sessions.policy_version` from

@@ -1,5 +1,6 @@
 # HA control-plane example: two stateless bastiod replicas behind nginx, backed
-# by shared PostgreSQL + Redis. No Keycloak service is required here.
+# by shared PostgreSQL + Redis. Google is the only identity provider and is
+# external; no IdP service runs in this stack.
 #
 # Required application env:
 #   BASTIO_POSTGRES_PASSWORD  Password of the bundled postgres service, also used in the
@@ -10,7 +11,11 @@
 #                         postgres, which still needs BASTIO_POSTGRES_PASSWORD)
 #   BASTIO_REDIS_ADDR    Redis host:port visible from inside the compose network
 #   BASTIO_ADMIN_JWT_SECRET  Secret for short-lived admin JWTs (OVERRIDE THE DEFAULT!)
-#   BASTIO_SERVER_PUBLIC_URL https URL clients use (production validation requires https)
+#   BASTIO_OIDC_CLIENT_ID    Google OAuth "Web application" client id
+#   BASTIO_OIDC_CLIENT_SECRET  ... and its client secret (required, no default)
+#   BASTIO_ADMIN_EMAILS  Comma-separated Google addresses allowed into /ui/ and /admin/*
+#   BASTIO_SERVER_PUBLIC_URL https URL clients use (production validation requires https);
+#                         register {this}/auth/google/callback in the Google client
 #   BASTIO_EMBEDDED_DATAPLANE 0 (default here) = control plane only, WireGuard runs on
 #                         bastiogw gateways; production validation stays ON.
 #   BASTIO_DEV_MODE          1 = local demo only: fake WireGuard + skips every
@@ -23,8 +28,8 @@
 # Copy this file's defaults into a .env file (next to this compose file, or in
 # the project root) and change BASTIO_ADMIN_JWT_SECRET before exposing the LB. The nginx port is published on 127.0.0.1 only
 # (BASTIO_HA_BIND to change it); terminate TLS in front of it.
-# All replicas must use the same secret; admin access comes from SSO device
-# login and an IdP-sourced group (BASTIO_ADMIN_GROUP, default bastio-admins).
+# All replicas must use the same secrets and the same admin email allowlist;
+# admin access is a Google login (`context=ui`) plus BASTIO_ADMIN_EMAILS.
 name: bastio-ha
 
 x-bastiod-env: &bastiod-env
@@ -34,7 +39,6 @@ x-bastiod-env: &bastiod-env
   BASTIO_DATABASE_URL: "${BASTIO_DATABASE_URL:-postgres://bastio:${BASTIO_POSTGRES_PASSWORD:?set BASTIO_POSTGRES_PASSWORD before starting the HA example}@postgres:5432/bastio?sslmode=disable}"
   BASTIO_REDIS_ADDR: "${BASTIO_REDIS_ADDR:-redis:6379}"
   BASTIO_ADMIN_JWT_SECRET: "${BASTIO_ADMIN_JWT_SECRET:?set BASTIO_ADMIN_JWT_SECRET before starting the HA example}"
-  BASTIO_ADMIN_GROUP: "${BASTIO_ADMIN_GROUP:-bastio-admins}"
   BASTIO_SERVER_PUBLIC_URL: "${BASTIO_SERVER_PUBLIC_URL:-https://bastio.example.com}"
   # TLS is terminated by the proxy in front of nginx; bastiod trusts that.
   BASTIO_TLS_UPSTREAM: "1"
@@ -45,10 +49,13 @@ x-bastiod-env: &bastiod-env
   BASTIO_EMBEDDED_DATAPLANE: "${BASTIO_EMBEDDED_DATAPLANE:-0}"
   BASTIO_DEV_MODE: "${BASTIO_DEV_MODE:-0}"
   BASTIO_WG_KEY_FILE: "/data/wg0.key"
-  # config.Validate requires an OIDC issuer and client ID. The placeholder is
-  # only enough to boot; device login needs a real IdP (set BASTIO_OIDC_ISSUER).
-  BASTIO_OIDC_ISSUER: "${BASTIO_OIDC_ISSUER:-https://idp.invalid/realms/bastio}"
-  BASTIO_OIDC_CLIENT_ID: "${BASTIO_OIDC_CLIENT_ID:-bastio-cli}"
+  # Google is the only IdP. The redirect URI is
+  # {BASTIO_SERVER_PUBLIC_URL}/auth/google/callback; create the client in the
+  # Google Cloud console (Web application). No IdP container runs here.
+  BASTIO_OIDC_ISSUER: "${BASTIO_OIDC_ISSUER:-https://accounts.google.com}"
+  BASTIO_OIDC_CLIENT_ID: "${BASTIO_OIDC_CLIENT_ID:?set BASTIO_OIDC_CLIENT_ID to the Google web client id}"
+  BASTIO_OIDC_CLIENT_SECRET: "${BASTIO_OIDC_CLIENT_SECRET:?set BASTIO_OIDC_CLIENT_SECRET to the Google web client secret}"
+  BASTIO_ADMIN_EMAILS: "${BASTIO_ADMIN_EMAILS:?set BASTIO_ADMIN_EMAILS to the operator Google addresses}"
 
 services:
   postgres:

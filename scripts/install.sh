@@ -3,10 +3,11 @@
 #
 #   curl -fsSL https://github.com/pvk689/bastio/releases/latest/download/install.sh | sudo -E sh
 #
-# Defaults to a full Docker deployment (postgres + redis + 2 bastiod + nginx).
+# Defaults to a full Docker deployment (postgres + redis + bastiod replicas + nginx).
 # --mode=gateway installs only the gateway agent into an existing cluster.
 # --mode=client installs the CLI binary (no Docker, no root).
 # --layout=binary keeps the previous systemd/bastiod installation.
+# --trial (Docker server only) runs the mock IdP for a PoC without Google.
 #
 # stdin is consumed by curl, so prompts are read from /dev/tty. For unattended
 # installs set the BASTIO_* variables (or BASTIO_INSTALL_NO_TTY=1 to fail rather than
@@ -41,6 +42,9 @@ DEV_MODE=0
 INHERITED_DEV="${BASTIO_DEV_MODE:-0}"
 ALLOW_DEV="${BASTIO_INSTALL_ALLOW_DEV:-0}"
 BIND_ADDR="${BASTIO_INSTALL_BIND:-}"
+# PoC/trial mode: run the mock OIDC provider shipped in the control-plane image
+# instead of Google. Docker server layout only, never for real data.
+TRIAL="${BASTIO_INSTALL_TRIAL:-0}"
 
 while [ $# -gt 0 ]; do
   case "$1" in
@@ -51,6 +55,7 @@ while [ $# -gt 0 ]; do
     --bin-dir=*)   BIN_DIR="${1#--bin-dir=}" ;;
     --root=*)      ROOT="${1#--root=}" ;;
     --dev)         DEV_MODE=1 ;;
+    --trial)       TRIAL=1 ;;
     --help|-h)
       cat <<'EOF'
 Bastio pipe-to-shell installer (Docker by default)
@@ -64,6 +69,14 @@ Layout (BASTIO_INSTALL_LAYOUT): docker (default) | binary (systemd, previous beh
 The Docker layout runs bastiod as a control plane only (BASTIO_EMBEDDED_DATAPLANE=0);
 WireGuard terminates on bastiogw gateways (--mode=gateway). The binary layout
 keeps the embedded data plane and needs external PostgreSQL/Redis.
+
+Identity is Google: the installer asks for an OAuth "Web application" client id
+and secret plus the admin email allowlist. Register
+{public URL}/auth/google/callback as the authorized redirect URI.
+
+--trial (or BASTIO_INSTALL_TRIAL=1, Docker server only) runs the mock IdP
+(cmd/fakeidp) from the control-plane image instead of Google. It is a PoC tool:
+never use it for real data. A public trial requires the generated approve secret.
 
 --dev (or BASTIO_INSTALL_DEV_MODE=1) enables bastiod dev mode: fake data plane and
 no production checks. It asks for confirmation; unattended runs also need
@@ -97,6 +110,14 @@ case "$LAYOUT" in
   docker|binary) ;;
   *) die "invalid layout '$LAYOUT' (docker or binary)" ;;
 esac
+case "$TRIAL" in
+  0|1) ;;
+  *) die "BASTIO_INSTALL_TRIAL must be 0 or 1" ;;
+esac
+if [ "$TRIAL" = 1 ]; then
+  [ "$MODE" = server ] || die "--trial only applies to --mode=server"
+  [ "$LAYOUT" = docker ] || die "--trial needs the Docker layout (the mock IdP ships in the control-plane image)"
+fi
 if [ "$MODE" = client ]; then LAYOUT=binary; fi
 
 syspath() {
@@ -164,7 +185,7 @@ prompt_for() {
 }
 
 prompt_secret() {
-  label=$1; current=$2; default=$3
+  label=$1; current=$2; default=$3; hint=${4:-Enter to generate}
   if [ -n "$current" ]; then ANSWER=$current; return; fi
   if [ "$TTY_FD" -eq 0 ]; then
     # Unattended installs accept the generated default (or an empty value for
@@ -172,7 +193,7 @@ prompt_secret() {
     ANSWER=$default
     return 0
   fi
-  printf '%s (hidden; Enter to generate): ' "$label" >&3
+  printf '%s (hidden; %s): ' "$label" "$hint" >&3
   if command -v stty >/dev/null 2>&1; then
     stty -echo <&3
     IFS= read -r ANSWER <&3 || ANSWER=""
@@ -294,6 +315,7 @@ case "$MODE:$LAYOUT" in
   server:binary)  EXISTING_ENV=$(syspath /etc/bastio/bastiod.env) ;;
 esac
 OLD_DB_URL=""; OLD_OIDC_SECRET=""; OLD_REDIS_PASSWORD=""
+OLD_OIDC_CLIENT=""; OLD_ADMIN_EMAILS=""; OLD_FAKEIDP_APPROVE=""; OLD_OIDC_ISSUER=""
 if [ -n "$EXISTING_ENV" ] && [ -f "$EXISTING_ENV" ]; then
   SECRET=$(env_get "$EXISTING_ENV" BASTIO_ADMIN_JWT_SECRET)
   BOOTSTRAP=$(env_get "$EXISTING_ENV" BASTIO_GATEWAY_BOOTSTRAP_TOKEN)
@@ -303,6 +325,14 @@ if [ -n "$EXISTING_ENV" ] && [ -f "$EXISTING_ENV" ]; then
   # secret, Redis password) are kept unless the caller passes a new value.
   OLD_DB_URL=$(env_get "$EXISTING_ENV" BASTIO_DATABASE_URL)
   OLD_OIDC_SECRET=$(env_get "$EXISTING_ENV" BASTIO_OIDC_CLIENT_SECRET)
+  OLD_OIDC_CLIENT=$(env_get "$EXISTING_ENV" BASTIO_OIDC_CLIENT_ID)
+  OLD_OIDC_ISSUER=$(env_get "$EXISTING_ENV" BASTIO_OIDC_ISSUER)
+  OLD_ADMIN_EMAILS=$(env_get "$EXISTING_ENV" BASTIO_ADMIN_EMAILS)
+  # The mock IdP approve secret lives next to the env file, not inside it: the
+  # control plane never needs it.
+  if [ -f "$(dirname "$EXISTING_ENV")/fakeidp-approve.token" ]; then
+    OLD_FAKEIDP_APPROVE=$(head -n 1 "$(dirname "$EXISTING_ENV")/fakeidp-approve.token")
+  fi
   OLD_REDIS_PASSWORD=$(env_get "$EXISTING_ENV" BASTIO_REDIS_PASSWORD)
   if [ "$(env_get "$EXISTING_ENV" BASTIO_DEV_MODE)" = 1 ] && [ "$DEV_MODE" != 1 ]; then
     log "previous install ran in dev mode; it is NOT preserved (re-run with --dev to keep it)"
@@ -315,6 +345,8 @@ if [ "$MODE" = server ]; then
   prompt_for 'Public HTTPS URL' "${BASTIO_SERVER_PUBLIC_URL:-}" ''
   PUBLIC_URL=$ANSWER
   case "$PUBLIC_URL" in https://*) ;; *) die "BASTIO_SERVER_PUBLIC_URL must be HTTPS" ;; esac
+  # Trailing slash would double in {public_url}/auth/google/callback.
+  PUBLIC_URL=${PUBLIC_URL%/}
   prompt_for 'TLS mode (proxy|self)' "${BASTIO_INSTALL_TLS_MODE:-proxy}" 'proxy'
   TLS_MODE=$ANSWER
   case "$TLS_MODE" in proxy|self) ;; *) die "TLS mode must be proxy or self" ;; esac
@@ -369,14 +401,31 @@ if [ "$MODE" = server ]; then
   else
     REDIS_ADDR='redis:6379'
   fi
-  prompt_for 'OIDC issuer URL' "${BASTIO_OIDC_ISSUER:-}" ''
-  OIDC_ISSUER=$ANSWER
-  prompt_for 'OIDC client ID' "${BASTIO_OIDC_CLIENT_ID:-}" 'bastio-cli'
-  OIDC_CLIENT=$ANSWER
-  prompt_secret 'OIDC client secret (Enter to leave empty)' "${BASTIO_OIDC_CLIENT_SECRET:-$OLD_OIDC_SECRET}" ''
-  OIDC_SECRET=$ANSWER
-  prompt_for 'Admin IdP group' "${BASTIO_ADMIN_GROUP:-}" 'bastio-admins'
-  ADMIN_GROUP=$ANSWER
+  # Google is the only identity provider: a confidential OIDC web client whose
+  # redirect URI is {public_url}/auth/google/callback. There is no IdP group and
+  # no device authorization endpoint any more; admins are the email allowlist.
+  TRIAL_APPROVE=""
+  if [ "$TRIAL" = 1 ]; then
+    OIDC_ISSUER="${PUBLIC_URL}/fakeidp"
+    OIDC_CLIENT="${BASTIO_OIDC_CLIENT_ID:-bastio}"
+    OIDC_SECRET="${BASTIO_OIDC_CLIENT_SECRET:-fake-client-secret}"
+    ADMIN_EMAILS="${BASTIO_ADMIN_EMAILS:-alice@example.com}"
+    TRIAL_APPROVE="${BASTIO_FAKEIDP_APPROVE_SECRET:-$OLD_FAKEIDP_APPROVE}"
+    [ -n "$TRIAL_APPROVE" ] || TRIAL_APPROVE=$(random_secret)
+    check_value BASTIO_FAKEIDP_APPROVE_SECRET "$TRIAL_APPROVE"
+    log "trial mode: the mock IdP will be served at $OIDC_ISSUER (never for real data)"
+  else
+    OIDC_ISSUER="${BASTIO_OIDC_ISSUER:-${OLD_OIDC_ISSUER:-https://accounts.google.com}}"
+    prompt_for 'Google OAuth client ID' "${BASTIO_OIDC_CLIENT_ID:-$OLD_OIDC_CLIENT}" ''
+    OIDC_CLIENT=$ANSWER
+    prompt_secret 'Google OAuth client secret' "${BASTIO_OIDC_CLIENT_SECRET:-$OLD_OIDC_SECRET}" '' 'required'
+    OIDC_SECRET=$ANSWER
+    prompt_for 'Admin Google emails (comma separated)' "${BASTIO_ADMIN_EMAILS:-$OLD_ADMIN_EMAILS}" ''
+    ADMIN_EMAILS=$ANSWER
+    [ -n "$OIDC_CLIENT" ] || die "a Google OAuth client ID is required: create an OAuth client of type Web application and set BASTIO_OIDC_CLIENT_ID"
+    [ -n "$OIDC_SECRET" ] || die "a Google OAuth client secret is required (BASTIO_OIDC_CLIENT_SECRET)"
+    [ -n "$ADMIN_EMAILS" ] || die "at least one admin Google address is required (BASTIO_ADMIN_EMAILS)"
+  fi
   prompt_secret 'Admin JWT secret' "${SECRET:-${BASTIO_ADMIN_JWT_SECRET:-}}" "$(random_secret)"
   SECRET=$ANSWER
   check_admin_secret "$SECRET"
@@ -434,7 +483,7 @@ if [ "$DEV_MODE" = 1 ]; then
   fi
 fi
 
-for pair in "PUBLIC_URL:${PUBLIC_URL:-}" "OIDC_ISSUER:${OIDC_ISSUER:-}" "ADMIN_GROUP:${ADMIN_GROUP:-}" \
+for pair in "PUBLIC_URL:${PUBLIC_URL:-}" "OIDC_CLIENT:${OIDC_CLIENT:-}" "ADMIN_EMAILS:${ADMIN_EMAILS:-}" \
             "SECRET:${SECRET:-}" "GW_CONTROL:${GW_CONTROL:-}" "GW_NAME:${GW_NAME:-}"; do
   key=${pair%%:*}; val=${pair#*:}
   [ -z "$val" ] || check_value "$key" "$val"
@@ -490,18 +539,24 @@ if [ "$MODE" = server ] && [ "$LAYOUT" = docker ]; then
   # hosts: bastiod still refuses an http issuer on a public name.
   case "$OIDC_ISSUER" in http://*) emit BASTIO_OIDC_ALLOW_INSECURE_ISSUER 1 ;; esac
   emit BASTIO_OIDC_CLIENT_ID "$OIDC_CLIENT"
-  [ -z "$OIDC_SECRET" ] || emit BASTIO_OIDC_CLIENT_SECRET "$OIDC_SECRET"
+  emit BASTIO_OIDC_CLIENT_SECRET "$OIDC_SECRET"
   emit BASTIO_WG_ENDPOINT "$WG_ENDPOINT"
   emit BASTIO_WG_SUBNET "$WG_SUBNET"
   emit BASTIO_WG_KEY_FILE '/data/wg0.key'
   emit BASTIO_ADMIN_JWT_SECRET "$SECRET"
-  emit BASTIO_ADMIN_GROUP "$ADMIN_GROUP"
+  emit BASTIO_ADMIN_EMAILS "$ADMIN_EMAILS"
   emit BASTIO_ADMIN_TTL "$ADMIN_TTL"
   emit BASTIO_GATEWAY_BOOTSTRAP_TOKEN "$BOOTSTRAP"
   install -m 0600 "$NEWENV" "$ENV_FILE"
   # Keep a copy of the bootstrap credential available to gateway hosts.
   printf '%s\n' "$BOOTSTRAP" > "$INSTALL_DIR/gateway-bootstrap.token"
   chmod 0600 "$INSTALL_DIR/gateway-bootstrap.token"
+  if [ "$TRIAL" = 1 ]; then
+    # Browser password for the mock IdP's /authorize page (basic auth; any
+    # username, this value as the password).
+    printf '%s\n' "$TRIAL_APPROVE" > "$INSTALL_DIR/fakeidp-approve.token"
+    chmod 0600 "$INSTALL_DIR/fakeidp-approve.token"
+  fi
 
   UPSTREAM="    server bastiod-1:8080 max_fails=2 fail_timeout=10s;"
   [ "$REPLICAS" != 2 ] || UPSTREAM="$UPSTREAM
@@ -522,6 +577,34 @@ if [ "$MODE" = server ] && [ "$LAYOUT" = docker ]; then
     # Real readiness: bastiod /readyz pings Postgres and Redis. A constant 200
     # here would report ready with every backend down.
     location = /readyz { proxy_pass http://bastiod/readyz; proxy_http_version 1.1; proxy_set_header Connection ""; proxy_next_upstream error timeout http_502 http_503 http_504; access_log off; }
+    # Google sign-in starts and ends on bastiod: the state/PKCE redirect and the
+    # authorization-code callback must never be cached or answered locally.
+    location /auth/ {
+        proxy_pass http://bastiod;
+        proxy_http_version 1.1;
+        proxy_set_header Host $host;
+        proxy_set_header X-Real-IP $remote_addr;
+        proxy_set_header X-Forwarded-For $remote_addr;
+        proxy_set_header X-Forwarded-Proto $scheme;
+        proxy_set_header Connection "";
+        proxy_read_timeout 30s;
+    }
+EOF
+    if [ "$TRIAL" = 1 ]; then
+      # The mock IdP is mounted under /fakeidp on the same domain, so its issuer
+      # is the public HTTPS URL and the browser can reach /authorize.
+      cat <<'EOF'
+    location /fakeidp/ {
+        proxy_pass http://fakeidp:8089/;
+        proxy_http_version 1.1;
+        proxy_set_header Host $host;
+        proxy_set_header X-Forwarded-Proto $scheme;
+        proxy_set_header Connection "";
+        proxy_read_timeout 30s;
+    }
+EOF
+    fi
+    cat <<'EOF'
     location / {
         proxy_pass http://bastiod;
         proxy_http_version 1.1;
@@ -555,6 +638,13 @@ EOF
       fi
       printf '    restart: unless-stopped\n'
     done
+    if [ "$TRIAL" = 1 ]; then
+      # Mock OIDC provider from the control-plane image, reachable only through
+      # nginx at /fakeidp/ (no published port). The browser signs in there with
+      # basic auth: any username, the approve secret as the password.
+      printf '  fakeidp:\n    image: %s/bastiod:${BASTIO_VERSION:-%s}\n    entrypoint: ["/usr/local/bin/fakeidp"]\n    environment:\n      BASTIO_FAKEIDP_PUBLIC_URL: "%s/fakeidp"\n      BASTIO_FAKEIDP_CLIENT_ID: "%s"\n      BASTIO_FAKEIDP_CLIENT_SECRET: "%s"\n      BASTIO_FAKEIDP_APPROVE_SECRET: "%s"\n    restart: unless-stopped\n' \
+        "$IMAGE_PREFIX" "${VERSION#v}" "$PUBLIC_URL" "$OIDC_CLIENT" "$OIDC_SECRET" "$TRIAL_APPROVE"
+    fi
     printf '  nginx:\n    image: nginx:1.27-alpine\n    ports:\n'
     if [ "$TLS_MODE" = self ]; then
       printf '      - "%s%s:443"\n    volumes:\n      - ./nginx.conf:/etc/nginx/conf.d/default.conf:ro\n      - ./certs:/etc/nginx/certs:ro\n' "${BIND_ADDR:+$BIND_ADDR:}" "$HTTPS_PORT"
@@ -565,6 +655,7 @@ EOF
     fi
     printf '    depends_on:\n'
     n=1; while [ "$n" -le "$REPLICAS" ]; do printf '      - bastiod-%s\n' "$n"; n=$((n + 1)); done
+    [ "$TRIAL" != 1 ] || printf '      - fakeidp\n'
     printf '    restart: unless-stopped\n'
     if [ "$DB_MODE" = embedded ] || [ "$REDIS_MODE" = embedded ]; then
       printf '\nvolumes:\n'
@@ -605,7 +696,13 @@ EOF
   fi
   log "full stack installed in $INSTALL_DIR; admin UI at $PUBLIC_URL/ui/"
   log "gateway bootstrap token: $INSTALL_DIR/gateway-bootstrap.token"
-  log "admin login needs an IdP-sourced group named '$ADMIN_GROUP'"
+  if [ "$TRIAL" = 1 ]; then
+    log "TRIAL mock IdP: $OIDC_ISSUER (sign in there with any username and the password in $INSTALL_DIR/fakeidp-approve.token)"
+    log "TRIAL identities: alice@example.com (admin), bob@example.com; never use this stack for real data"
+  else
+    log "Google OAuth redirect URI to register: $PUBLIC_URL/auth/google/callback"
+    log "admin console accounts (Google emails): $ADMIN_EMAILS"
+  fi
   exit 0
 fi
 
@@ -702,12 +799,12 @@ EOF
   # hosts: bastiod still refuses an http issuer on a public name.
   case "$OIDC_ISSUER" in http://*) emit BASTIO_OIDC_ALLOW_INSECURE_ISSUER 1 ;; esac
   emit BASTIO_OIDC_CLIENT_ID "$OIDC_CLIENT"
-  [ -z "$OIDC_SECRET" ] || emit BASTIO_OIDC_CLIENT_SECRET "$OIDC_SECRET"
+  emit BASTIO_OIDC_CLIENT_SECRET "$OIDC_SECRET"
   emit BASTIO_WG_ENDPOINT "$WG_ENDPOINT"
   emit BASTIO_WG_SUBNET "$WG_SUBNET"
   emit BASTIO_WG_KEY_FILE "$STATE_DIR/wg0.key"
   emit BASTIO_ADMIN_JWT_SECRET "$SECRET"
-  emit BASTIO_ADMIN_GROUP "$ADMIN_GROUP"
+  emit BASTIO_ADMIN_EMAILS "$ADMIN_EMAILS"
   emit BASTIO_ADMIN_TTL "$ADMIN_TTL"
   emit BASTIO_GATEWAY_BOOTSTRAP_TOKEN "$BOOTSTRAP"
   install -m 0600 "$NEWENV" "$ENV_FILE"
@@ -757,6 +854,8 @@ EOF
     log 'systemctl not found: start /usr/local/bin/bastiod manually'
   fi
   log "control plane installed; admin UI at $PUBLIC_URL/ui/"
+  log "Google OAuth redirect URI to register: $PUBLIC_URL/auth/google/callback"
+  log "admin console accounts (Google emails): $ADMIN_EMAILS"
   exit 0
 fi
 

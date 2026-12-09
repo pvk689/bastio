@@ -1,10 +1,10 @@
-# Google OIDC login & connect sequence
+# Authentication (Google OIDC) & connect flow
 
 Decisions already made: **Google is the only IdP**, a standard OIDC
 authorization-code flow with PKCE owned by the Bastio server, personal Gmail
-accounts allowed, Linux/macOS clients, split tunnel by default. Keycloak, the
-device authorization grant (RFC 8628) and IdP-sourced groups/device posture are
-gone. Deployment changes (compose, installer, admin UI) follow in phase 2.
+accounts allowed, Linux/macOS clients, split tunnel by default. The device
+authorization grant (RFC 8628), IdP-sourced groups and device posture are gone. The admin UI uses the same flow; deployment (compose, installer) is
+Google-only, with an opt-in mock IdP for trials.
 
 ## 1. `bastio login`: browser + one-time code (Firezone paste-back)
 
@@ -24,7 +24,7 @@ sequenceDiagram
 
     CLI->>B: open {public_url}/auth/google/start?context=cli
     B->>API: GET /auth/google/start?context=cli
-    API->>R: SET oidc:state:<state> {context, verifier, nonce} (TTL 10m)
+    API->>R: SET oidc:state:<hash> {context, verifier, nonce} (TTL 10m)
     API-->>B: 302 to Google authorization_endpoint<br/>(state, nonce, PKCE S256, scope, redirect_uri)
     B->>G: Google login + consent (account picker)
     G-->>B: 302 to {public_url}/auth/google/callback?code&state
@@ -52,12 +52,47 @@ Headless use: `bastio login --no-browser` only prints the URL, and
 (`echo XXXX-XXXX | bastio login --no-browser`). `--json` keeps stdout to one
 JSON object; the URL and prompt are written to stderr.
 
-The admin UI uses the same flow with `context=ui`: the callback redirects to
-`{public_url}/ui/?login_code=...`, and the UI exchanges the code at
-`POST /admin/login {"login_code": "..."}` for a short-lived admin JWT. A code
-is bound to the context it was minted for, so a CLI code cannot be replayed
-against the admin API. (The UI change ships in phase 2; the API already
-enforces this.)
+## 2. Admin console login (`/ui/`)
+
+The admin UI uses the same flow with `context=ui`; nothing about it is a second
+authentication path.
+
+```mermaid
+sequenceDiagram
+    autonumber
+    participant U as Operator browser (/ui/)
+    participant API as bastiod
+    participant G as Google
+
+    U->>API: GET /auth/google/start?context=ui
+    API-->>U: 302 to Google (state, PKCE, nonce)
+    U->>G: Google sign-in
+    G-->>U: 302 to {public_url}/auth/google/callback?code&state
+    U->>API: GET /auth/google/callback
+    API-->>U: 302 to {public_url}/ui/?login_code=XXXX-XXXX
+    U->>U: read the code, history.replaceState strips it from the URL
+    U->>API: POST /admin/login {"login_code": "..."}
+    API->>API: consume the code (context must be ui), check user active + email allowlist
+    API-->>U: {access_token: admin JWT, expires_in, user_id, email}
+    U->>API: Authorization: Bearer <admin JWT> on every /admin/*
+```
+
+- The **Sign in with Google** button navigates to
+  `{public_url}/auth/google/start?context=ui`; there is no polling loop and the
+  UI never sees a Google token.
+- On load the UI reads `?login_code=`, posts it to `/admin/login`, stores the
+  admin JWT in `sessionStorage` (this tab only) and removes the parameter with
+  `history.replaceState`, so the code does not linger in history or a shared
+  link.
+- `invalid_grant` = the code is unknown, expired or already used (one message on
+  purpose: the server does not reveal which). `admin_forbidden` = the Google
+  address is not in `BASTIO_ADMIN_EMAILS` (or the code came from the CLI).
+  `user_disabled` = the account is disabled.
+- The admin JWT is short-lived (`BASTIO_ADMIN_TTL`, default 1h, max 12h); there
+  is no admin refresh token, so the operator signs in again when it expires.
+  Every `/admin/*` request re-checks the account status and the **current** email
+  allowlist, so disabling an operator or removing an address revokes access
+  immediately.
 
 Login flow security:
 
@@ -71,8 +106,9 @@ Login flow security:
   issuer JWKS, issuer/audience/authorized-party checked, `exp`/`iat` with 2
   minutes of clock skew, and the nonce must match the state entry.
 - **One-time code**: 8 symbols from an unambiguous alphabet, stored as a hash,
-  5 minute TTL, consumed atomically. `--json`, keychain and 0600 file handling
-  are unchanged.
+  5 minute TTL, consumed atomically, and minted for a `context=cli|ui`.
+  `/admin/login` refuses any code that was not minted for `context=ui`, so a
+  code pasted into a terminal can never become an admin credential.
 - **User creation**: first login creates the user with no groups. Default deny
   means a new account cannot connect until an admin assigns a local group to a
   rule.
@@ -94,7 +130,7 @@ Login flow security:
 - No localhost listener is opened by the CLI: the paste-back pattern works over
   SSH, in containers and in the dataplane E2E network namespaces.
 
-## 2. `bastio connect`: issue a peer & apply policy
+## 3. `bastio connect`: issue a peer & apply policy
 
 ```mermaid
 sequenceDiagram

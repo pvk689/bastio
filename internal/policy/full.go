@@ -116,7 +116,7 @@ func ValidateRuleStrict(rule Rule) error {
 	if err := validateRule(rule); err != nil {
 		return err
 	}
-	// Device posture was dropped with the Keycloak migration: Google issues no
+	// Device posture was dropped with the Google migration: the IdP issues no
 	// posture claims, so a rule that gates on posture could never match and
 	// would silently deny traffic its author expected to allow. The evaluator
 	// still honours stored posture rules for users whose device_posture row

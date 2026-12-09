@@ -1,9 +1,5 @@
 // Small, dependency-free helpers shared by the admin pages.
 
-export function sleep(ms) {
-  return new Promise((resolve) => setTimeout(resolve, ms))
-}
-
 export function parseList(text) {
   if (!text || typeof text !== 'string') return []
   return text
@@ -62,17 +58,4 @@ export function errorMessage(err) {
   if (!err) return ''
   if (err.code && err.description) return `[${err.code}] ${err.description}`
   return err.description || err.message || String(err)
-}
-
-export function copyText(text) {
-  if (navigator.clipboard?.writeText) return navigator.clipboard.writeText(text)
-  const el = document.createElement('textarea')
-  el.value = text
-  el.style.position = 'fixed'
-  el.style.opacity = '0'
-  document.body.appendChild(el)
-  el.select()
-  document.execCommand('copy')
-  el.remove()
-  return Promise.resolve()
 }

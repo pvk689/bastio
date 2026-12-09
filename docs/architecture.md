@@ -15,7 +15,7 @@ Core principle: WireGuard only identifies peers by key and has no concept of a u
 
 ### Design assumptions
 - Self-hosted deployment; supports one or several gateways (see `gateways.md`).
-- Decided: **Google is the only IdP**; the control plane is a confidential OIDC web client (client id + secret in config, redirect URI `{public_url}/auth/google/callback`). Personal Gmail accounts are allowed. Keycloak, the RFC 8628 device flow, IdP-sourced groups and device posture were removed (see `device-flow.md`).
+- Decided: **Google is the only IdP**; the control plane is a confidential OIDC web client (client id + secret in config, redirect URI `{public_url}/auth/google/callback`). Personal Gmail accounts are allowed. The RFC 8628 device flow, IdP-sourced groups and device posture were removed (see `auth.md`).
 - Short sessions (8h), long refresh token (30 days, rotating), key rotated on every `connect`.
 - Decided: split tunnel by default; full tunnel for groups with high security requirements.
 - The Linux client is the verified path; macOS/Windows are experimental (see `windows.md`).

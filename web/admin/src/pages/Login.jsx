@@ -1,71 +1,71 @@
 import { useEffect, useRef, useState } from 'react'
-import { DeviceFlowCancelled, startDeviceLogin } from '../api'
+import { api, setSession } from '../api'
 import { Alert, Button, Icon, Spinner } from '../components'
-import { copyText, errorMessage } from '../utils'
+import { errorMessage } from '../utils'
 
-function remaining(expiresIn) {
-  const secs = Math.max(0, Number(expiresIn || 0))
-  return `${String(Math.floor(secs / 60)).padStart(2, '0')}:${String(secs % 60).padStart(2, '0')}`
+// The control plane starts the Google authorization-code flow (state, PKCE and
+// nonce live server-side). It is same-origin: the UI is served by bastiod.
+const GOOGLE_START = '/auth/google/start?context=ui'
+
+// The standard multicolor Google mark; kept inline so the UI has no external
+// assets and works behind the CSP (default-src 'self').
+function GoogleMark() {
+  return (
+    <svg width="18" height="18" viewBox="0 0 48 48" aria-hidden="true" focusable="false">
+      <path fill="#FFC107" d="M43.6 20.5H42V20H24v8h11.3C33.7 32.7 29.2 36 24 36c-6.6 0-12-5.4-12-12s5.4-12 12-12c3.1 0 5.9 1.2 8 3.1l5.7-5.7C34.5 6.1 29.5 4 24 4 12.9 4 4 12.9 4 24s8.9 20 20 20 20-8.9 20-20c0-1.3-.1-2.3-.4-3.5z" />
+      <path fill="#FF3D00" d="M6.3 14.7l6.6 4.8C14.7 15.1 19 12 24 12c3.1 0 5.9 1.2 8 3.1l5.7-5.7C34.5 6.1 29.5 4 24 4 16.3 4 9.7 8.3 6.3 14.7z" />
+      <path fill="#4CAF50" d="M24 44c5.2 0 9.9-2 13.4-5.2l-6.2-5.2C29.2 35.1 26.7 36 24 36c-5.2 0-9.6-3.3-11.3-7.9l-6.5 5C9.5 39.6 16.2 44 24 44z" />
+      <path fill="#1976D2" d="M43.6 20.5H42V20H24v8h11.3c-.8 2.2-2.2 4.2-4.1 5.6l6.2 5.2C36.9 39.2 44 34 44 24c0-1.3-.1-2.3-.4-3.5z" />
+    </svg>
+  )
 }
 
-// verification_uri comes from the server/IdP response; only http(s) targets may
-// become a link (a javascript: or data: URI would run in the admin origin).
-function safeVerificationUrl(raw) {
-  if (!raw) return ''
-  const value = String(raw)
-  try {
-    const url = new URL(value, window.location.origin)
-    return url.protocol === 'http:' || url.protocol === 'https:' ? url.href : ''
-  } catch {
-    return ''
+// Turns the API's error codes into copy an operator can act on. The server
+// deliberately returns the same `invalid_grant` for unknown, expired and
+// already-redeemed codes.
+function loginErrorMessage(err) {
+  switch (err?.code) {
+    case 'invalid_grant':
+      return 'This sign-in link is invalid, expired or was already used. Sign in with Google again.'
+    case 'admin_forbidden':
+      return 'This Google account is not an administrator. Ask the operator to add it to BASTIO_ADMIN_EMAILS.'
+    case 'user_disabled':
+      return 'This account is disabled. Ask an administrator to enable it, then sign in again.'
+    case 'network_error':
+      return 'Cannot reach the control plane. Check your connection and sign in again.'
+    default:
+      return errorMessage(err)
   }
 }
 
-export default function Login({ onLogin }) {
-  const [state, setState] = useState({ phase: 'idle' })
-  const [secondsLeft, setSecondsLeft] = useState(0)
-  const [copied, setCopied] = useState(false)
-  const cancelRef = useRef(false)
+export default function Login({ loginCode = '', onLogin }) {
+  const [state, setState] = useState({ phase: loginCode ? 'exchanging' : 'idle' })
+  const started = useRef(false)
 
-  useEffect(() => () => { cancelRef.current = true }, [])
-
+  // The Google callback lands on /ui/?login_code=...; redeeming it here keeps
+  // the flow to one tab. A React StrictMode double effect must not burn the
+  // one-time code twice, hence the ref guard (the first request owns the code).
   useEffect(() => {
-    if (state.phase !== 'polling') return undefined
-    const started = Date.now()
-    const total = (Number(state.device?.expires_in) || 600) * 1000
-    const tick = () => setSecondsLeft(Math.max(0, Math.ceil((total - (Date.now() - started)) / 1000)))
-    tick()
-    const id = setInterval(tick, 1000)
-    return () => clearInterval(id)
-  }, [state.phase, state.device])
-
-  const start = async () => {
-    cancelRef.current = false
-    setCopied(false)
-    setState({ phase: 'starting' })
-    try {
-      const identity = await startDeviceLogin({
-        shouldCancel: () => cancelRef.current,
-        onState: (next) => setState(next),
-      })
-      onLogin(identity)
-    } catch (err) {
-      if (err instanceof DeviceFlowCancelled) {
-        setState({ phase: 'idle' })
-        return
+    if (!loginCode || started.current) return
+    started.current = true
+    ;(async () => {
+      try {
+        const identity = await api.login(loginCode)
+        if (!identity?.access_token) {
+          throw new Error('The control plane did not return an admin token.')
+        }
+        setSession(identity.access_token, identity)
+        onLogin(identity)
+      } catch (err) {
+        setState({ phase: 'error', error: err })
       }
-      setState({ phase: 'error', error: err })
-    }
-  }
+    })()
+  }, [loginCode, onLogin])
 
-  const cancel = () => {
-    cancelRef.current = true
-    setState({ phase: 'idle' })
+  const start = () => {
+    setState({ phase: 'redirecting' })
+    window.location.assign(GOOGLE_START)
   }
-
-  const device = state.device || {}
-  const verifyUrl = safeVerificationUrl(device.verification_uri)
-  const polling = state.phase === 'polling' || state.phase === 'starting'
 
   return (
     <div className="login-page">
@@ -79,7 +79,9 @@ export default function Login({ onLogin }) {
             <li><Icon name="check" size={16} /> Live sessions and one-click revocation</li>
             <li><Icon name="check" size={16} /> Auditable changes to every setting</li>
           </ul>
-          <p className="login-hero-foot">Uses the same SSO device flow as the <code>bastio</code> CLI.</p>
+          <p className="login-hero-foot">
+            Google sign-in with a one-time code; the same flow backs <code>bastio login</code>.
+          </p>
         </div>
       </section>
 
@@ -87,73 +89,33 @@ export default function Login({ onLogin }) {
         <div className="login-card">
           <div className="login-card-head">
             <h2>Sign in</h2>
-            <p>Approve this device with your identity provider to continue.</p>
+            <p>Use a Google account listed in <code>BASTIO_ADMIN_EMAILS</code>.</p>
           </div>
 
           {state.phase === 'error' && (
             <Alert tone="error" title="Sign-in failed" onDismiss={() => setState({ phase: 'idle' })}>
-              {errorMessage(state.error)}
+              {loginErrorMessage(state.error)}
             </Alert>
           )}
 
-          {state.phase === 'idle' && !state.error && (
+          {state.phase === 'idle' && (
             <>
               <p className="login-copy">
-                You'll get a short code. Open the verification page, sign in with your
-                organization account, and enter the code.
+                You will be redirected to Google. After you approve the request this tab
+                continues on its own and the one-time code is removed from the address bar.
               </p>
-              <Button variant="primary" size="lg" icon="shield" className="w-full" onClick={start}>
-                Sign in with SSO
+              <Button variant="primary" size="lg" className="w-full login-google" onClick={start}>
+                <GoogleMark />
+                <span>Sign in with Google</span>
               </Button>
             </>
           )}
 
-          {state.phase === 'starting' && (
-            <div className="login-status"><Spinner label="Requesting device code" /><span>Requesting a device code…</span></div>
-          )}
-
-          {polling && device.device_code && (
-            <div className="device-flow">
-              <div className="device-step">
-                <span className="step-num">1</span>
-                <div>
-                  <strong>Open the verification page</strong>
-                  {verifyUrl ? (
-                    <a href={verifyUrl} target="_blank" rel="noopener noreferrer" className="verify-link">
-                      {verifyUrl} <Icon name="external" size={14} />
-                    </a>
-                  ) : (
-                    <span className="verify-link">Verification URL unavailable (unsupported scheme)</span>
-                  )}
-                </div>
-              </div>
-              <div className="device-step">
-                <span className="step-num">2</span>
-                <div className="step-code">
-                  <strong>Enter this code</strong>
-                  <div className="user-code">
-                    <code>{device.user_code || '••••-••••'}</code>
-                    <Button variant="ghost" size="sm" icon={copied ? 'check' : 'copy'}
-                      aria-label="Copy code"
-                      onClick={async () => {
-                        await copyText(device.user_code || '')
-                        setCopied(true)
-                        setTimeout(() => setCopied(false), 1800)
-                      }} />
-                  </div>
-                </div>
-              </div>
-              <div className="device-status">
-                {state.phase === 'polling' ? <Spinner label="Waiting for approval" /> : null}
-                <span>{state.phase === 'polling' ? 'Waiting for approval…' : 'Requesting a device code…'}</span>
-                {secondsLeft > 0 && <span className="countdown">{remaining(secondsLeft)}</span>}
-              </div>
-              <Button variant="secondary" onClick={cancel}>Cancel</Button>
+          {(state.phase === 'redirecting' || state.phase === 'exchanging') && (
+            <div className="login-status">
+              <Spinner label={state.phase === 'exchanging' ? 'Completing sign-in' : 'Opening Google'} />
+              <span>{state.phase === 'exchanging' ? 'Completing sign-in…' : 'Opening Google…'}</span>
             </div>
-          )}
-
-          {state.phase === 'success' && (
-            <div className="login-status"><Spinner label="Signing in" /><span>Signed in. Opening console…</span></div>
           )}
 
           {state.phase === 'error' && (

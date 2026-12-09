@@ -26,7 +26,6 @@ UI, and verifying everything before going live. It complements
     users, groups,          login state,       authorization code + PKCE,
     rules, sessions,        token index,       RS256 ID tokens, JWKS
     peers, leases,          IP leases,
-    peers, leases,          IP leases,
     gateway_commands,       rate limits
     audit_events
           │
@@ -43,9 +42,10 @@ UI, and verifying everything before going live. It complements
   them with `wgctrl` + nftables on the machine it runs on. Each session has one
   peer/lease per gateway serving that destination.
 - **Admin UI**: static assets embedded in `bastiod`, served at `/ui/` (not under
-  `/admin/*`, to avoid the rate limit). Sign in with Google (`context=ui`) and
-  exchange the one-time login code for a short-lived admin JWT (the UI handoff is
-  phase 2; the API side is ready).
+  `/admin/*`, to avoid the rate limit). **Sign in with Google** starts
+  `/auth/google/start?context=ui`; the callback redirects to
+  `/ui/?login_code=…`, the UI redeems the code at `/admin/login` for a
+  short-lived admin JWT and strips the parameter from the address bar.
 
 ## 2. Prerequisites
 
@@ -63,7 +63,7 @@ UI, and verifying everything before going live. It complements
 ## 3. Quick dev setup (not production)
 
 ```bash
-make dev-up                            # postgres + redis (the old compose still starts Keycloak; unused)
+make dev-up                            # postgres + redis (the mock IdP stays off: add --profile trial)
 cp config.example.yaml config.yaml     # optional
 make check                             # validate config, no DB needed
 make migrate                           # apply migrations (idempotent)
@@ -107,7 +107,8 @@ curl -fsSL https://github.com/pvk689/bastio/releases/latest/download/install.sh 
 Because stdin is already taken by `curl`, questions are read from `/dev/tty`, not stdin. Every
 value can be preset via `BASTIO_*` variables (use `sudo -E` to preserve them). Without
 a TTY, the installer uses safe defaults for values that have one and **requires**
-values that have none (public URL, IdP issuer, gateway name, and so on);
+values that have none (public URL, Google client id/secret, admin emails, gateway
+name, and so on);
 set `BASTIO_INSTALL_NO_TTY=1` to force non-interactive mode.
 
 ### 4.1 Artifacts
@@ -137,10 +138,12 @@ mirror laid out as `<base>/<version>/<file>`, `BASTIO_INSTALL_IMAGE_PREFIX` at a
 ### 4.2 Server: full Docker stack (default)
 
 The installer asks for: public URL, TLS mode (`proxy` or `self`), HTTP port, database
-(`embedded`/`external`), Redis (`embedded`/`external`), OIDC issuer/client/
-client secret, admin group, admin JWT secret, gateway bootstrap token, WireGuard
-endpoint and subnet, and the number of replicas (1 or 2). Secrets typed in are hidden on the tty;
-leave them empty to auto-generate.
+(`embedded`/`external`), Redis (`embedded`/`external`), the **Google OAuth client id
+and client secret** (from a "Web application" client), the **admin email allowlist**,
+admin JWT secret, gateway bootstrap token, WireGuard endpoint and subnet, and the
+number of replicas (1 or 2). Secrets typed in are hidden on the tty; leave the
+generated ones empty to auto-generate. There is no issuer/device-endpoint/admin-group
+prompt: the issuer is `https://accounts.google.com` and admin rights are the email list.
 
 The result is in `/opt/bastio-server/`:
 
@@ -157,11 +160,18 @@ installer runs `docker compose pull`). Unattended example:
 
 ```bash
 export BASTIO_SERVER_PUBLIC_URL=https://bastio.example.com BASTIO_INSTALL_TLS_MODE=proxy
-export BASTIO_OIDC_ISSUER=https://idp.example.com/realms/bastio BASTIO_OIDC_CLIENT_ID=bastio-cli
+export BASTIO_OIDC_CLIENT_ID=1234567890-abcdef.apps.googleusercontent.com
+export BASTIO_OIDC_CLIENT_SECRET=...                  # from the Google client
+export BASTIO_ADMIN_EMAILS=admin@example.com,ops@example.com
 export BASTIO_ADMIN_JWT_SECRET="$(openssl rand -hex 32)"
 export BASTIO_GATEWAY_BOOTSTRAP_TOKEN="$(openssl rand -hex 32)"
 curl -fsSL https://github.com/pvk689/bastio/releases/latest/download/install.sh | sudo -E sh
 ```
+
+The installer prints the redirect URI to register in the Google client
+(`{BASTIO_SERVER_PUBLIC_URL}/auth/google/callback`) and the admin addresses it
+wrote. Re-running keeps the client id/secret and the allowlist from the existing
+`.env` unless new values are supplied.
 
 Embedded database/Redis generate their own passwords (only `[A-Za-z0-9._~-]`); re-running
 the installer **preserves** `POSTGRES_PASSWORD`/DSN (the `pgdata` volume keeps the first
@@ -228,39 +238,60 @@ or `journalctl -u bastio`). The installer tests run in a sandbox, never touching
 `/etc`/`/opt`, and include the prompt path via a pseudo-terminal:
 
 ```bash
-make test-install    # 86 assertions: binary, Docker server, gateway join, checksum, prompt, fail-closed, self-TLS, re-run keeps secrets, dev opt-in, symlink
+make test-install    # 117 assertions: binary, Docker server, gateway join, trial IdP, checksum, prompt, fail-closed, self-TLS, re-run keeps secrets, dev opt-in, symlink
 ```
 
-### 4.6 Remote evaluation with fakeidp
+### 4.6 PoC/trial with the mock IdP
 
 > **Warning:** `fakeidp` signs in whoever reaches `/authorize`. If it is public
-> without a secret, a stranger gets a tunnel (and possibly an admin JWT), so
-> `fakeidp` **refuses to start** when `BASTIO_FAKEIDP_PUBLIC_URL` is a public host
-> and `BASTIO_FAKEIDP_APPROVE_SECRET` is missing. It is a fake IdP; never use it
-> for real data.
+> without a secret, a stranger gets a tunnel, so `fakeidp` **refuses to start**
+> when `BASTIO_FAKEIDP_PUBLIC_URL` is a public host and
+> `BASTIO_FAKEIDP_APPROVE_SECRET` is missing. It is a mock IdP; never use it for
+> real data.
 
-`fakeidp` now implements the same authorization-code + PKCE flow as Google:
+`fakeidp` implements the same authorization-code + PKCE flow as Google:
 discovery, `/authorize`, `/token`, `/jwks` and `/userinfo`, with real RS256 ID
-tokens. `?user=alice|bob` selects the identity. Because the browser must reach
-both the control plane and the fake IdP, the fake IdP needs a public URL of its
-own (e.g. a Caddy site or an nginx location) and must be reachable by `bastiod`
-through the issuer:
+tokens. `?user=alice|bob` selects the identity (`alice@example.com` is the admin
+in the trial stack, `bob@example.com` is a regular user). There are three ways to
+use it, and none of them is part of a normal install:
 
-```
-BASTIO_OIDC_ISSUER=https://idp.example.com
-BASTIO_OIDC_CLIENT_ID=bastio
-BASTIO_OIDC_CLIENT_SECRET=fake-client-secret
-BASTIO_FAKEIDP_PUBLIC_URL=https://idp.example.com
-BASTIO_FAKEIDP_APPROVE_SECRET=<long random string>
-BASTIO_ADMIN_EMAILS=alice@example.com
-BASTIO_OIDC_ALLOW_INSECURE_ISSUER=1   # only when the issuer itself is http on a private host
-```
+1. **Local dev compose profile** (repo checkout, no Google client needed):
+
+   ```bash
+   docker compose -f deploy/docker-compose.yml --profile trial up -d
+   # fakeidp listens on 127.0.0.1:8089, issuer http://localhost:8089
+   BASTIO_DEV_MODE=1 BASTIO_OIDC_ISSUER=http://localhost:8089 \
+     BASTIO_OIDC_CLIENT_ID=bastio BASTIO_OIDC_CLIENT_SECRET=fake-client-secret \
+     BASTIO_ADMIN_EMAILS=alice@example.com go run ./cmd/bastiod
+   ```
+
+   The service builds `deploy/Dockerfile.bastiod` locally; the image carries
+   `/usr/local/bin/fakeidp` but the default entrypoint is still `bastiod`.
+
+2. **Installer `--trial`** (Docker server layout only). The installer adds a
+   `fakeidp` service to the generated stack, served by nginx at
+   `{public_url}/fakeidp/`, so the issuer is the public HTTPS URL and the browser
+   can complete the redirect. The approve secret is generated and written to
+   `/opt/bastio-server/fakeidp-approve.token` (0600); sign in at the mock IdP with
+   any username and that password. The installer logs a PoC warning.
+
+3. **Manual public fake IdP** (existing cluster): run `fakeidp` somewhere the
+   browser and `bastiod` can both reach, and set:
+
+   ```
+   BASTIO_OIDC_ISSUER=https://idp.example.com
+   BASTIO_OIDC_CLIENT_ID=bastio
+   BASTIO_OIDC_CLIENT_SECRET=fake-client-secret
+   BASTIO_FAKEIDP_PUBLIC_URL=https://idp.example.com
+   BASTIO_FAKEIDP_APPROVE_SECRET=<long random string>
+   BASTIO_ADMIN_EMAILS=alice@example.com
+   BASTIO_OIDC_ALLOW_INSECURE_ISSUER=1   # only when the issuer itself is http on a private host
+   ```
 
 `/authorize` requires the approve secret (basic-auth password or
 `X-Approve-Secret`) whenever the fake IdP is public. The client id/secret defaults
 are `bastio` / `fake-client-secret` (`BASTIO_FAKEIDP_CLIENT_ID`,
-`BASTIO_FAKEIDP_CLIENT_SECRET`). Registering the fake IdP in the installer/compose
-is part of phase 2; for now add it manually.
+`BASTIO_FAKEIDP_CLIENT_SECRET`).
 
 ### 4.7 Internet through the VPN (full tunnel)
 
@@ -300,30 +331,41 @@ left to the control plane, so the revoke call fails and the peer/IP lease leaks.
 
 ## 5. IdP configuration (Google)
 
-Google is the only IdP; the control plane is a confidential OIDC web client.
+Google is the only IdP; the control plane is a confidential OIDC web client. The
+same client serves the CLI and the admin UI (the redirect URI is shared), so one
+client per Bastio deployment is enough.
 
-1. In Google Cloud Console create (or reuse) a project and configure the **OAuth
-   consent screen**. Personal Gmail accounts are allowed: "Internal" is not
-   required and there is no `hd` restriction.
+1. In the Google Cloud Console create (or reuse) a project and configure the
+   **OAuth consent screen**:
+   - User type **External** (personal Gmail is allowed; "Internal" is not
+     required and Bastio sends no `hd` restriction).
+   - Scopes: `openid`, `email`, `profile` only. They are non-sensitive, so no
+     Google verification review is needed.
+   - While the app is in **Testing**, add every operator address as a **test
+     user**; otherwise Google refuses the sign-in. Publish the app when the
+     operator list is stable.
 2. Create **Credentials → OAuth client ID → Web application**.
-3. Authorized redirect URI: `https://<server.public_url>/auth/google/callback`.
-4. In `.env` set:
-   `BASTIO_OIDC_ISSUER=https://accounts.google.com` (default),
-   `BASTIO_OIDC_CLIENT_ID=...`, `BASTIO_OIDC_CLIENT_SECRET=...` and
-   `BASTIO_ADMIN_EMAILS=admin@example.com,ops@example.com` (case-insensitive
-   allowlist of the operators allowed into `/ui/` and the admin API).
-5. No IdP groups or posture claims exist. Users are created on first login with no
+3. Authorized redirect URI: `https://<server.public_url>/auth/google/callback`
+   (dev: `http://localhost:8080/auth/google/callback`). It must match
+   `BASTIO_SERVER_PUBLIC_URL` exactly; a mismatch is answered by Google with
+   `redirect_uri_mismatch` before Bastio is reached.
+4. Put the client id/secret in `oidc.client_id`/`oidc.client_secret`
+   (`BASTIO_OIDC_CLIENT_ID`, `BASTIO_OIDC_CLIENT_SECRET`). The issuer defaults to
+   `https://accounts.google.com`; `oidc.scopes` defaults to `openid email
+   profile` and `openid` is mandatory (the ID token is the identity).
+5. Set `admin.emails` / `BASTIO_ADMIN_EMAILS` to the Google addresses of the
+   operators allowed into `/ui/` and the admin API (comma-separated,
+   case-insensitive). Admin rights are only this allowlist: there is no IdP
+   group, no shared token and no admin CLI. Every `/admin/*` request re-checks the
+   current email, so removing an address cuts access immediately.
+6. No IdP groups or posture claims exist. Users are created on first login with no
    groups; assign local groups in the admin UI and reference them by name in rules.
    Rules with a `device_posture` block are rejected (`400 invalid_rule`).
 
 Production validation fails closed if the issuer is not https, the client id/secret
-is empty, or the admin allowlist is empty.
-
-> **Phase 2:** the compose files, the pipe-to-shell installer and the admin UI in
-> this repository still describe Keycloak and the device flow (`deploy/` is
-> intentionally untouched in phase 1). Until they are updated, use a custom `.env`
-> with the variables above and drive the admin API with a `context=ui` login code
-> (see `docs/operations.md §4`). The API refuses a CLI code at `/admin/login`.
+is empty, or the admin allowlist is empty. `deploy/docker-compose.ha.yml` refuses
+to start until `BASTIO_OIDC_CLIENT_ID`, `BASTIO_OIDC_CLIENT_SECRET` and
+`BASTIO_ADMIN_EMAILS` are set; no IdP container runs in that stack.
 
 ## 6. `bastiod` configuration
 
@@ -480,7 +522,7 @@ cat > ~/.config/bastio/config.yaml <<'EOF'
 api_url: "https://bastio.example.com"
 EOF
 # can be overridden with: export BASTIO_API_URL='https://bastio.example.com'
-bastio login                    # shows code + URL; approve on the IdP
+bastio login                    # shows code + URL; approve in the Google window
 bastio connect                 # sets up wg0 + routes per policy
 bastio status
 bastio status --json            # stdout is JSON only, progress goes to stderr
@@ -502,10 +544,11 @@ bastio logout                   # revokes the token, no need to disconnect first
 
 ## 10. Admin onboarding and the first rule
 
-1. Open `https://bastio.example.com/ui/` and sign in with Google using an address in
-   `BASTIO_ADMIN_EMAILS`. The UI exchanges the one-time `login_code` for an admin JWT (TTL
-   `1h`) and stores it in `sessionStorage`; sign in again when it expires. (The UI half of the
-   Google flow is phase 2; until then use the API example in `docs/operations.md §4`.)
+1. Open `https://bastio.example.com/ui/` and press **Sign in with Google** using an
+   address in `BASTIO_ADMIN_EMAILS`. The callback returns to
+   `/ui/?login_code=…`; the UI exchanges the code for an admin JWT (TTL `1h`),
+   stores it in `sessionStorage` and removes the code from the address bar. Sign
+   in again when it expires.
 2. Go to **Groups**: Google logins create users with no groups, so create a local group (for example
    `engineering`) and assign members via `PUT /admin/groups/{id}/members`. Every group is local
    (`source=local`); there are no IdP groups or posture claims any more.
