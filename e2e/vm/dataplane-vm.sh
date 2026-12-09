@@ -195,7 +195,11 @@ if [ "$QEMU_RC" -eq 124 ]; then
   fail "VM did not power off within ${BOOT_TIMEOUT}s (serial log tail below)"
 fi
 [ "$QEMU_RC" -eq 0 ] || fail "qemu exited with status $QEMU_RC"
-grep -q '^GUEST_BOOT_OK$' "$WORK/serial.log" ||
+# The guest prints this sentinel while the kernel is still booting, and the
+# serial console can glue the next printk line onto it on a fast runner
+# ("GUEST_BOOT_OK[    1.113307] rodata_test: ..."). Match the marker itself,
+# not a whole line, so console interleaving cannot fail a healthy boot.
+grep -q 'GUEST_BOOT_OK' "$WORK/serial.log" ||
   fail "guest never reached the test init (kernel boot failure?)"
 grep -q 'Hypervisor detected: KVM' "$WORK/serial.log" ||
   fail "guest kernel did not report the KVM hypervisor"
