@@ -96,8 +96,11 @@ type DeviceCode struct {
 	DeviceCode      string `json:"device_code"`
 	UserCode        string `json:"user_code"`
 	VerificationURI string `json:"verification_uri"`
-	Interval        int64  `json:"interval"`
-	ExpiresIn       int    `json:"expires_in"`
+	// VerificationURIComplete is the IdP's verification URI with the user
+	// code pre-filled. Older servers omit it; the CLI then adds the code.
+	VerificationURIComplete string `json:"verification_uri_complete"`
+	Interval                int64  `json:"interval"`
+	ExpiresIn               int    `json:"expires_in"`
 }
 
 // SessionProfile describes one WireGuard interface of an authenticated

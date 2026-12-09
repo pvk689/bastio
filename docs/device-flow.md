@@ -16,10 +16,10 @@ sequenceDiagram
 
     CLI->>API: POST /device/code {client_id}
     API->>KC: POST /realms/bastio/protocol/openid-connect/auth/device
-    KC-->>API: device_code, user_code, verification_uri, expires_in, interval
+    KC-->>API: device_code, user_code, verification_uri(_complete), expires_in, interval
     API->>R: SET device_code → pending (TTL 10m)
-    API-->>CLI: user_code + verification_uri + interval
-    CLI-->>U: "Open <verification_uri>, enter code <user_code>"
+    API-->>CLI: user_code + verification_uri(_complete) + interval
+    CLI-->>U: opens verification_uri_complete (code pre-filled); prints URL + code to stderr
 
     U->>KC: Login (SSO) + approve client "bastio-cli"
     KC-->>API: device_code approved (approved=true)
@@ -52,6 +52,7 @@ Login flow security:
 - Refresh tokens rotate (rotation + reuse detection); on detected reuse, all of the user's sessions are revoked and their peers are cleaned up immediately. An unknown/expired token gives only `invalid_grant` (nobody is revoked).
 - Session 8h, refresh 30 days: each refresh extends `sessions.expires_at = now + 8h`, capped by the fixed "family" limit set at login (login + 30 days), so an active user stays for at most 30 days and then has to device-login again. A session that has been revoked (admin, logout, reaper) cannot refresh; a running tunnel needs `bastio renew`/some command to refresh before expiry (the reaper removes the peer of an expired session). The control plane extends the IP lease accordingly.
 - Disabled user: device login and refresh return `403 user_disabled`.
+- `verification_uri_complete` is passed through `POST /device/code` unchanged (empty when the IdP omits it). An interactive `bastio login` opens it in the browser; `--no-browser`, `BASTIO_NO_BROWSER=1`, `--json`, or redirected streams skip the browser, and the URL + code are always printed to stderr. A browser that fails to open only produces a warning; polling continues.
 - Fallback: Authorization Code + PKCE via a `127.0.0.1` callback for environments where a browser runs on the same machine.
 
 ## 2. `bastio connect`: issue a peer & apply policy

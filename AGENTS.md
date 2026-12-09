@@ -375,6 +375,11 @@ Rules when making changes:
   `cmd.OutOrStdout()/ErrOrStderr()`, errors with a `hint:`, and progress printed to stderr
   (stdout contains only the code/result for scripts). Administration has its own UI (`/ui/`), not
   the CLI; there is no admin CLI.
+- `bastio login` opens the IdP's `verification_uri_complete` in a browser only when both
+  streams are a TTY, `--json` is off and neither `--no-browser` nor `BASTIO_NO_BROWSER=1` is set;
+  openers are `$BROWSER`/`xdg-open`/`wslview`/`open`/WSL `cmd.exe`/`powershell.exe` via
+  `exec.Command` (never a shell, http(s) only), opening is best effort, and the URL + code are
+  always printed to stderr as the fallback. Tests inject the opener and opener selection.
 - E2E still parses the default text output; any format change must keep the old output
   when the new flag is not passed.
 - Gateway selection: `bastio gateways [--json]` prints `NAME REGION STATUS AUTO COVERS`

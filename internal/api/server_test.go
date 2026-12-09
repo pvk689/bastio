@@ -63,7 +63,8 @@ func postJSON(t *testing.T, url, body string) (*http.Response, map[string]any) {
 
 func TestDeviceCodeEndpoint(t *testing.T) {
 	ts := newTestServer(t, &fakeAuth{device: &auth.DeviceCode{
-		DeviceCode: "dc", UserCode: "ABCD-1234", VerificationURI: "http://idp/device", ExpiresIn: 600,
+		DeviceCode: "dc", UserCode: "ABCD-1234", VerificationURI: "http://idp/device",
+		VerificationURIComplete: "http://idp/device?user_code=ABCD-1234", ExpiresIn: 600,
 	}})
 	resp, out := postJSON(t, ts.URL+"/device/code", `{}`)
 	if resp.StatusCode != http.StatusOK {
@@ -71,6 +72,10 @@ func TestDeviceCodeEndpoint(t *testing.T) {
 	}
 	if out["user_code"] != "ABCD-1234" {
 		t.Fatalf("unexpected response %v", out)
+	}
+	// Additive field: the browser target with the code already filled in.
+	if out["verification_uri_complete"] != "http://idp/device?user_code=ABCD-1234" {
+		t.Fatalf("verification_uri_complete not passed through: %v", out)
 	}
 }
 

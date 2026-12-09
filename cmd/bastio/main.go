@@ -533,10 +533,30 @@ func rollbackConnect(ctx context.Context, errOut io.Writer, c *client.Client,
 	return fmt.Errorf("bring up tunnel: %w; server-side peer and session rolled back, local state cleared: run 'bastio login' again%s", cause, detail)
 }
 
+// loginHooks are the interactive parts of `bastio login`. Tests replace them
+// so that no real terminal or browser is involved.
+type loginHooks struct {
+	open   func(string) error
+	isTTY  func(io.Writer) bool
+	getenv func(string) string
+}
+
 func loginCmd() *cobra.Command {
-	return &cobra.Command{
+	return newLoginCmd(loginHooks{
+		open:   func(rawURL string) error { return openBrowserURL(rawURL, systemBrowserEnv()) },
+		isTTY:  isTerminal,
+		getenv: os.Getenv,
+	})
+}
+
+func newLoginCmd(hooks loginHooks) *cobra.Command {
+	var noBrowser bool
+	cmd := &cobra.Command{
 		Use:   "login",
 		Short: "Authenticate with SSO (device flow)",
+		Long: "Authenticate with the SSO device flow. In an interactive terminal Bastio opens " +
+			"the browser at the IdP verification page with the code already filled in; " +
+			"with --no-browser or BASTIO_NO_BROWSER=1 it prints the URL and code instead.",
 		RunE: func(cmd *cobra.Command, args []string) error {
 			ctx := cmd.Context()
 			if cur := loadState(); cur.Connected || cur.PublicKey != "" || len(cur.Profiles) > 0 {
@@ -549,19 +569,35 @@ func loginCmd() *cobra.Command {
 			if err != nil {
 				return fmt.Errorf("start device flow: %w", err)
 			}
-			// Instructions are progress, not result: in --json mode stdout
-			// must contain only the JSON object so scripts can pipe to jq.
-			progress := cmd.OutOrStdout()
-			if jsonOutput {
-				progress = cmd.ErrOrStderr()
+			// Instructions are progress, not result: they always go to
+			// stderr, so stdout stays parseable (and pure JSON with --json).
+			errOut := cmd.ErrOrStderr()
+			target := verificationURL(dc.VerificationURI, dc.VerificationURIComplete, dc.UserCode)
+			// Opening the browser is best effort and only for an interactive
+			// run: E2E, scripts and CI (redirected streams) must not launch
+			// anything. A failure below is a warning, never a login failure.
+			interactive := target != "" && !jsonOutput && !noBrowser &&
+				!browserDisabledByEnv(hooks.getenv) &&
+				hooks.isTTY(cmd.OutOrStdout()) && hooks.isTTY(errOut)
+			opened := false
+			if interactive {
+				fmt.Fprintln(errOut, "Opening the browser to sign in...")
+				if err := hooks.open(target); err != nil {
+					fmt.Fprintf(errOut, "warning: could not open the browser: %v\n", err)
+				} else {
+					opened = true
+				}
 			}
-			fmt.Fprintf(progress, "Open %s and enter the code: %s\n", dc.VerificationURI, dc.UserCode)
+			if opened {
+				fmt.Fprintf(errOut, "If the browser did not open, visit %s and enter the code: %s\n",
+					target, dc.UserCode)
+			} else {
+				fmt.Fprintf(errOut, "Open %s and enter the code: %s\n", target, dc.UserCode)
+			}
 			if dc.ExpiresIn > 0 {
-				fmt.Fprintf(progress, "Code expires in %d seconds.\n", dc.ExpiresIn)
+				fmt.Fprintf(errOut, "Code expires in %d seconds.\n", dc.ExpiresIn)
 			}
-			// Progress goes to stderr so scripts can still capture the code
-			// and result on stdout without scraping spinner output.
-			fmt.Fprintln(cmd.ErrOrStderr(), "Waiting for approval in the browser... (Ctrl-C to cancel)")
+			fmt.Fprintln(errOut, "Waiting for approval in the browser... (Ctrl-C to cancel)")
 			interval := time.Duration(dc.Interval) * time.Nanosecond
 			if interval < time.Second || interval > 30*time.Second {
 				interval = 5 * time.Second
@@ -614,6 +650,9 @@ func loginCmd() *cobra.Command {
 			}
 		},
 	}
+	cmd.Flags().BoolVar(&noBrowser, "no-browser", false,
+		"do not open the browser; print the URL and code to approve manually")
+	return cmd
 }
 
 func logoutCmd() *cobra.Command {

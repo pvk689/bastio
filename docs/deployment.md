@@ -555,7 +555,7 @@ cat > ~/.config/bastio/config.yaml <<'EOF'
 api_url: "https://bastio.example.com"
 EOF
 # can be overridden with: export BASTIO_API_URL='https://bastio.example.com'
-bastio login                    # shows code + URL; approve on the IdP
+bastio login                    # opens the SSO page; --no-browser prints URL + code instead
 bastio connect                 # sets up wg0 + routes per policy
 bastio status
 bastio status --json            # stdout is JSON only, progress goes to stderr

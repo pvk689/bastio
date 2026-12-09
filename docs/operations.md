@@ -58,7 +58,7 @@ When running **without** dev mode, `bastiod` fails closed if `server.public_url`
 ## 3. Client flow
 
 ```bash
-go run ./cmd/bastio login      # shows code + URL, approve in the browser
+go run ./cmd/bastio login      # opens the SSO page in the browser (code pre-filled)
 go run ./cmd/bastio gateways   # NAME REGION STATUS AUTO COVERS for your policy
 go run ./cmd/bastio connect --dry-run   # prints the `ip`/`wg` commands instead of changing the network
 go run ./cmd/bastio connect --gateway dev-gw   # explicit selection (repeatable or comma-separated)
@@ -66,6 +66,16 @@ go run ./cmd/bastio status
 go run ./cmd/bastio policy --dest 10.10.1.5 --port 443 --proto tcp
 go run ./cmd/bastio disconnect
 ```
+
+`bastio login` opens the browser straight to the IdP's verification page when the IdP
+provides `verification_uri_complete` (Keycloak does; the user code is pre-filled), so the
+user only signs in with SSO. Opener order: `$BROWSER` (run as a command, never through a
+shell), `xdg-open`, `wslview` on WSL, `open` on macOS, then `cmd.exe`/`powershell.exe` on
+WSL. Only `http(s)` URLs are opened. For headless machines, scripts and CI use
+`bastio login --no-browser` (or `BASTIO_NO_BROWSER=1`): nothing is opened and the URL and
+code are printed. The URL and code are always printed to stderr as a fallback; opening the
+browser is best effort, so a missing opener only prints a warning and login keeps polling.
+Redirected stdout/stderr (pipes, files, E2E) also disables the browser automatically.
 
 Gateway selection: with no `--gateway`, the client uses only gateways an admin marked
 **Auto connect** (`auto_connect=true`); the embedded gateway still carries destinations no
@@ -83,7 +93,7 @@ Secrets are stored in the OS keychain (`security` on macOS, `secret-tool` or a 0
 
 `bastio logout`/`bastio disconnect` always tear down the local tunnel first (restoring the default route if it was a full tunnel), and only then revoke the session on the server; if the session has already expired/been revoked, only local cleanup is done, and if the control plane is temporarily unreachable, `state.json` is kept and you are told to rerun `bastio disconnect`. `bastio login` is rejected while connected (run `bastio disconnect` first; `connect` itself replaces an existing session). The client only accepts an `https://` API URL or loopback `http://` (set `BASTIO_ALLOW_INSECURE_HTTP=1` for labs) and does not follow redirects. Interface names sent by the server are validated (an existing device is never overwritten/deleted); macOS uses `utun200+`.
 
-Output: the default is human-readable text; add `--json` to `bastio status|whoami|login` (and every `bastio` command) to get a stable JSON object for scripts. In normal mode, login/connect progress is printed to stderr, while the device-flow code and the result go to stdout. `--json` also applies to `connect|disconnect|logout|renew` (stdout is a single JSON object). With `--json`, all instructions/progress (including the device-flow code) move to stderr so that stdout contains only a single JSON object. The CLI uses Cobra output instead of adding a TUI dependency; see `AGENTS.md`. Administration is not in the CLI: use the admin web UI in §4.
+Output: the default is human-readable text; add `--json` to `bastio status|whoami|login` (and every `bastio` command) to get a stable JSON object for scripts. In normal mode, login/connect progress (including the device-flow URL and code) is printed to stderr, while the result goes to stdout. `--json` also applies to `connect|disconnect|logout|renew` (stdout is a single JSON object). With `--json`, all instructions/progress keep going to stderr so that stdout contains only a single JSON object. The CLI uses Cobra output instead of adding a TUI dependency; see `AGENTS.md`. Administration is not in the CLI: use the admin web UI in §4.
 
 ## 4. Administration (admin web UI)
 

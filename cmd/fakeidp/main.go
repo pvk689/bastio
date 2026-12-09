@@ -116,12 +116,17 @@ func device(w http.ResponseWriter, r *http.Request) {
 	mu.Lock()
 	issued[code] = true
 	mu.Unlock()
+	// verification_uri_complete mirrors Keycloak: the verification page with
+	// the code already filled in. fakeidp's approve page takes the device
+	// code, so here the complete URI carries it too.
+	verify := verificationBaseURL() + "/approve?code=" + code
 	write(w, http.StatusOK, map[string]any{
-		"device_code":      code,
-		"user_code":        "ABCD-1234",
-		"verification_uri": verificationBaseURL() + "/approve?code=" + code,
-		"interval":         1,
-		"expires_in":       600,
+		"device_code":               code,
+		"user_code":                 "ABCD-1234",
+		"verification_uri":          verify,
+		"verification_uri_complete": verify,
+		"interval":                  1,
+		"expires_in":                600,
 	})
 }
 

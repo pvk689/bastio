@@ -60,12 +60,17 @@ type Tokens struct {
 }
 
 // DeviceCode is the device authorization response returned to the CLI.
+//
+// VerificationURIComplete is the IdP's verification URI with the user code
+// already filled in (RFC 8628). The CLI opens it in a browser when one is
+// available; it is empty when the IdP does not provide it.
 type DeviceCode struct {
-	DeviceCode      string        `json:"device_code"`
-	UserCode        string        `json:"user_code"`
-	VerificationURI string        `json:"verification_uri"`
-	Interval        time.Duration `json:"interval"`
-	ExpiresIn       int           `json:"expires_in"`
+	DeviceCode              string        `json:"device_code"`
+	UserCode                string        `json:"user_code"`
+	VerificationURI         string        `json:"verification_uri"`
+	VerificationURIComplete string        `json:"verification_uri_complete"`
+	Interval                time.Duration `json:"interval"`
+	ExpiresIn               int           `json:"expires_in"`
 }
 
 // Store persists users, group memberships and sessions.
@@ -292,11 +297,12 @@ func (s *Service) StartDevice(ctx context.Context) (*DeviceCode, error) {
 		return nil, err
 	}
 	return &DeviceCode{
-		DeviceCode:      resp.DeviceCode,
-		UserCode:        resp.UserCode,
-		VerificationURI: resp.VerificationURI,
-		Interval:        interval,
-		ExpiresIn:       resp.ExpiresIn,
+		DeviceCode:              resp.DeviceCode,
+		UserCode:                resp.UserCode,
+		VerificationURI:         resp.VerificationURI,
+		VerificationURIComplete: resp.VerificationURIComplete,
+		Interval:                interval,
+		ExpiresIn:               resp.ExpiresIn,
 	}, nil
 }
 

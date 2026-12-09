@@ -64,7 +64,9 @@ Components:
 ```
 1. bastio login
    CLI ──► Auth Service: POST /device/code
-   CLI displays: "Open https://idp/device and enter CODE-ABCD"
+   CLI opens the IdP page (verification_uri_complete, code pre-filled) in a browser;
+   prints "Open https://idp/device and enter CODE-ABCD" to stderr as the fallback
+   (--no-browser/BASTIO_NO_BROWSER=1 for headless use)
    CLI polls POST /token (every 5s) ──► waits for the user to approve in the browser
    IdP returns access+refresh token → Auth maps them to an internal session
    CLI stores the refresh token in the OS keychain (keyring/Keychain/DPAPI)

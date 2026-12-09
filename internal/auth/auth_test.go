@@ -37,6 +37,9 @@ type fakeKeycloak struct {
 	posture       map[string]any
 	tokenCalls    int
 	lastTokenForm url.Values
+	// omitComplete models an IdP that does not return
+	// verification_uri_complete (RFC 8628 makes it optional).
+	omitComplete bool
 }
 
 func newFakeKeycloak() *fakeKeycloak {
@@ -58,6 +61,12 @@ func (f *fakeKeycloak) setMode(deviceCode, mode string) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.modes[deviceCode] = mode
+}
+
+func (f *fakeKeycloak) setOmitComplete(omit bool) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.omitComplete = omit
 }
 
 func (f *fakeKeycloak) form() url.Values {
@@ -82,14 +91,20 @@ func (f *fakeKeycloak) handler(w http.ResponseWriter, r *http.Request) {
 			http.Error(w, "bad client", http.StatusBadRequest)
 			return
 		}
-		_ = json.NewEncoder(w).Encode(map[string]any{
-			"device_code":               testDeviceCode,
-			"user_code":                 "ABCD-EFGH",
-			"verification_uri":          "http://example.com/device",
-			"verification_uri_complete": "http://example.com/device?code=ABCD-EFGH",
-			"interval":                  0,
-			"expires_in":                600,
-		})
+		f.mu.Lock()
+		omitComplete := f.omitComplete
+		f.mu.Unlock()
+		body := map[string]any{
+			"device_code":      testDeviceCode,
+			"user_code":        "ABCD-EFGH",
+			"verification_uri": "http://example.com/device",
+			"interval":         0,
+			"expires_in":       600,
+		}
+		if !omitComplete {
+			body["verification_uri_complete"] = "http://example.com/device?code=ABCD-EFGH"
+		}
+		_ = json.NewEncoder(w).Encode(body)
 	case strings.HasSuffix(r.URL.Path, "/token"):
 		if r.Method != http.MethodPost {
 			http.Error(w, "bad method", http.StatusMethodNotAllowed)
@@ -414,6 +429,22 @@ func resetLastPoll(t *testing.T, rdb *redis.Client, deviceCode string) {
 	}
 }
 
+func TestStartDeviceWithoutVerificationURIComplete(t *testing.T) {
+	svc, _, kc, _ := newTestService(t)
+	kc.setOmitComplete(true)
+
+	dc, err := svc.StartDevice(context.Background())
+	if err != nil {
+		t.Fatalf("StartDevice: %v", err)
+	}
+	if dc.VerificationURI != "http://example.com/device" {
+		t.Errorf("verification URI = %q", dc.VerificationURI)
+	}
+	if dc.VerificationURIComplete != "" {
+		t.Errorf("verification_uri_complete = %q, want empty when the IdP omits it", dc.VerificationURIComplete)
+	}
+}
+
 func TestDeviceFlowSuccess(t *testing.T) {
 	ctx := context.Background()
 	svc, store, kc, rdb := newTestService(t)
@@ -427,6 +458,9 @@ func TestDeviceFlowSuccess(t *testing.T) {
 	}
 	if dc.VerificationURI != "http://example.com/device" {
 		t.Errorf("verification URI = %q", dc.VerificationURI)
+	}
+	if dc.VerificationURIComplete != "http://example.com/device?code=ABCD-EFGH" {
+		t.Errorf("verification_uri_complete = %q", dc.VerificationURIComplete)
 	}
 	if dc.Interval != 10*time.Second || dc.ExpiresIn != 600 {
 		t.Errorf("interval/expires = %v/%d", dc.Interval, dc.ExpiresIn)

@@ -116,7 +116,17 @@ e2e_assert "admin mutations are audited" \
   e2e_contains "$(curl -fsS -H "Authorization: Bearer $(e2e_admin_token)" "$BASTIO_API_URL/admin/audit?action=rule.update")" rule.update
 
 e2e_log "SSO device flow"
+# The CLI opens this URL in a browser; its contract is that the IdP's
+# verification_uri_complete is passed through unchanged (additive field).
+DEVICE_JSON=$(curl -fsS -X POST -H 'Content-Type: application/json' -d '{}' "$BASTIO_API_URL/device/code")
+e2e_assert "device code response has verification_uri_complete" \
+  test -n "$(printf '%s' "$DEVICE_JSON" | e2e_json_field verification_uri_complete)"
+e2e_assert "verification_uri_complete is the IdP's pre-filled page" \
+  test "$(printf '%s' "$DEVICE_JSON" | e2e_json_field verification_uri_complete)" = \
+    "$(printf '%s' "$DEVICE_JSON" | e2e_json_field verification_uri)"
 e2e_login
+e2e_assert "login prints the URL and code fallback" \
+  e2e_contains "$(cat "$E2E_BIN/login.log")" 'and enter the code: ABCD-1234'
 e2e_assert "local group membership survives IdP login" \
   e2e_contains "$(curl -fsS -H "Authorization: Bearer $(e2e_admin_token)" "$BASTIO_API_URL/admin/groups/$GID/members")" alice@example.com
 

@@ -132,6 +132,7 @@ reports a skip notice when it is still missing, never a pass); otherwise it is a
 | `bastio status --json` | `main.sh` |
 | Admin UI at `/ui/` returns HTML; `/admin/users` without a Bearer returns 401; a user outside `bastio-admins` is denied an admin JWT (403) | `main.sh` |
 | Rate limit on `/device/code` returns 429 on flood | `main.sh` |
+| `/device/code` passes the IdP's `verification_uri_complete` through; non-interactive `login` still prints the URL + code fallback (browser injection/selection: unit tests) | `main.sh` + unit `cmd/bastio/browser_test.go` |
 | Malformed rules rejected, `enabled:false` kept | `main.sh` |
 | Posture taken from IdP claims; client headers ignored | `main.sh` |
 | Policy version pushed via `/policy/stream` | `main.sh` |

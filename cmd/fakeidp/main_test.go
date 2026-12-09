@@ -13,8 +13,9 @@ func TestDeviceVerificationURIUsesPublicURL(t *testing.T) {
 	rr := httptest.NewRecorder()
 	device(rr, httptest.NewRequest(http.MethodPost, "/realms/bastio/protocol/openid-connect/auth/device", nil))
 	var body struct {
-		VerificationURI string `json:"verification_uri"`
-		DeviceCode      string `json:"device_code"`
+		VerificationURI         string `json:"verification_uri"`
+		VerificationURIComplete string `json:"verification_uri_complete"`
+		DeviceCode              string `json:"device_code"`
 	}
 	if err := json.Unmarshal(rr.Body.Bytes(), &body); err != nil {
 		t.Fatalf("decode device response: %v", err)
@@ -25,6 +26,9 @@ func TestDeviceVerificationURIUsesPublicURL(t *testing.T) {
 	want := "http://203.0.113.5:8089/approve?code=" + body.DeviceCode
 	if body.VerificationURI != want {
 		t.Fatalf("verification_uri = %q, want %q", body.VerificationURI, want)
+	}
+	if body.VerificationURIComplete != want {
+		t.Fatalf("verification_uri_complete = %q, want %q", body.VerificationURIComplete, want)
 	}
 }
 

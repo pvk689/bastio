@@ -205,7 +205,7 @@ mkdir -p "$E2E_BIN/config-cli"
 ip netns exec "$DP_NS_CLI" env \
   XDG_CONFIG_HOME="$E2E_BIN/config-cli" \
   BASTIO_ALLOW_INSECURE_HTTP=1 BASTIO_API_URL="$DP_API" \
-  BASTIO_OIDC_ISSUER="$DP_IDP/realms/bastio" \
+  BASTIO_OIDC_ISSUER="$DP_IDP/realms/bastio" BASTIO_NO_BROWSER=1 \
   "$E2E_BIN/bastio" login >"$E2E_BIN/login.log" 2>&1 &
 DP_LOGIN_PID=$!
 sleep 2
@@ -338,7 +338,7 @@ e2e_assert "allowed destination still reachable after the restart" dp_probe "$DP
 # A second client connecting after the restart must not wipe the first one.
 mkdir -p "$E2E_BIN/config-cli2"
 ip netns exec "$DP_NS_CLI" env XDG_CONFIG_HOME="$E2E_BIN/config-cli2" BASTIO_ALLOW_INSECURE_HTTP=1 BASTIO_API_URL="$DP_API" \
-  BASTIO_OIDC_ISSUER="$DP_IDP/realms/bastio" "$E2E_BIN/bastio" login >"$E2E_BIN/login2.log" 2>&1 &
+  BASTIO_OIDC_ISSUER="$DP_IDP/realms/bastio" BASTIO_NO_BROWSER=1 "$E2E_BIN/bastio" login >"$E2E_BIN/login2.log" 2>&1 &
 DP_LOGIN_PID=$!
 sleep 2
 DP_CODE=$(grep -o 'code=[^ ]*' "$E2E_BIN/login2.log" | head -1 | cut -d= -f2 || true)
@@ -403,7 +403,7 @@ curl -fsS -X POST -H "Authorization: Bearer $(e2e_admin_token "$DP_API")" -H 'Co
 ip netns exec "$DP_NS_CLI" env \
   XDG_CONFIG_HOME="$E2E_BIN/config-cli" \
   BASTIO_ALLOW_INSECURE_HTTP=1 BASTIO_API_URL="$DP_API" \
-  BASTIO_OIDC_ISSUER="$DP_IDP/realms/bastio" \
+  BASTIO_OIDC_ISSUER="$DP_IDP/realms/bastio" BASTIO_NO_BROWSER=1 \
   "$E2E_BIN/bastio" login >"$E2E_BIN/login-full.log" 2>&1 &
 DP_LOGIN_PID=$!
 sleep 2

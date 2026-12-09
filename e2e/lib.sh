@@ -159,9 +159,10 @@ e2e_approve() {
   fi
 }
 
-# Automated OIDC device flow against fakeidp on :8089.
+# Automated OIDC device flow against fakeidp on :8089. Redirected streams
+# already make login non-interactive, but BASTIO_NO_BROWSER=1 states it.
 e2e_login() {
-  "$E2E_BIN/bastio" login >"$E2E_BIN/login.log" 2>&1 &
+  BASTIO_NO_BROWSER=1 "$E2E_BIN/bastio" login >"$E2E_BIN/login.log" 2>&1 &
   local pid=$!
   sleep 2
   local code
