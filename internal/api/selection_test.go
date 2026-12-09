@@ -259,6 +259,16 @@ func TestFullTunnelSelectionUsesAutoOrDefault(t *testing.T) {
 	if !strings.Contains(strings.Join(body.Profiles[0].AllowedIPs, ","), "0.0.0.0/0") {
 		t.Fatalf("full tunnel AllowedIPs = %v", body.Profiles[0].AllowedIPs)
 	}
+
+	h3 := newDestinationHarness(t, full, twoTestGateways(), selectionLeases())
+	key3, _ := wgtypes.GeneratePrivateKey()
+	status, body, out = postSessionWithSelection(t, h3.ts.URL+"/sessions", key3.PublicKey().String(), []string{"embedded"})
+	if status != http.StatusOK {
+		t.Fatalf("embedded full tunnel status = %d: %v", status, out)
+	}
+	if len(body.Profiles) != 1 || body.Profiles[0].GatewayName != "embedded" {
+		t.Fatalf("embedded full tunnel profiles = %+v, want exactly embedded", body.Profiles)
+	}
 }
 
 func TestAdminGatewayAutoConnectToggleAudit(t *testing.T) {
