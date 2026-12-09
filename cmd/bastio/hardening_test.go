@@ -163,6 +163,54 @@ func TestServerInterfaceNameNotTrusted(t *testing.T) {
 	}
 }
 
+// Regression:: the interface is created and then configureDevice fails (the
+// reported WSL case). The interface must be gone afterwards, otherwise the
+// next connect fails at `ip link add` with "File exists"; it must also not be
+// torn down twice by Up and the caller's rollback.
+func TestFailedConnectLeavesNoInterface(t *testing.T) {
+	cliEnv(t)
+	log := fakeNet(t)
+	orig := newTunnelManager
+	newTunnelManager = func(out io.Writer) *tunnel.Manager {
+		return &tunnel.Manager{Out: out, Configure: func(string, wgtypes.Config) error {
+			return fmt.Errorf("netlink configure failed")
+		}}
+	}
+	t.Cleanup(func() { newTunnelManager = orig })
+	k, _ := wgtypes.GeneratePrivateKey()
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		if r.URL.Path == "/sessions" {
+			fmt.Fprintf(w, `{"interface":"wg0","server_public_key":"%s","endpoint":"203.0.113.7:51820",
+"assigned_ip":"10.42.0.4/32","allowed_ips":["10.10.0.0/16"],"mtu":1420,"policy_version":1}`, k.PublicKey())
+			return
+		}
+		fmt.Fprint(w, `{}`)
+	}))
+	defer ts.Close()
+	t.Setenv("BASTIO_API_URL", ts.URL)
+	_ = saveState(state{AccessToken: "valid", ExpiresAt: time.Now().Add(time.Hour)})
+	cmd := connectCmd()
+	cmd.SetArgs(nil)
+	cmd.SetOut(io.Discard)
+	cmd.SetErr(io.Discard)
+	err := cmd.Execute()
+	cmds := readLog(t, log)
+	t.Logf("connect err=%v\ncommands:\n%s", err, cmds)
+	if err == nil || !strings.Contains(err.Error(), "configure wg0") {
+		t.Fatalf("want the configure error, got %v", err)
+	}
+	if n := strings.Count(cmds, "ip link del wg0"); n != 1 {
+		t.Errorf("ip link del wg0 ran %d times, want exactly once:\n%s", n, cmds)
+	}
+	if strings.Contains(cmds, "ip link del eth0") {
+		t.Errorf("rollback deleted an interface this client did not create:\n%s", cmds)
+	}
+	if strings.Contains(err.Error(), "local teardown") {
+		t.Errorf("rollback tore down the already removed interface again: %v", err)
+	}
+}
+
 // Regression:: full-tunnel Up that fails after replacing the IPv4 default
 // route is rolled back with Down (not DownWithEndpoint): no default restore.
 func TestFullTunnelRollbackRestoresDefault(t *testing.T) {

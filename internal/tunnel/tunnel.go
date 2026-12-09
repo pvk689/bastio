@@ -79,6 +79,21 @@ var (
 // Callers must not delete such an interface during rollback.
 var ErrNotCreated = errors.New("interface was not created by this client")
 
+// cleanedUpError marks an Up error after Up removed the interface it created.
+// Its message is the original error's, so the failure text does not change.
+type cleanedUpError struct{ err error }
+
+func (e *cleanedUpError) Error() string { return e.err.Error() }
+func (e *cleanedUpError) Unwrap() error { return e.err }
+
+// InterfaceRemoved reports whether Up removed the interface it created before
+// returning err. The call still failed (err is unchanged), but the caller's
+// rollback must not tear the interface down a second time.
+func InterfaceRemoved(err error) bool {
+	var c *cleanedUpError
+	return errors.As(err, &c)
+}
+
 // ValidInterfaceName reports whether name is safe to pass to ip/wg/netsh.
 func ValidInterfaceName(name string) bool { return ifaceNameRE.MatchString(name) }
 
@@ -271,7 +286,10 @@ func (m *Manager) run(ctx context.Context, dry bool, name string, args ...string
 	return exec.CommandContext(ctx, name, args...).Run()
 }
 
-// Up creates (if needed) and configures the local WireGuard interface.
+// Up creates (if needed) and configures the local WireGuard interface. When
+// it fails after creating the interface, it removes that interface before
+// returning the original error, so a failed connect leaves no stale device
+// behind; ErrNotCreated means the interface was not created by this call.
 func (m *Manager) Up(ctx context.Context, cfg Config, configPath string, dry bool) error {
 	if cfg.Interface == "" {
 		return fmt.Errorf("interface name is empty")
@@ -299,8 +317,41 @@ func (m *Manager) upLinux(ctx context.Context, cfg Config, path string, dry bool
 	// binary) must stop here: carrying on would configure and later delete a
 	// device this client does not own (for example eth0 or another wg0).
 	if err := m.run(ctx, dry, "ip", "link", "add", cfg.Interface, "type", "wireguard"); err != nil {
-		return fmt.Errorf("create %s: %v: %w", cfg.Interface, err, ErrNotCreated)
+		return fmt.Errorf("create %s: %v\nhint: a device with this name already exists; if it is a tunnel left behind by a failed connect, remove it with \"sudo ip link del %s\": %w",
+			cfg.Interface, err, cfg.Interface, ErrNotCreated)
 	}
+	// The device exists because of this call. state.json is written only after
+	// Up succeeds, so a later failure must not rely on the caller's rollback:
+	// remove the device here before returning. removeCreatedLinux is the same
+	// teardown the caller uses; for a full tunnel it restores the original
+	// default route first, because deleting the interface would otherwise cut
+	// the route to the control plane and leak the peer and its IP lease.
+	if err := m.upLinuxDevice(ctx, cfg, path, dry); err != nil {
+		if cleanupErr := m.removeCreatedLinux(ctx, cfg, dry); cleanupErr != nil {
+			m.warn("could not remove %s after a failed connect: %v", cfg.Interface, cleanupErr)
+			m.warn("hint: remove it manually with \"sudo ip link del %s\"", cfg.Interface)
+			return err
+		}
+		return &cleanedUpError{err: err}
+	}
+	return nil
+}
+
+// removeCreatedLinux tears down a device created by the current Up call after
+// a later step failed. In dry-run mode it only prints the commands. Teardown
+// progress goes to Warn (stderr) like downState, never to Out (stdout): a
+// failed connect must not print command output into a script's stdout.
+func (m *Manager) removeCreatedLinux(ctx context.Context, cfg Config, dry bool) error {
+	cleanup := *m
+	if m.Warn != nil {
+		cleanup.Out = m.Warn
+	}
+	return cleanup.DownRestore(ctx, cfg.Interface,
+		Restore{Endpoint: cfg.Endpoint, UpInfo: m.Info[cfg.Interface]}, dry)
+}
+
+// upLinuxDevice configures a WireGuard device that upLinux has just created.
+func (m *Manager) upLinuxDevice(ctx context.Context, cfg Config, path string, dry bool) error {
 	if dry {
 		// Keep the documented dry-run output stable (E2E parses it).
 		_ = m.run(ctx, true, "wg", "setconf", cfg.Interface, path)

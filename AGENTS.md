@@ -170,8 +170,10 @@ Each item has a regression assertion in `e2e/` (except where a unit test is note
    Address/AllowedIPs `netip`, DNS is a list of IPs, endpoint host:port, key, MTU 576–9000)
    BEFORE writing `wg.conf`/running commands; a DNS value with a newline can inject `PostUp`. `ip link add`
    failure (name already exists) → `tunnel.ErrNotCreated`, never configure/delete a device that is not
-   ours. `state.json` is written atomically (temp+fsync+rename, 0600), every read-modify-write goes through
-   `updateState` (`state.lock`); `bastio login` is rejected while a peer exists. The HTTP client does not
+   ours; on Linux, a failed `Up` removes the interface it created before returning the error (after
+   restoring a replaced default route), so a failed connect leaves no stale device and the next connect
+   does not hit `File exists`. `state.json` is written atomically (temp+fsync+rename, 0600), every
+   read-modify-write goes through `updateState` (`state.lock`); `bastio login` is rejected while a peer exists. The HTTP client does not
    follow redirects and rejects non-loopback `http://` (`BASTIO_ALLOW_INSECURE_HTTP=1` for labs).
    (`cmd/bastio/hardening_test.go`, `internal/tunnel/hardening_test.go`, `e2e/main.sh`)
 7. **`DELETE /sessions/current`**: the peer is resolved from the caller's own access token;

@@ -829,10 +829,13 @@ func connectCmd() *cobra.Command {
 					sp.DNSResolved = info.DNSResolved
 				}
 				if err != nil {
-					// Up may have partially configured the interface, but only
-					// when it created it: never remove a device that already
-					// existed under that name.
-					if !errors.Is(err, tunnel.ErrNotCreated) {
+					// Up removed an interface it created before returning a
+					// non-ErrNotCreated error (restoring the default route of
+					// a full tunnel first), so the rollback must not tear it
+					// down again. The macOS/Windows backends have no such
+					// guarantee and still need the caller's teardown;
+					// ErrNotCreated devices are never touched.
+					if !errors.Is(err, tunnel.ErrNotCreated) && !tunnel.InterfaceRemoved(err) {
 						created = append(created, sp)
 					}
 					return rollback(err)

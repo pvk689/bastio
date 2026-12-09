@@ -10,6 +10,8 @@ import (
 	"runtime"
 	"strings"
 	"testing"
+
+	"golang.zx2c4.com/wireguard/wgctrl/wgtypes"
 )
 
 func validCfg() Config {
@@ -118,8 +120,83 @@ func TestUpFailsWhenInterfaceExists(t *testing.T) {
 	if !errors.Is(err, ErrNotCreated) {
 		t.Fatalf("err = %v, want ErrNotCreated", err)
 	}
+	if !strings.Contains(err.Error(), "eth0") || !strings.Contains(err.Error(), "sudo ip link del eth0") {
+		t.Errorf("error does not name the interface and how to remove a stale one: %v", err)
+	}
 	if got := logOf(t, log); strings.Contains(got, "addr add") || strings.Contains(got, "link del") {
-		t.Errorf("Up kept configuring a device it did not create:\n%s", got)
+		t.Errorf("Up kept configuring or deleting a device it did not create:\n%s", got)
+	}
+}
+
+// Regression:: a failure after `ip link add` must remove the interface this
+// call created. Otherwise it stays on the host and every later connect fails
+// at `ip link add` with "File exists" (seen on WSL), hiding the real cause.
+func TestUpRemovesInterfaceWhenConfigureFails(t *testing.T) {
+	log := fakeIP(t, "", "", false)
+	boom := errors.New("netlink configure failed")
+	var out bytes.Buffer
+	m := &Manager{Out: &out, Configure: func(iface string, _ wgtypes.Config) error {
+		if iface != "wg0" {
+			t.Errorf("configured %q, want wg0", iface)
+		}
+		return boom
+	}}
+	cfg := validCfg()
+	cfg.Endpoint = "203.0.113.7:51820" // no DNS lookup in the sandbox
+	err := m.Up(context.Background(), cfg, filepath.Join(t.TempDir(), "wg.conf"), false)
+	if err == nil {
+		t.Fatal("Up succeeded, want the configure error")
+	}
+	if !errors.Is(err, boom) {
+		t.Fatalf("err = %v, want the original configure error", err)
+	}
+	if want := "client: configure wg0: " + boom.Error(); err.Error() != want {
+		t.Errorf("error text changed:\n got %q\nwant %q", err, want)
+	}
+	if !InterfaceRemoved(err) {
+		t.Error("InterfaceRemoved(err) = false after the created interface was removed")
+	}
+	got := logOf(t, log)
+	if n := strings.Count(got, "ip link del wg0"); n != 1 {
+		t.Errorf("ip link del wg0 ran %d times, want exactly once:\n%s", n, got)
+	}
+	if add, del := strings.Index(got, "ip link add wg0"), strings.Index(got, "ip link del wg0"); add < 0 || del < add {
+		t.Errorf("cleanup must follow the successful add:\n%s", got)
+	}
+	if strings.Contains(got, "addr add") {
+		t.Errorf("Up kept configuring a device after configureDevice failed:\n%s", got)
+	}
+}
+
+// The cleanup only prints its commands in dry-run mode and never runs them.
+func TestUpCleanupDryRunOnlyPrintsCommands(t *testing.T) {
+	log := fakeIP(t, "", "", false)
+	var out bytes.Buffer
+	m := &Manager{Out: &out}
+	cfg := validCfg()
+	if err := m.removeCreatedLinux(context.Background(), cfg, true); err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(out.String(), "+ ip link del wg0") {
+		t.Errorf("dry-run cleanup missing the delete command:\n%s", out.String())
+	}
+	if got := logOf(t, log); got != "" {
+		t.Errorf("dry-run cleanup executed commands:\n%s", got)
+	}
+
+	// A successful dry run must not print a cleanup delete at all.
+	out.Reset()
+	if err := m.Up(context.Background(), cfg, "/tmp/bastio.conf", true); err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(out.String(), "link del wg0") {
+		t.Errorf("successful dry run removed the interface:\n%s", out.String())
+	}
+	if !strings.Contains(out.String(), "+ ip link add wg0 type wireguard") {
+		t.Errorf("dry run missing the add command:\n%s", out.String())
+	}
+	if got := logOf(t, log); got != "" {
+		t.Errorf("dry-run Up executed commands:\n%s", got)
 	}
 }
 
