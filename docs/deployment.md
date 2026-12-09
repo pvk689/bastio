@@ -237,7 +237,7 @@ make test-install    # 86 assertions: binary, Docker server, gateway join, check
 The installer does not install `fakeidp` (dev/E2E only). To evaluate on a remote host:
 
 - build/copy the `fakeidp` binary matching the host architecture to `/opt/bastio-server/fakeidp`, add a
-  `fakeidp` service to `docker-compose.yml` on the shared network `bastio_default` (`image: alpine:3.20`, mount the binary,
+  `fakeidp` service to `docker-compose.yml` on the shared network `bastio_default` (`image: alpine:3.25`, mount the binary,
   `ports: ["127.0.0.1:8089:8089"]`, `BASTIO_FAKEIDP_PUBLIC_URL=https://<domain>`,
   `BASTIO_FAKEIDP_APPROVE_SECRET=<long random string>`), then set
   `BASTIO_OIDC_ISSUER=http://fakeidp:8089/realms/bastio` in `.env` together with

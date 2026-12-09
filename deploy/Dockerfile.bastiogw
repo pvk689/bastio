@@ -7,7 +7,7 @@ RUN go mod download
 COPY . .
 RUN CGO_ENABLED=0 GOOS=linux go build -trimpath -ldflags="-s -w" -o /out/bastiogw ./cmd/bastiogw
 
-FROM alpine:3.20
+FROM alpine:3.25
 RUN apk add --no-cache ca-certificates nftables iproute2 wireguard-tools \
     && mkdir -p /data
 COPY --from=build /out/bastiogw /usr/local/bin/bastiogw
