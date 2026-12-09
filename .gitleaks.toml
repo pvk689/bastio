@@ -24,3 +24,11 @@ targetRules = ["curl-auth-header"]
 paths = ['''e2e/gateway\.sh''']
 regexTarget = "secret"
 regexes = ['''^gw-bootstrap$''']
+
+[[allowlists]]
+description = "scripts/test-install.sh: throwaway database password used only inside the installer sandbox"
+condition = "AND"
+targetRules = ["generic-api-key"]
+paths = ['''scripts/test-install\.sh''']
+regexTarget = "secret"
+regexes = ['''^trial-db-pass-1234$''']
