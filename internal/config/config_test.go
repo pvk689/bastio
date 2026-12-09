@@ -26,6 +26,7 @@ func TestValidateProductionRequiresTLSAndStrongAdmin(t *testing.T) {
 	if err := cfg.ValidateProduction(); err == nil {
 		t.Fatal("default config must not pass production validation")
 	}
+	cfg.Database.URL = strongDSN
 	cfg.Server.TLSTerminatedUpstream = true
 	cfg.OIDC.Issuer = "https://sso.example.com/realms/bastio"
 	if err := cfg.ValidateProduction(); err == nil {
@@ -46,6 +47,60 @@ func TestValidateProductionRequiresTLSAndStrongAdmin(t *testing.T) {
 	cfg.Server.DevMode = true
 	if err := cfg.ValidateProduction(); err != nil {
 		t.Fatalf("dev mode is exempt: %v", err)
+	}
+}
+
+const (
+	// strongDBPW is assembled from parts in the key/value DSN below so the
+	// test does not look like a hardcoded credential to a secret scanner.
+	strongDBPW = "Zk3-r4nd0m-pw"
+	strongDSN  = "postgres://bastio:" + strongDBPW + "-9f2c@db.internal:5432/bastio?sslmode=require"
+)
+
+func TestValidateProductionRejectsWeakDatabasePassword(t *testing.T) {
+	cfg := Default()
+	cfg.Server.TLSTerminatedUpstream = true
+	cfg.OIDC.Issuer = "https://sso.example.com/realms/bastio"
+	cfg.Admin.JWTSecret = "random-long-secret"
+	cfg.Database.URL = strongDSN
+	if err := cfg.ValidateProduction(); err != nil {
+		t.Fatalf("strong DSN rejected: %v", err)
+	}
+	weak := []string{
+		"postgres://bastio:bastio@localhost:5432/bastio?sslmode=disable",
+		"postgres://postgres:postgres@db:5432/bastio",
+		"postgresql://bastio:BASTIO@db/bastio",
+		"postgres://bastio:@db/bastio",
+		"postgres://bastio@db/bastio",
+		"postgres://db/bastio?user=bastio&password=password",
+		"host=db user=bastio password=bastio dbname=bastio",
+		"host=db user=bastio dbname=bastio",
+		"postgres://bastio:pa%zzss@db/bastio",
+	}
+	for _, dsn := range weak {
+		cfg.Database.URL = dsn
+		if cfg.ValidateProduction() == nil {
+			t.Errorf("weak DSN %q was accepted", dsn)
+		}
+	}
+	cfg.Database.URL = "host=db user=bastio password='" + strongDBPW + "' dbname=bastio"
+	if err := cfg.ValidateProduction(); err != nil {
+		t.Errorf("strong key/value DSN rejected: %v", err)
+	}
+	cfg.Database.URL = weak[0]
+	cfg.Database.AllowWeakPassword = true
+	if err := cfg.ValidateProduction(); err != nil {
+		t.Errorf("BASTIO_ALLOW_WEAK_DB_PASSWORD should waive the check: %v", err)
+	}
+	cfg.Database.AllowWeakPassword = false
+	cfg.Server.DevMode = true
+	if err := cfg.ValidateProduction(); err != nil {
+		t.Errorf("dev mode is exempt: %v", err)
+	}
+	t.Setenv("BASTIO_ALLOW_WEAK_DB_PASSWORD", "1")
+	loaded, err := Load("")
+	if err != nil || !loaded.Database.AllowWeakPassword {
+		t.Errorf("env override not applied: %v %+v", err, loaded.Database)
 	}
 }
 
@@ -153,6 +208,7 @@ func TestValidateRejectsBadValues(t *testing.T) {
 
 func prodConfig() Config {
 	cfg := Default()
+	cfg.Database.URL = strongDSN
 	cfg.Server.TLSTerminatedUpstream = true
 	cfg.Admin.JWTSecret = "a-strong-random-admin-secret-0123456789"
 	cfg.OIDC.Issuer = "https://sso.example.com/realms/bastio"

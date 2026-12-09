@@ -169,6 +169,7 @@ dp_start_bastiod() {
     BASTIO_WG_ENDPOINT="$DP_GW_IP:51820" \
     BASTIO_WG_SUBNET=10.42.0.0/24 \
     BASTIO_WG_KEY_FILE="$E2E_BIN/wg0.key" \
+    BASTIO_ALLOW_WEAK_DB_PASSWORD=1 \
     BASTIO_DATABASE_URL="postgres://bastio:bastio@$DP_BR_IP:5432/$E2E_DB_NAME?sslmode=disable" \
     BASTIO_REDIS_ADDR="$DP_BR_IP:6379" \
     BASTIO_REDIS_DB="$E2E_REDIS_DB" \

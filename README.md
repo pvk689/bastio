@@ -17,7 +17,7 @@ Bastio is a self-hosted VPN: a WireGuard data plane, a CLI client, SSO authentic
 
 ## Features
 
-SSO device flow with Keycloak, token rotation/reuse detection, IPAM + WireGuard peers, a policy engine by user/group/time/posture, nftables enforcement, CLI client, admin web UI + admin API using JWT/SSO, audit log, multi-gateway/region, and an HA control plane (reaper + readiness + 2 replicas). The Linux client is the verified path (unit + E2E + data plane). The macOS/Windows clients are experimental: only cross-compiled and unit-tested for the command builders, never run on the corresponding machines (see `e2e/README.md`). Verification is `go test -race ./...`, build/cross-compile, and E2E against real Postgres/Redis + a mock IdP. The admin CLI (`bastio-admin`) has been removed.
+SSO device flow with Keycloak, token rotation/reuse detection, IPAM + WireGuard peers, a policy engine by user/group/time/posture, nftables enforcement, CLI client, admin web UI + admin API using JWT/SSO, audit log, multi-gateway/region, and an HA control plane (reaper + readiness + 2 replicas). The Linux client is the verified path (unit + E2E + data plane). The macOS/Windows clients are experimental: only cross-compiled and unit-tested for the command builders, never run on the corresponding machines (see `e2e/README.md`). Verification is `go test -race ./...`, build/cross-compile, and E2E against real Postgres/Redis + a mock IdP. There is no admin CLI; administration goes through the web UI.
 
 See [`docs/operations.md`](docs/operations.md) and the "Quick dev" section below to try the whole flow. `cmd/fakeidp` is a mock IdP for dev/test only.
 

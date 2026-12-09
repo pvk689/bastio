@@ -122,7 +122,7 @@ audit_events(id, actor_id, action, target, metadata_json, created_at)
   1. **Client AllowedIPs** → decide the *path* (split tunnel): only allowed CIDRs go into the tunnel.
   2. **Server nftables** → decide the *permission*: block every packet from the client IP to a destination outside policy (mandatory, because server-side AllowedIPs does not restrict destinations).
 - Policy changes: increase `policy_version`; push to clients via long-poll/WebSocket; update the nftables set immediately; audit the action.
-- The admin UI (`web/admin`, served at `/ui/`) calls `POST /admin/policy/test` to simulate a decision before applying it; the `bastio-admin` CLI tool no longer exists.
+- The admin UI (`web/admin`, served at `/ui/`) calls `POST /admin/policy/test` to simulate a decision before applying it. There is no admin CLI.
 
 ---
 
@@ -150,7 +150,7 @@ audit_events(id, actor_id, action, target, metadata_json, created_at)
 | `bastio renew` | Proactively rotate the key/session |
 
 Administration of users/groups/rules/sessions/audit lives in the admin web UI (`/ui/`),
-which uses an admin JWT obtained via the SSO device flow; the admin CLI has been removed.
+which uses an admin JWT obtained via the SSO device flow; there is no admin CLI.
 
 Configuration storage: `~/.config/bastio/config.yaml` (endpoint, idp hints); secrets: keychain. Never print the private key to the terminal/logs.
 

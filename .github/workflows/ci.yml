@@ -161,6 +161,7 @@ jobs:
       - name: docker compose config
         env:
           BASTIO_ADMIN_JWT_SECRET: ci-only-placeholder-secret-0123456789
+          BASTIO_POSTGRES_PASSWORD: ci-only-placeholder-db-password
         run: |
           docker compose -f deploy/docker-compose.yml config --quiet
           docker compose -f deploy/docker-compose.ha.yml config --quiet

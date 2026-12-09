@@ -28,13 +28,14 @@ both replicas:
 
 | Variable | Example | Purpose |
 | --- | --- | --- |
-| `BASTIO_DATABASE_URL` | `postgres://bastio:bastio@postgres:5432/bastio?sslmode=disable` | Shared Postgres DSN (sessions, users, rules, audit). |
+| `BASTIO_POSTGRES_PASSWORD` | *(random secret)* | Password of the bundled `postgres` service and of the default DSN. Required by the example file; bastiod rejects an empty or well-known password (`bastio`, `postgres`, ...) outside dev mode. |
+| `BASTIO_DATABASE_URL` | `postgres://bastio:<password>@postgres:5432/bastio?sslmode=disable` | Shared Postgres DSN (sessions, users, rules, audit). Overrides the default that points at the bundled service; the bundled `postgres` still needs `BASTIO_POSTGRES_PASSWORD` (remove that service when you use a managed database). |
 | `BASTIO_REDIS_ADDR` | `redis:6379` | Shared Redis address (device codes, token index, IP leases). |
 | `BASTIO_REDIS_DB` | `0` | Redis DB index; E2E uses `2` so it never collides with a dev control plane. |
 | `BASTIO_ADMIN_JWT_SECRET` | *(random secret)* | HS256 key for short-lived admin JWTs. Required: the compose file refuses to start until it is set, and all replicas must use the same value. |
 | `BASTIO_ADMIN_GROUP` | `bastio-admins` | IdP-sourced group whose members may mint an admin JWT via SSO device login. |
 | `BASTIO_ADMIN_TTL` | `1h` | Admin JWT lifetime. |
-| `BASTIO_SERVER_PUBLIC_URL` | `https://bastio.example.com` | Must be `https` (production validation). The compose file now defaults to a placeholder; set the real URL. |
+| `BASTIO_SERVER_PUBLIC_URL` | `https://bastio.example.com` | Must be `https` (production validation). The compose file defaults to a placeholder; set the real URL. |
 | `BASTIO_EMBEDDED_DATAPLANE` | `0` | `0` (compose default) runs the replicas as a pure control plane: no WireGuard/nftables inside bastiod, tunnels live on `bastiogw` gateways, and production validation stays on. Destinations no gateway covers get `503 no_gateway`. |
 | `BASTIO_DEV_MODE` | `0` | `1` is a local demo only: fake WireGuard + noop firewall and every production check skipped. Do not set it for real deployments. |
 | `BASTIO_HA_BIND` | `127.0.0.1` | Host address nginx publishes `8080` on; the plaintext port is only for a TLS-terminating proxy on the same host. |

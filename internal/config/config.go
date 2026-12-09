@@ -77,6 +77,10 @@ type DatabaseConfig struct {
 	URL            string        `yaml:"url"`
 	MaxConns       int32         `yaml:"max_conns"`
 	ConnectTimeout time.Duration `yaml:"connect_timeout"`
+	// AllowWeakPassword (BASTIO_ALLOW_WEAK_DB_PASSWORD=1) lets production
+	// validation accept a well-known database password. It exists for
+	// throwaway databases on a private network, such as the data-plane E2E.
+	AllowWeakPassword bool `yaml:"allow_weak_password"`
 }
 
 type RedisConfig struct {
@@ -222,6 +226,9 @@ func applyEnv(cfg *Config) {
 	}
 	if v := os.Getenv("BASTIO_TRUSTED_PROXIES"); v != "" {
 		cfg.Server.TrustedProxies = splitList(v)
+	}
+	if v, ok := os.LookupEnv("BASTIO_ALLOW_WEAK_DB_PASSWORD"); ok && (v == "1" || strings.EqualFold(v, "true")) {
+		cfg.Database.AllowWeakPassword = true
 	}
 	if v, ok := os.LookupEnv("BASTIO_OIDC_ALLOW_INSECURE_ISSUER"); ok && (v == "1" || strings.EqualFold(v, "true")) {
 		cfg.OIDC.AllowInsecureIssuer = true
@@ -418,6 +425,43 @@ func strongAdminJWTSecret(secret string) bool {
 	return true
 }
 
+var weakDBPasswords = map[string]bool{
+	"": true, "bastio": true, "postgres": true, "password": true, "admin": true, "root": true,
+	"secret": true, "change-me": true, "changeme": true, "dev": true, "test": true, "123456": true,
+}
+
+// dsnPassword extracts the password from a postgres:// URL or a key=value DSN.
+// ok is false when the DSN cannot be parsed.
+func dsnPassword(dsn string) (pw string, ok bool) {
+	dsn = strings.TrimSpace(dsn)
+	if strings.HasPrefix(dsn, "postgres://") || strings.HasPrefix(dsn, "postgresql://") {
+		u, err := url.Parse(dsn)
+		if err != nil {
+			return "", false
+		}
+		if u.User != nil {
+			pw, _ = u.User.Password()
+		}
+		if q := u.Query().Get("password"); q != "" {
+			pw = q
+		}
+		return pw, true
+	}
+	for _, f := range strings.Fields(dsn) {
+		if v, found := strings.CutPrefix(f, "password="); found {
+			pw = strings.Trim(v, `'"`)
+		}
+	}
+	return pw, true
+}
+
+// weakDatabasePassword reports whether the DSN carries an empty or well-known
+// password, such as the bastio:bastio pair of the dev compose file.
+func weakDatabasePassword(dsn string) bool {
+	pw, ok := dsnPassword(dsn)
+	return !ok || weakDBPasswords[strings.ToLower(pw)]
+}
+
 // ValidateProduction fails closed on configs that would ship tokens in
 // cleartext or expose the admin API with a well-known secret. Dev mode is
 // exempt: it is meant for localhost/E2E with fake data plane and no TLS.
@@ -436,6 +480,10 @@ func (c Config) ValidateProduction() error {
 	}
 	if !strongAdminJWTSecret(c.Admin.JWTSecret) {
 		return fmt.Errorf("set a strong BASTIO_ADMIN_JWT_SECRET before running without dev mode")
+	}
+	if !c.Database.AllowWeakPassword && weakDatabasePassword(c.Database.URL) {
+		return fmt.Errorf("the database password is empty or a well-known value: set a strong password in BASTIO_DATABASE_URL " +
+			"(or BASTIO_ALLOW_WEAK_DB_PASSWORD=1 for a throwaway database on a private network)")
 	}
 	for name, raw := range map[string]string{
 		"oidc.issuer":                        c.OIDC.Issuer,

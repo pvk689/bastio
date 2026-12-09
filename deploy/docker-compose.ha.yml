@@ -2,7 +2,12 @@
 # by shared PostgreSQL + Redis. No Keycloak service is required here.
 #
 # Required application env:
+#   BASTIO_POSTGRES_PASSWORD  Password of the bundled postgres service, also used in the
+#                         default DSN. Required by this file: use a random value, because
+#                         "bastio" and similar are rejected by bastiod
 #   BASTIO_DATABASE_URL  Postgres DSN visible from inside the compose network
+#                         (optional; overrides the default that points at the bundled
+#                         postgres, which still needs BASTIO_POSTGRES_PASSWORD)
 #   BASTIO_REDIS_ADDR    Redis host:port visible from inside the compose network
 #   BASTIO_ADMIN_JWT_SECRET  Secret for short-lived admin JWTs (OVERRIDE THE DEFAULT!)
 #   BASTIO_SERVER_PUBLIC_URL https URL clients use (production validation requires https)
@@ -24,7 +29,9 @@ name: bastio-ha
 
 x-bastiod-env: &bastiod-env
   BASTIO_SERVER_ADDR: ":8080"
-  BASTIO_DATABASE_URL: "${BASTIO_DATABASE_URL:-postgres://bastio:bastio@postgres:5432/bastio?sslmode=disable}"
+  # The bundled postgres service uses BASTIO_POSTGRES_PASSWORD. Production
+  # validation rejects empty and well-known database passwords.
+  BASTIO_DATABASE_URL: "${BASTIO_DATABASE_URL:-postgres://bastio:${BASTIO_POSTGRES_PASSWORD:?set BASTIO_POSTGRES_PASSWORD before starting the HA example}@postgres:5432/bastio?sslmode=disable}"
   BASTIO_REDIS_ADDR: "${BASTIO_REDIS_ADDR:-redis:6379}"
   BASTIO_ADMIN_JWT_SECRET: "${BASTIO_ADMIN_JWT_SECRET:?set BASTIO_ADMIN_JWT_SECRET before starting the HA example}"
   BASTIO_ADMIN_GROUP: "${BASTIO_ADMIN_GROUP:-bastio-admins}"
@@ -48,9 +55,9 @@ services:
     image: postgres:16-alpine
     environment:
       POSTGRES_USER: bastio
-      # Local-only credentials. For production point BASTIO_DATABASE_URL at a
-      # managed database and remove this service instead of changing them.
-      POSTGRES_PASSWORD: "bastio"
+      # Example database. For production point BASTIO_DATABASE_URL at a managed
+      # database and remove this service.
+      POSTGRES_PASSWORD: "${BASTIO_POSTGRES_PASSWORD:?set BASTIO_POSTGRES_PASSWORD before starting the HA example}"
       POSTGRES_DB: bastio
     volumes:
       - pgdata:/var/lib/postgresql/data

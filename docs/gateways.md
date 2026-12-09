@@ -45,7 +45,7 @@ port from `BASTIO_GW_ENDPOINT` (`gatewayDeviceConfig` in `cmd/bastiogw`). If the
 generates its own key, the client will encrypt the handshake to the registered public key, which nobody
 holds. The API, peer and firewall are all correct, but the tunnel can never handshake. The bootstrap token is used only the first time: the control plane issues a **separate identity token** for each gateway, returns it in the response, and the agent stores it at `gateway.token` (0600, or `BASTIO_GW_TOKEN_FILE`). Subsequent heartbeats/command fetches use this identity token. This way many gateways can register with one bootstrap token without overwriting each other.
 
-Re-registration policy (safe for connected clients): re-registering with the *identity token* only updates `interface`, `last_seen` and status; the stored identity fields (`name`, `region`, `endpoint`, `subnet`, `public_key`, `destinations`) are **not overwritten** even if the agent sends different values. To change them you must delete the gateway and register again with the bootstrap token. Never change the `destinations` of a gateway that has peers: the profiles of existing sessions would no longer match routing. Registering with the *bootstrap token* when the name already exists binds that name to a new identity token (keeping the gateway ID and command queue). This is the recovery path when the token file or the DB is lost. A name collision with a different identity token is rejected with `409 gateway_name_conflict`; the agent prints a clear message and stops instead of crash-looping.
+Re-registration policy (safe for connected clients): re-registering with the *identity token* only updates `interface`, `last_seen` and status; the stored identity fields (`name`, `region`, `endpoint`, `subnet`, `public_key`, `destinations`) are **not overwritten** even if the agent sends different values. To change them you must delete the gateway and register again with the bootstrap token. Never change the `destinations` of a gateway that has peers: the profiles of existing sessions would not match routing. Registering with the *bootstrap token* when the name already exists binds that name to a new identity token (keeping the gateway ID and command queue). This is the recovery path when the token file or the DB is lost. A name collision with a different identity token is rejected with `409 gateway_name_conflict`; the agent prints a clear message and stops instead of crash-looping.
 
 Token recovery: if the identity token stored in the file is rejected (`401`) at registration or in heartbeat/poll, the agent deletes the token file, re-registers once with the bootstrap token and continues its loop. The number of consecutive recoveries is capped (3) to avoid spinning forever.
 
@@ -53,7 +53,7 @@ Offline status: an admin can set a gateway to `offline`; heartbeat and re-regist
 
 ## One session, multiple gateways by destination
 
-A single transit gateway that must have routes to every network is no longer used. Each
+The design does not use a single transit gateway with routes to every network. Each
 gateway declares its destination CIDRs; the client receives **one WireGuard profile/peer per
 gateway** serving part of the policy, and the remainder goes through the embedded gateway.
 Region/round-robin still applies when several gateways serve the same CIDR.
@@ -107,7 +107,7 @@ gateway that has a peer. Never clean up one peer and leave the remaining peers b
   destination + ports/protocols, drop by peer IP). It does **not** enable forwarding
   and does **not** configure masquerade/return routes. Without these steps the peer is still
   created and the firewall still enforces, but traffic never reaches the destination.
-- No separate control plane/DB is needed for dev as in the old transit design: the dev/prod
+- No separate control plane/DB is needed for dev (unlike a single transit gateway): the dev/prod
   gateways all register together, and each gateway only receives the destinations it declares; region is used only
   to choose among gateways serving the same CIDR. Site-to-site tunnels between
   sites (if any) remain ordinary WireGuard, configured outside this control plane.
@@ -143,14 +143,14 @@ gateway that has a peer. Never clean up one peer and leave the remaining peers b
 | `firewall_apply` | `ip, public_key, grants[], denies[], v` | replace the client's entire nftables policy: each allow rule is a `grant`, each deny rule with a destination/port/protocol is a `deny` (`{priority, destinations, ports, protocols}`); `v` = 2 |
 | `firewall_remove` | `ip, public_key` | remove the client's rules/sets; **skipped** if the IP has been reassigned to another key (owner) |
 
-Each command carries a `gateway_id`: the control plane enqueues `peer_add`/`firewall_apply` for **each** gateway serving the session, and `peer_remove`/`firewall_remove` for **each** gateway during cleanup. The agent acks by `id`; the `since` cursor is used to fetch new commands. Unacked commands remain but will not be fetched again (`delivered_at` is set on ack).
+Each command carries a `gateway_id`: the control plane enqueues `peer_add`/`firewall_apply` for **each** gateway serving the session, and `peer_remove`/`firewall_remove` for **each** gateway during cleanup. The agent acks by `id` and fetches new commands after the `since` cursor. Unacked commands remain but will not be fetched again (`delivered_at` is set on ack).
 
 ### Grants/denies payload: bastiogw MUST be upgraded before enabling (no compatibility mode)
 
-`firewall_apply` no longer has flat `destinations/ports/protocols`. Merging several rules
+`firewall_apply` carries per-rule grants and denies, not flat `destinations/ports/protocols`. Merging several rules
 into three flat sets opens combinations that no rule grants (an ssh rule `10.0.0.5:22` + a
 web rule `10.9.0.0/16:443` → opens `10.9.x.x:22`), and `deny` rules were ignored under full
-tunnel. Each rule is now its own grant/deny, and nftables evaluates by **descending
+tunnel. Each rule is its own grant/deny, and nftables evaluates by **descending
 priority, first match wins** (same priority: deny first); the last lines are
 `ip saddr <client> drop` then `iifname "<iface>" drop`.
 

@@ -15,8 +15,7 @@ invariants, and how to verify them. Read the corresponding document before chang
   only by rule), Linux is the verified client; macOS/Windows are **experimental** (only cross-compiled, with unit tests of the command builders; runtime not verified, see `docs/windows.md`),
   session 8h / refresh 30d with rotation, each `connect` gets a new keypair/IP/peer.
 - Administration is done through the **admin web UI** (`web/admin`, served at `/ui/`) + an admin API
-  with a JWT obtained via SSO device flow; the **admin CLI (`bastio-admin`) and the shared admin token
-  have been removed**. Admin rights = membership in the IdP group `bastio-admins`
+  with a JWT obtained via SSO device flow; there is **no admin CLI and no shared admin token**. Admin rights = membership in the IdP group `bastio-admins`
   (`BASTIO_ADMIN_GROUP`).
 - The core features are complete (see `README.md`). Do not fake parts that are not covered; list
   the limitations in `e2e/README.md`.
@@ -26,7 +25,7 @@ invariants, and how to verify them. Read the corresponding document before chang
 
 ## 2. Where to find what
 
-> The repo is public at `github.com/pvk689/bastio` (remote `origin`, module `github.com/pvk689/bastio`). Plans/milestones/reviews and operational notes for the private environment live outside the repo at `/opt/bastio-ops/`; do not state their contents here.
+> The repo is public at `github.com/pvk689/bastio` (remote `origin`, module `github.com/pvk689/bastio`). Plans/milestones/reviews and operational notes for the private environment are kept outside this repository; do not state their contents here.
 
 | Need | Read |
 |---|---|
@@ -51,7 +50,7 @@ Layout: `internal/auth` (OIDC/device flow/token), `internal/policy` (rule model
 
 Each item has a regression assertion in `e2e/` (except where a unit test is noted).
 
-0. **One peer per session**: a second `POST /sessions` for the same token must return `409 session_already_connected`. `InsertPeer` always writes `peers.session_id`; a unique partial index blocks races and backfills/deletes old orphan peers (migration 0006 `idx_peers_session_id`, replaced by `idx_peers_session_gateway` in migration 0007 so that each session has one peer per gateway while still blocking double-connect). Never rely only on `sessions.peer_id` to clean up peers. Since migration 0009, `idx_peers_pubkey_gateway` makes `(public_key, gateway)` unique: a public key belongs to only one session per gateway (`409 public_key_in_use`; previously a second session/another user could reuse a key, and then rollback/disconnect deleted the victim's peer by key). Every cleanup path deletes peers by **row** (`DeletePeers(session, ips)`), never by public key. (`e2e/main.sh`, `internal/api/hardening_test.go`)
+0. **One peer per session**: a second `POST /sessions` for the same token must return `409 session_already_connected`. `InsertPeer` always writes `peers.session_id`; a unique partial index blocks races and backfills/deletes old orphan peers (migration 0006 `idx_peers_session_id`, replaced by `idx_peers_session_gateway` in migration 0007 so that each session has one peer per gateway while still blocking double-connect). Never rely only on `sessions.peer_id` to clean up peers. Since migration 0009, `idx_peers_pubkey_gateway` makes `(public_key, gateway)` unique: a public key belongs to only one session per gateway (`409 public_key_in_use`; a reused key would let rollback/disconnect delete another session's peer by key). Every cleanup path deletes peers by **row** (`DeletePeers(session, ips)`), never by public key. (`e2e/main.sh`, `internal/api/hardening_test.go`)
 1. **Device posture**: trust only claims issued by the IdP (`bastio_managed`,
    `bastio_client_version`, `bastio_device_os`, names changeable via `BASTIO_OIDC_*_CLAIM`), stored
    in `users.device_posture`. The client-sent headers `X-Bastio-Managed`, `X-Bastio-Client-Version`,
@@ -153,7 +152,7 @@ Each item has a regression assertion in `e2e/` (except where a unit test is note
    **DNS via `resolvectl` only when systemd-resolved is in the same network namespace** (`resolvedSharesNetns`:
    compare `/proc/self/ns/net` with `/proc/<pid systemd-resolved>/ns/net`): `resolvectl` talks to the
    HOST's resolved over D-Bus and identifies links by ifindex (per netns), so inside
-   `ip netns exec` it once changed the host's `eth0` DNS (same ifindex). Different netns / no
+   `ip netns exec` it can change the host's `eth0` DNS (same ifindex). Different netns / no
    resolved / unreadable ns → skip, warning + hint (`/etc/netns/<ns>/resolv.conf`) to
    **stderr** (`Manager.Warn`), connect still succeeds. `stateProfile.dns_resolved` records
    only when DNS was applied; teardown only runs `resolvectl revert` on that link (and re-checks the netns), old/
@@ -166,7 +165,7 @@ Each item has a regression assertion in `e2e/` (except where a unit test is note
    (`ip route get` rejects hostnames); connect rollback also goes through `downState`.
    Every value from the server goes through `tunnel.Validate` (interface `^[A-Za-z0-9_][A-Za-z0-9_.=+-]{0,14}$`,
    Address/AllowedIPs `netip`, DNS is a list of IPs, endpoint host:port, key, MTU 576–9000)
-   BEFORE writing `wg.conf`/running commands; DNS containing a newline once injected `PostUp`. `ip link add`
+   BEFORE writing `wg.conf`/running commands; a DNS value with a newline can inject `PostUp`. `ip link add`
    failure (name already exists) → `tunnel.ErrNotCreated`, never configure/delete a device that is not
    ours. `state.json` is written atomically (temp+fsync+rename, 0600), every read-modify-write goes through
    `updateState` (`state.lock`); `bastio login` is rejected while a peer exists. The HTTP client does not
@@ -177,13 +176,13 @@ Each item has a regression assertion in `e2e/` (except where a unit test is note
 8. **Ports/protocols/deny are real enforcement, per rule**: `Aggregate` returns `Grants`
    (one entry per allow rule) and `Denies` (deny rules with a destination/port/protocol), each entry keeping its own
    `destinations/ports/protocols`; the flat fields `Destinations/Ports/Protocols` are only for
-   display and client routing, and they MUST NOT be used to render the firewall (flat merging opens combinations no
+   display and client routing, and they MUST NOT render the firewall (flat merging opens combinations no
    rule grants, e.g. ssh `10.0.0.5:22` + web `10.9.0.0/16:443` → `10.9.x.x:22`; and denies are skipped
    under full tunnel). `NftablesFirewall` renders by **descending priority, deny before allow when
    equal, first match wins** (one set `bastio_<ip>_<n>` + one line per entry, overlapping CIDRs are
    merged by `CollapseCIDRs`), then `ip saddr <client> drop`, then `iifname "<iface>" drop` at
    the end of the `forward` chain of both `ip bastio` and `ip6 bastio`; the chain is always rendered even with 0 clients,
-   so after a bastiod/bastiogw restart unknown clients are still dropped (no more bare `policy accept`). After
+   so after a bastiod/bastiogw restart unknown clients are still dropped: the chain never falls back to a bare `policy accept`. After
    starting, the control plane/agent must **resync**: `Firewall.Sync` (replaces all clients in one
    transaction) + `PeerSyncer.SyncPeers` (`ReplacePeers`, removes peers without a row): bastiod from the DB
    (`Server.SyncEmbedded`, failure is a startup failure), bastiogw from `GET /gateway/state` before applying any
@@ -199,7 +198,7 @@ Each item has a regression assertion in `e2e/` (except where a unit test is note
    policy = drop (fail-closed); **upgrade bastiogw before enabling**, there is no compatibility mode
    (`docs/gateways.md`). (`internal/peer/firewall_grants_test.go`, `internal/policy/grants_test.go`,
    `e2e/gateway.sh`, `e2e/dataplane.sh`, `e2e/vm/dataplane-vm.sh`)
-9. **Rate limit & production config**: `/device/code`, `/token`, `/sessions`, `/logout`, `/gateway/register`, `/admin/*` (including `/admin/login`) are limited per IP by Redis Lua (fail-open if Redis fails). Behind a reverse proxy, `BASTIO_TRUSTED_PROXIES` must be set (CIDR/IP, comma-separated): `X-Forwarded-For` is trusted only when the TCP peer is in that list (take the rightmost entry not in a trusted proxy; fall back to `X-Real-IP`), otherwise all clients share the proxy's single bucket; a direct client cannot choose its key via headers; IPv6 is counted per /64; the installer's/HA nginx overrides `X-Forwarded-For $remote_addr` (behind another Caddy/LB, `real_ip` must be enabled). `bastiod` running without dev mode fails closed when the public URL is not HTTPS, TLS cert/key are missing and there is no `BASTIO_TLS_UPSTREAM=1`, or `BASTIO_ADMIN_JWT_SECRET` is empty/weak (`strongAdminJWTSecret`: <16 characters or a familiar value, including the fixed dev-mode secret `config.DevAdminJWTSecret`). Compose HA requires `BASTIO_ADMIN_JWT_SECRET`; all replicas must share the same secret. There is no shared token fallback. `ValidateProduction` also enforces: the OIDC issuer/endpoints must be `https` (groups and admin come from userinfo); the explicit escape hatch `BASTIO_OIDC_ALLOW_INSECURE_ISSUER=1` is only for non-public hosts (loopback, private IPs, single-label names such as docker services, `.internal`/`.local`); a non-empty bootstrap token must be ≥32 characters and not a familiar value; `BASTIO_ADMIN_TTL` ≤ 12h (`Validate`). `BASTIO_EMBEDDED_DATAPLANE=0` (control plane without WireGuard, used for Docker/HA installs) does **not** waive these checks; only `BASTIO_DEV_MODE=1` does. (`internal/config/config_test.go`, `internal/config/embedded_test.go`, `internal/api/ratelimit_test.go`, `e2e/ha.sh`)
+9. **Rate limit & production config**: `/device/code`, `/token`, `/sessions`, `/logout`, `/gateway/register`, `/admin/*` (including `/admin/login`) are limited per IP by Redis Lua (fail-open if Redis fails). Behind a reverse proxy, `BASTIO_TRUSTED_PROXIES` must be set (CIDR/IP, comma-separated): `X-Forwarded-For` is trusted only when the TCP peer is in that list (take the rightmost entry not in a trusted proxy; fall back to `X-Real-IP`), otherwise all clients share the proxy's single bucket; a direct client cannot choose its key via headers; IPv6 is counted per /64; the installer's/HA nginx overrides `X-Forwarded-For $remote_addr` (behind another Caddy/LB, `real_ip` must be enabled). `bastiod` running without dev mode fails closed when the public URL is not HTTPS, TLS cert/key are missing and there is no `BASTIO_TLS_UPSTREAM=1`, or `BASTIO_ADMIN_JWT_SECRET` is empty/weak (`strongAdminJWTSecret`: <16 characters or a familiar value, including the fixed dev-mode secret `config.DevAdminJWTSecret`). Compose HA requires `BASTIO_ADMIN_JWT_SECRET`; all replicas must share the same secret. There is no shared token fallback. `ValidateProduction` also enforces: the OIDC issuer/endpoints must be `https` (groups and admin come from userinfo); the explicit escape hatch `BASTIO_OIDC_ALLOW_INSECURE_ISSUER=1` is only for non-public hosts (loopback, private IPs, single-label names such as docker services, `.internal`/`.local`); a database DSN with an empty or well-known password (`bastio`, `postgres`, ...) is rejected (`BASTIO_ALLOW_WEAK_DB_PASSWORD=1` waives it for a throwaway database; the data-plane E2E uses it; the installer generates a random password and the HA compose file requires `BASTIO_POSTGRES_PASSWORD`); a non-empty bootstrap token must be ≥32 characters and not a familiar value; `BASTIO_ADMIN_TTL` ≤ 12h (`Validate`). `BASTIO_EMBEDDED_DATAPLANE=0` (control plane without WireGuard, used for Docker/HA installs) does **not** waive these checks; only `BASTIO_DEV_MODE=1` does. (`internal/config/config_test.go`, `internal/config/embedded_test.go`, `internal/api/ratelimit_test.go`, `e2e/ha.sh`)
 10. **HA**: the control plane is stateless, with no sticky sessions; all state lives in
    Postgres/Redis. `GET /healthz` is only process liveness, `/readyz` is the LB's
    readiness. Compose HA is only an example: TLS, secrets, DB/Redis HA,
@@ -211,11 +210,11 @@ Each item has a regression assertion in `e2e/` (except where a unit test is note
     (otherwise, rules by local group would lose their access). Disabling a user must revoke
     sessions + clean up peers immediately and block `POST /sessions` (`403 user_disabled`). Every
     admin mutation writes `audit_events` with `actor_id` being the user ID from the admin
-    JWT subject and metadata `via=admin_jwt` (no more `actor_id=NULL`/`via=admin_token`
-    of the shared token). The admin JWT is issued only via `POST /admin/login` to users in the
+    JWT subject and metadata `via=admin_jwt`; events never carry `actor_id=NULL` or
+    `via=admin_token`. The admin JWT is issued only via `POST /admin/login` to users in the
     IdP group `bastio-admins`; every other `/admin/*` rejects a missing/wrong JWT with `401`.
     A disabled user is blocked at both `/admin/login` and on every request (`requireAdmin`
-    calls `UserStatus`), so a previously issued JWT is invalidated immediately; `requireAdmin` also
+    calls `UserStatus`), so an already issued JWT is invalidated immediately; `requireAdmin` also
     checks **current** membership of the IdP group `bastio-admins` (`UserHasIdPGroup`,
     removal from the group → `403 admin_forbidden` immediately, without waiting for the JWT to expire). `UpsertUser`
     never converts a `local` group into `idp` (`ON CONFLICT ... WHERE source='idp'`;
@@ -324,7 +323,7 @@ the client uses the HTTPS domain URL, no `SSL_CERT_FILE` needed. The chain Caddy
 (`set_real_ip_from`, `real_ip_header X-Forwarded-For`, `proxy_set_header X-Forwarded-For $remote_addr`)
 → bastiod with the same `BASTIO_TRUSTED_PROXIES` so rate limiting is by real client IP. A real gateway runs the systemd unit
 `bastio-gateway.service`, with the control URL using the domain. Operational notes for the private environment (if any)
-live outside the repo at `/opt/bastio-ops/`; do not state their contents here.
+are kept outside this repository; do not state their contents here.
 The Admin UI (`/ui/`) returns CSP
 (`default-src 'self'`, `frame-ancestors 'none'`), `nosniff`, `X-Frame-Options: DENY`,
 `Referrer-Policy: no-referrer`; a missing asset under `assets/` → 404; `verification_uri` only
@@ -360,7 +359,7 @@ Rules when making changes:
   worth it for the current CLI. Use `--json` (`bastio status --json`),
   `cmd.OutOrStdout()/ErrOrStderr()`, errors with a `hint:`, and progress printed to stderr
   (stdout contains only the code/result for scripts). Administration has its own UI (`/ui/`), not
-  the CLI; the admin CLI has been removed.
+  the CLI; there is no admin CLI.
 - E2E still parses the default text output; any format change must keep the old output
   when the new flag is not passed.
 - Hot paths already optimized: IPAM leases an IP with 1 Lua EVAL (not N `SETNX`),
@@ -385,8 +384,8 @@ Rules when making changes:
   Keychain) is **not verified**: only cross-compiled on Linux CI, the command builders have
   unit tests. wireguard-go/wintun are not bundled; treat as experimental.
 - A real Keycloak in E2E (uses `fakeidp`, the mock IdP, by design).
-- Complete production: admin already uses SSO + short-lived JWT (no more shared
-  token); still needs mTLS/JWT secret management, TLS termination, secrets rotation,
+- Complete production: admin access uses SSO + a short-lived JWT; still needs
+  mTLS/JWT secret management, TLS termination, secrets rotation,
   managed multi-AZ PG/Redis, observability/alerting.
 - Remaining performance optimizations (measured, not done): `/policy/stream` still calls
   `ListRules` + `Aggregate` every 2s for each client (should use a shared poller +

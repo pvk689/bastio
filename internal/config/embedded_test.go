@@ -23,6 +23,7 @@ func TestEmbeddedDataplaneEnv(t *testing.T) {
 func TestControlPlaneOnlyStillValidatesProduction(t *testing.T) {
 	cfg := Default()
 	cfg.Server.EmbeddedDataplane = false
+	cfg.Database.URL = strongDSN
 	cfg.Server.TLSTerminatedUpstream = true
 	cfg.OIDC.Issuer = "https://sso.example.com/realms/bastio"
 	cfg.Admin.JWTSecret = DevAdminJWTSecret

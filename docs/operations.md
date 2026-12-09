@@ -35,7 +35,7 @@ Admin configuration (in `config.yaml` or env):
 | `admin.group` | `BASTIO_ADMIN_GROUP` | `bastio-admins` | Name of the **source=idp** group allowed to exchange an access token for an admin JWT. |
 | `admin.ttl` | `BASTIO_ADMIN_TTL` | `1h` | Admin JWT lifetime. |
 
-There is no shared admin token any more: `X-Admin-Token` / `BASTIO_ADMIN_TOKEN` have been removed.
+There is no shared admin token: `X-Admin-Token` / `BASTIO_ADMIN_TOKEN` do not exist.
 Every `/admin/*` (except `POST /admin/login`) requires
 `Authorization: Bearer <admin JWT>`.
 
@@ -73,7 +73,7 @@ Output: the default is human-readable text; add `--json` to `bastio status|whoam
 
 ## 4. Administration (admin web UI)
 
-The admin CLI (`bastio-admin`) has been removed. Use the admin web UI at `https://<server>/ui/`
+There is no admin CLI. Use the admin web UI at `https://<server>/ui/`
 (dev: `http://localhost:8080/ui/`); the UI is a static asset (`web/admin/dist`, already
 committed; rebuild with `make build-ui` when changing the UI) and calls the admin API directly.
 
@@ -128,8 +128,8 @@ even if it has not expired, and a disabled user cannot exchange an access token 
 `rule.create|update|delete`, `group.create|update|delete|members.set`,
 `user.status`, `session.revoke`, `gateway.delete`; filter with
 `GET /admin/audit?action=<action>`. With an admin JWT, `actor_id` is the **real user ID**
-from the JWT subject and the metadata has `via=admin_jwt`. The old shared-token cases of
-`actor_id=NULL`/`via=admin_token` no longer occur.
+from the JWT subject and the metadata has `via=admin_jwt`. Events never have
+`actor_id=NULL` or `via=admin_token`.
 
 Example rule (`deploy/example-rule.json`):
 
@@ -235,4 +235,4 @@ project's Postgres/Redis/ports; the script cleans up its workdir/processes itsel
 
 - The gateway data plane only supports the Linux kernel WireGuard + nftables; the macOS client uses `wireguard-go`.
 - Realtime revocation pushed down to the client is only via the `/policy/stream` long-poll (30s); there is no instant WebSocket push yet. See [gateways.md](gateways.md) and [ha.md](ha.md) for the multi-gateway/region and control plane HA.
-- Admin now uses SSO device flow + short-lived JWT instead of a shared token; before production you still need mTLS/JWT secret management and appropriate UI hardening/TLS termination (see `docs/ha.md`).
+- Admin access uses the SSO device flow + a short-lived JWT; before production you still need mTLS/JWT secret management and appropriate UI hardening/TLS termination (see `docs/ha.md`).

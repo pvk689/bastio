@@ -56,7 +56,7 @@ UI, and verifying everything before going live. It complements
 | TLS | `server.public_url` must be HTTPS; either a cert/key for `bastiod`, or a trusted TLS-terminating proxy (`BASTIO_TLS_UPSTREAM=1`). |
 | Data plane | Linux host with the WireGuard kernel module (`wg`), `nft`, `ip_forward` enabled by you, and return route/SNAT. The `bastiod` container does **not** have this capability by default. |
 | Network | TCP to `bastiod` (443 via proxy), UDP to the WireGuard endpoint (default `51820`) of the embedded gateway/gateways. |
-| Secrets | A strong, dedicated `BASTIO_ADMIN_JWT_SECRET` shared by all replicas; DB/Redis credentials. |
+| Secrets | A strong, dedicated `BASTIO_ADMIN_JWT_SECRET` shared by all replicas; DB/Redis credentials (a random DB password: well-known ones fail production validation). |
 
 ## 3. Quick dev setup (not production)
 
@@ -89,7 +89,7 @@ localhost, it **refuses to start** without `BASTIO_FAKEIDP_APPROVE_SECRET`, `/ap
 requires that secret (basic-auth password or the `X-Approve-Secret` header) and the default user is
 `bob` (not admin); see §4.6. In dev mode, `bastiod` uses a fixed admin JWT
 secret (`config.DevAdminJWTSecret`) so replicas can verify each other's tokens;
-this secret is rejected as soon as `BASTIO_DEV_MODE=1` is removed.
+this secret is rejected whenever `BASTIO_DEV_MODE` is not `1`.
 
 ## 4. Installing with pipe-to-shell
 
@@ -220,7 +220,7 @@ Pipe-to-shell means running code from that URL as root: only use a URL you
 control, read the script before running it if unsure, and let the installer verify
 the SHA-256 itself rather than extracting unknown artifacts by hand. Generated secrets are not printed to stdout.
 If the health check fails, the script exits non-zero (see `docker compose -f ... logs`
-or `journalctl -u bastio`). Regression tests run in a sandbox, never touching the real
+or `journalctl -u bastio`). The installer tests run in a sandbox, never touching the real
 `/etc`/`/opt`, and include the prompt path via a pseudo-terminal:
 
 ```bash
@@ -412,7 +412,8 @@ so **env wins over YAML**. Full sample: [`config.example.yaml`](../config.exampl
 | | `BASTIO_TLS_UPSTREAM=1` | use when a proxy terminates TLS instead of a cert/key |
 | | `BASTIO_DEV_MODE=1` | **dev/E2E only**; fake data plane + skips all production checks |
 | | `BASTIO_EMBEDDED_DATAPLANE=0` | pure control plane (no WireGuard/nftables in bastiod); **still validates production**; a destination no gateway covers → `503 no_gateway` |
-| DB | `BASTIO_DATABASE_URL` | `postgres://bastio:bastio@localhost:5432/bastio?sslmode=disable` |
+| DB | `BASTIO_DATABASE_URL` | `postgres://bastio:<random password>@localhost:5432/bastio?sslmode=disable`; a strong password is required when not dev: an empty or well-known one (`bastio`, `postgres`, ...) is rejected |
+| | `BASTIO_ALLOW_WEAK_DB_PASSWORD` | empty. `=1` waives the weak-password check for a throwaway database on a private network (the data-plane E2E uses it); never for a real deployment |
 | | `BASTIO_DB_MAX_CONNS` | `10` |
 | Redis | `BASTIO_REDIS_ADDR`, `BASTIO_REDIS_PASSWORD`, `BASTIO_REDIS_DB` | `localhost:6379`, index `0` (separate environments by using separate indexes) |
 | OIDC | `BASTIO_OIDC_ISSUER`, `BASTIO_OIDC_CLIENT_ID`, `BASTIO_OIDC_CLIENT_SECRET` | issuer + client id required |
@@ -435,9 +436,10 @@ bastiod -migrate              # apply migrations once, only then do a rolling up
 ```
 
 When not in dev mode, `bastiod` refuses to start if `public_url` is not HTTPS, if the
-TLS cert/key is missing without `BASTIO_TLS_UPSTREAM=1`, or if `BASTIO_ADMIN_JWT_SECRET` is empty/
-weak. There is no shared admin token to fall back on (`X-Admin-Token` /
-`BASTIO_ADMIN_TOKEN` have been removed).
+TLS cert/key is missing without `BASTIO_TLS_UPSTREAM=1`, if `BASTIO_ADMIN_JWT_SECRET` is empty/
+weak, or if the database DSN carries an empty or well-known password (`BASTIO_ALLOW_WEAK_DB_PASSWORD=1`
+waives only the last check). There is no shared admin token to fall back on (`X-Admin-Token` /
+`BASTIO_ADMIN_TOKEN` do not exist).
 
 ## 7. Deploying the control plane
 
@@ -479,7 +481,7 @@ remote gateways covering **every** destination CIDR so no traffic falls back to 
 
 ```bash
 export BASTIO_ADMIN_JWT_SECRET="$(openssl rand -hex 32)"
-export BASTIO_DATABASE_URL='postgres://bastio:bastio@postgres:5432/bastio?sslmode=disable'
+export BASTIO_POSTGRES_PASSWORD="$(openssl rand -hex 24)"   # used by the bundled postgres and the default DSN
 export BASTIO_REDIS_ADDR='redis:6379'
 docker compose -f deploy/docker-compose.ha.yml up -d
 curl -fsS http://localhost:8080/healthz
@@ -614,7 +616,7 @@ make all                     # gofmt + go vet + go test -race + build
 make build-ui                # only when editing the UI; also rebuilds internal/api/adminui/dist
 bash -n e2e/*.sh e2e/vm/*.sh
 docker compose -f deploy/docker-compose.yml config
-BASTIO_ADMIN_JWT_SECRET=... docker compose -f deploy/docker-compose.ha.yml config
+BASTIO_ADMIN_JWT_SECRET=... BASTIO_POSTGRES_PASSWORD=... docker compose -f deploy/docker-compose.ha.yml config
 GOOS=windows GOARCH=amd64 go build ./...
 GOOS=darwin  GOARCH=arm64  go build ./...
 ```
@@ -645,7 +647,7 @@ is for when services already exist; always point E2E at a dedicated DB/Redis.
 
 | Symptom | Cause / fix |
 | --- | --- |
-| `bastiod` exits: `insecure production config` | Missing HTTPS `public_url`, missing TLS cert/key without `BASTIO_TLS_UPSTREAM=1`, or a weak admin JWT secret. This fail-closed behavior is deliberate. |
+| `bastiod` exits: `insecure production config` | Missing HTTPS `public_url`, missing TLS cert/key without `BASTIO_TLS_UPSTREAM=1`, a weak admin JWT secret, or a database DSN whose password is empty/well-known (`bastio`, `postgres`, ...). This fail-closed behavior is deliberate. |
 | `/admin/*` returns `401` | Missing/wrong admin JWT. The JWT has no refresh: redo the device flow and then `POST /admin/login`. |
 | `/admin/login` returns `403` | The user is not in the IdP group `bastio-admins`, or the user is disabled (which also blocks old JWTs). Check `source=idp` membership in userinfo. |
 | `429` with `Retry-After` | Per-IP rate limit via Redis Lua; reduce polling frequency/wait. If Redis fails it fails open. |

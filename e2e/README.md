@@ -25,7 +25,7 @@ bash e2e/vm/dataplane-vm.sh # real WireGuard + nftables in a KVM VM (needs /dev/
 
 ## Admin API in E2E
 
-`X-Admin-Token` / `BASTIO_ADMIN_TOKEN` no longer exist. Every script obtains an admin JWT through the helper
+There is no shared admin token. Every script obtains an admin JWT through the helper
 `e2e_admin_token` in `e2e/lib.sh`: `POST /device/code` → curl the `verification_uri`
 on `fakeidp` to approve → poll `POST /token` to get an opaque Bastio access token →
 `POST /admin/login` to get the JWT. The JWT is cached in `$E2E_BIN/admin.jwt` (together with the API
@@ -80,7 +80,7 @@ Postgres/Redis are published only on `127.0.0.1` (the namespace cannot reach the
 
 This scenario caught a real bug: the nftables ruleset started with
 `delete table ip bastio`, which fails on the first apply on a fresh host (the table
-does not exist yet). It is now `destroy table ip bastio` (idempotent); the regression
+does not exist yet). The ruleset therefore starts with `destroy table ip bastio` (idempotent); the regression
 assertions are in `internal/peer/peer_test.go` and in the real connect flow here.
 
 By default the script brings up `deploy/docker-compose.yml` itself. To use existing services
@@ -185,17 +185,17 @@ reports a skip notice when it is still missing, never a pass); otherwise it is a
 | Reaper with two replicas: each peer cleaned up/released exactly once; a failed cleanup keeps the row; `(public_key, gateway)` unique, `DeletePeers` by session | PG test `internal/store/reaper_pg_test.go` (needs `BASTIO_TEST_PG_URL`, see below) + `ha.sh` (two replicas, lease released) |
 | Maintenance: the lease of a live peer is recreated automatically (Redis lost), time windows opening/closing are applied periodically, push only when the digest changes | `ha.sh`, unit `internal/api/maintenance_test.go` (`TestPeriodicReconcileAppliesTimeWindow`, `TestReconcileEnqueuesOnlyChangedGatewayPeers`) |
 | Changing members/renaming/deleting a group, disabling/enabling a user, and login re-apply the firewall; renaming/deleting a group referenced by a rule → `409 group_in_use`; the (user) `policy_version` changes when membership changes | `gateway.sh` (a peer via a gateway gets an empty `firewall_apply` when removed from the group) + unit `maintenance_test.go` (`TestGroupMutationsReconcile`, `TestStreamVersionChangesOnMembership`) |
-| Gateway queue: dead letter (`nack`) after 5 attempts, later commands are still delivered, no longer in `/gateway/commands`; a later command for the same target is held back when an earlier one fails | `gateway.sh` + unit `cmd/bastiogw/main_test.go` (`TestPoisonCommandsDoNotWedgeQueue`, `TestNackAttemptsReportsRealTally`; real attempts = 5 and validated 1..1000 in `gateway.sh`, `TestNackRecordsReportedAttempts`, `TestPlanBatchHoldsLaterCommandsForFailedTarget`) + PG test `gateway_pg_test.go` |
+| Gateway queue: dead letter (`nack`) after 5 attempts, later commands are still delivered, the nacked command leaves `/gateway/commands`; a later command for the same target is held back when an earlier one fails | `gateway.sh` + unit `cmd/bastiogw/main_test.go` (`TestPoisonCommandsDoNotWedgeQueue`, `TestNackAttemptsReportsRealTally`; real attempts = 5 and validated 1..1000 in `gateway.sh`, `TestNackRecordsReportedAttempts`, `TestPlanBatchHoldsLaterCommandsForFailedTarget`) + PG test `gateway_pg_test.go` |
 | Bootstrap token cannot take over an online gateway (409); admin arm → rebind with the same public key; a different key is still 409; single use; stale → rebind without admin | `gateway.sh` + PG test `internal/store/gateway_pg_test.go` |
 | `/gateway/register` validates interface/endpoint/public_key/name | `gateway.sh` + unit `maintenance_test.go` |
 | Auth: refresh extends the session (capped by the family), unknown token ≠ reuse, reuse calls the peer cleanup hook, `Revoke` ignores a rotated access token, a disabled user cannot log in/refresh, internal errors are not exposed to the client | unit `internal/auth/lifecycle_test.go`, `internal/api/lifecycle_test.go` |
 | Admin: removed from `bastio-admins` → old JWT gets `403 admin_forbidden`; a local group with the same name as the admin group is rejected; `UpsertUser` does not turn a local group into idp | unit `internal/api/lifecycle_test.go`; PG test `internal/auth/pg_test.go` |
 | Production config: OIDC issuer/endpoint must be https (escape hatch `BASTIO_OIDC_ALLOW_INSECURE_ISSUER` only for non-public hosts), bootstrap token ≥32 characters, `BASTIO_ADMIN_TTL` ≤ 12h | unit `internal/config/config_test.go` |
 | Rate limit behind a proxy: `BASTIO_TRUSTED_PROXIES`, X-Forwarded-For trusted only from a trusted proxy, IPv6 /64, `/gateway/register` + `/logout` are scoped; two clients behind the same proxy are counted separately, the second replica shares the Redis counter | unit `internal/api/ratelimit_test.go`, `ha.sh` |
-| `POST /logout` with a refresh token (CLI) still cleans up the session's peers (previously only an access token could find the session) | unit `internal/api/lifecycle_test.go` (`TestLogoutWithRefreshTokenStillCleansPeers`), `internal/auth/lifecycle_test.go` (`TestSessionForToken`) |
+| `POST /logout` with a refresh token (CLI) still cleans up the session's peers (the session is found from either token type) | unit `internal/api/lifecycle_test.go` (`TestLogoutWithRefreshTokenStillCleansPeers`), `internal/auth/lifecycle_test.go` (`TestSessionForToken`) |
 | A disabled user cannot complete a new device login (`403 user_disabled`, no session created); the connect-time check is kept as defense in depth | `main.sh` + unit `internal/auth/lifecycle_test.go`, `hardening_test.go` |
 | Guest boots with KVM, kernel/cpu differ from the host, WireGuard crypto in the guest | `vm/dataplane-vm.sh` |
-| nftables enforces in the guest kernel (TCP/UDP/ICMP, policy change, IPv6, counters) using the ruleset generated by the production renderer (`e2e/dataplane/fwrender` baked into the initramfs, no longer hand-copied); restart with an "empty client list" still drops the VPN interface | `vm/dataplane-vm.sh` |
+| nftables enforces in the guest kernel (TCP/UDP/ICMP, policy change, IPv6, counters) using the ruleset generated by the production renderer (`e2e/dataplane/fwrender` baked into the initramfs, not a hand-copied ruleset); restart with an "empty client list" still drops the VPN interface | `vm/dataplane-vm.sh` |
 
 ## Tests that need PostgreSQL (gated)
 
