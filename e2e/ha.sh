@@ -13,7 +13,10 @@ e2e_services_up
 
 e2e_start_fakeidp
 
-export BASTIO_OIDC_ISSUER=http://localhost:8089/realms/bastio
+export BASTIO_OIDC_ISSUER=http://localhost:8089
+export BASTIO_OIDC_CLIENT_ID=bastio
+export BASTIO_OIDC_CLIENT_SECRET=fake-client-secret
+export BASTIO_ADMIN_EMAILS=alice@example.com
 export BASTIO_DEV_MODE=1
 export BASTIO_DATABASE_URL="${BASTIO_DATABASE_URL:-postgres://bastio:bastio@localhost:5432/$E2E_DB_NAME?sslmode=disable}"
 export BASTIO_REDIS_ADDR="${BASTIO_REDIS_ADDR:-localhost:6379}"
@@ -26,6 +29,7 @@ export BASTIO_REAPER_INTERVAL=1s
 export BASTIO_TRUSTED_PROXIES=127.0.0.0/8,::1/128
 export XDG_CONFIG_HOME="$E2E_BIN/config"
 export BASTIO_API_URL="http://localhost:${BASTIO_SERVER_ADDR##*:}"
+export BASTIO_SERVER_PUBLIC_URL="$BASTIO_API_URL"
 
 "$E2E_BIN/bastiod" >"$E2E_BIN/bastiod.log" 2>&1 & BASTIO_PID=$!
 e2e_wait_http "$BASTIO_API_URL/healthz"
@@ -35,6 +39,7 @@ BASTIO_SERVER_ADDR=:18092 "$E2E_BIN/bastiod" >"$E2E_BIN/bastiod2.log" 2>&1 & VPN
 e2e_wait_http "http://localhost:18092/healthz"
 e2e_truncate
 e2e_admin_token_forget
+e2e_seed_engineering
 # The previous script may have used a 1-minute maintenance interval; its
 # lock has a 48s TTL, while this script runs maintenance every second. All
 # previous control planes were stopped above, so clear the stale lock.
@@ -42,7 +47,7 @@ e2e_redis DEL bastio:maintenance:lock >/dev/null 2>&1 || true
 
 e2e_assert "readyz with postgres + redis" e2e_contains "$(curl -fsS "$BASTIO_API_URL/readyz")" '"status":"ready"'
 
-e2e_log "policy + SSO"
+e2e_log "policy + login"
 cat >"$E2E_BIN/rule.json" <<'JSON'
 {"name":"e2e-ha","priority":10,"effect":"allow","subjects":{"groups":["engineering"]},"destinations":["10.10.0.0/16"],"full_tunnel":false}
 JSON
@@ -51,14 +56,14 @@ curl -fsS -X POST -H "Authorization: Bearer $(e2e_admin_token)" -H 'Content-Type
 
 e2e_log "rate limits count real clients behind a trusted proxy"
 for _ in $(seq 1 30); do
-  curl -s -o /dev/null -X POST -H 'X-Forwarded-For: 203.0.113.7' "$BASTIO_API_URL/device/code"
+  curl -s -o /dev/null -H 'X-Forwarded-For: 203.0.113.7' "$BASTIO_API_URL/auth/google/start?context=cli"
 done
-FLOOD=$(curl -s -o /dev/null -w '%{http_code}' -X POST -H 'X-Forwarded-For: 203.0.113.7' "$BASTIO_API_URL/device/code")
+FLOOD=$(curl -s -o /dev/null -w '%{http_code}' -H 'X-Forwarded-For: 203.0.113.7' "$BASTIO_API_URL/auth/google/start?context=cli")
 e2e_assert "the abusive client behind the proxy gets 429" test "$FLOOD" = 429
-OTHER=$(curl -s -o /dev/null -w '%{http_code}' -X POST -H 'X-Forwarded-For: 198.51.100.9' "$BASTIO_API_URL/device/code")
+OTHER=$(curl -s -o /dev/null -w '%{http_code}' -H 'X-Forwarded-For: 198.51.100.9' "$BASTIO_API_URL/auth/google/start?context=cli")
 e2e_assert "another client behind the same proxy is NOT limited" test "$OTHER" != 429
 e2e_assert "the second replica shares the Redis counter (same client is limited there too)" \
-  test "$(curl -s -o /dev/null -w '%{http_code}' -X POST -H 'X-Forwarded-For: 203.0.113.7' http://localhost:18092/device/code)" = 429
+  test "$(curl -s -o /dev/null -w '%{http_code}' -H 'X-Forwarded-For: 203.0.113.7' http://localhost:18092/auth/google/start?context=cli)" = 429
 # Clear the buckets this section filled so the rest of the script (and the
 # next one) starts clean.
 for k in $(e2e_redis --scan --pattern 'bastio:ratelimit:*'); do e2e_redis DEL "$k" >/dev/null; done

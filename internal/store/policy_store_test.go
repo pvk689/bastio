@@ -145,20 +145,13 @@ func TestGroupMembersSQLJoinsUsersOrderedByEmail(t *testing.T) {
 	}
 }
 
-func TestUserHasIdPGroupSQLScopesUserGroupAndSource(t *testing.T) {
-	for _, want := range []string{
-		`JOIN "groups" g ON g.id = ug.group_id`,
-		"ug.user_id = $1::uuid",
-		"g.name = $2",
-		"g.source = 'idp'",
-		"SELECT EXISTS",
-	} {
-		if !strings.Contains(userHasIdPGroupSQL, want) {
-			t.Errorf("userHasIdPGroupSQL missing %q:\n%s", want, userHasIdPGroupSQL)
+func TestUserEmailSQLScopesByID(t *testing.T) {
+	// Admin rights are decided by the email allowlist, so the lookup must be a
+	// direct, indexed read of the user's current email.
+	for _, want := range []string{"SELECT email FROM users", "WHERE id = $1::uuid"} {
+		if !strings.Contains(userEmailSQL, want) {
+			t.Errorf("userEmailSQL missing %q:\n%s", want, userEmailSQL)
 		}
-	}
-	if strings.Contains(userHasIdPGroupSQL, "$1 = ug.user_id") {
-		t.Fatalf("UUID cast must stay on the parameter side:\n%s", userHasIdPGroupSQL)
 	}
 }
 
@@ -206,11 +199,11 @@ func TestValidGroupSource(t *testing.T) {
 	}
 }
 
-// TestUpsertUserOnlyClearsIdPMemberships guards the auth invariant: an SSO
-// login replaces IdP group memberships but must keep admin-assigned local
-// groups. The check reads the SQL in internal/auth/pgstore.go because that
-// package has no DB-less seam; the store package owns this regression test.
-func TestUpsertUserOnlyClearsIdPMemberships(t *testing.T) {
+// UpsertUser must only refresh the profile: groups are admin-assigned now and
+// device posture is no longer populated, so an SSO login must not delete
+// memberships or overwrite a legacy posture value. The check reads the SQL in
+// internal/auth/pgstore.go because that package has no DB-less seam.
+func TestUpsertUserOnlyRefreshesTheProfile(t *testing.T) {
 	_, thisFile, _, ok := runtime.Caller(0)
 	if !ok {
 		t.Fatal("cannot locate test file")
@@ -219,14 +212,28 @@ func TestUpsertUserOnlyClearsIdPMemberships(t *testing.T) {
 	if err != nil {
 		t.Fatalf("read auth/pgstore.go: %v", err)
 	}
-	flat := strings.Join(strings.Fields(string(src)), " ")
-
-	const del = "DELETE FROM user_groups WHERE user_id = $1"
-	if n := strings.Count(flat, del); n != 1 {
-		t.Fatalf("expected exactly one user_groups delete in UpsertUser, found %d", n)
+	text := string(src)
+	start := strings.Index(text, "func (p *pgStore) UpsertUser")
+	if start < 0 {
+		t.Fatal("UpsertUser not found")
 	}
-	const want = del + ` AND group_id IN (SELECT id FROM "groups" WHERE source = 'idp')`
-	if !strings.Contains(flat, want) {
-		t.Fatalf("UpsertUser must only delete IdP memberships; want SQL:\n%s", want)
+	body := text[start:]
+	if next := strings.Index(body[1:], "\nfunc "); next >= 0 {
+		body = body[:next+1]
+	}
+	flat := strings.Join(strings.Fields(body), " ")
+	for _, forbidden := range []string{"user_groups", "DELETE FROM", "device_posture"} {
+		if strings.Contains(flat, forbidden) {
+			t.Fatalf("UpsertUser must not touch %q:\n%s", forbidden, flat)
+		}
+	}
+	for _, want := range []string{
+		"INSERT INTO users (external_subject, email, display_name, last_login_at)",
+		"ON CONFLICT (external_subject) DO UPDATE",
+		"last_login_at = now()",
+	} {
+		if !strings.Contains(flat, want) {
+			t.Errorf("UpsertUser is missing %q", want)
+		}
 	}
 }

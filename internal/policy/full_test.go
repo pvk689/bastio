@@ -358,8 +358,7 @@ func TestVersionChangesWithSubjects(t *testing.T) {
 func TestValidateRule(t *testing.T) {
 	valid := Rule{Name: "ok", Effect: "allow", Enabled: true,
 		Destinations: []string{"10.0.0.0/8"}, Ports: []int{443},
-		TimeWindow:    &TimeWindow{Start: "09:00", End: "17:00"},
-		DevicePosture: map[string]string{"min_client_version": "0.2.0"}}
+		TimeWindow: &TimeWindow{Start: "09:00", End: "17:00"}}
 	if err := ValidateRule(valid); err != nil {
 		t.Fatalf("valid rule rejected: %v", err)
 	}
@@ -369,7 +368,7 @@ func TestValidateRule(t *testing.T) {
 		"port":    func(r *Rule) { r.Ports = []int{70000} },
 		"time":    func(r *Rule) { r.TimeWindow = &TimeWindow{Start: "25:00", End: "17:00"} },
 		"day":     func(r *Rule) { r.TimeWindow = &TimeWindow{Start: "09:00", End: "17:00", Days: []string{"Monday"}} },
-		"version": func(r *Rule) { r.DevicePosture = map[string]string{"min_client_version": "nope"} },
+		"posture": func(r *Rule) { r.DevicePosture = map[string]string{"managed": "true"} },
 	} {
 		t.Run(name, func(t *testing.T) {
 			r := valid
@@ -411,6 +410,8 @@ func TestEvaluateFullInvalidValues(t *testing.T) {
 		t.Fatal("expected error for invalid destination IP")
 	}
 
+	// Stored posture rules still go through the evaluation-time validator
+	// (which stays permissive) but the invalid value itself still fails.
 	badPosture := in
 	badPosture.Rules = []Rule{{ID: "bad-posture", Effect: "allow", Enabled: true,
 		Subjects: Subjects{Users: []string{"*"}}, DevicePosture: map[string]string{"min_client_version": "nope"}}}

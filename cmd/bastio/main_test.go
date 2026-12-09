@@ -585,17 +585,15 @@ func TestMultiProfileStateRoundTrip(t *testing.T) {
 }
 
 func TestLoginJSONWritesOnlyJSONObjectToStdout(t *testing.T) {
+	var loginBody map[string]any
 	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		switch r.URL.Path {
-		case "/device/code":
-			_, _ = io.WriteString(w, `{"device_code":"dc","user_code":"ABCD-1234",`+
-				`"verification_uri":"http://verify","expires_in":600}`)
-		case "/token":
-			_, _ = io.WriteString(w, `{"access_token":"at","refresh_token":"rt","expires_in":3600,`+
-				`"user":{"user_id":"u1","email":"alice@example.com","groups":["bastio-admins"]}}`)
-		default:
+		if r.URL.Path != "/auth/login" || r.Method != http.MethodPost {
 			http.NotFound(w, r)
+			return
 		}
+		_ = json.NewDecoder(r.Body).Decode(&loginBody)
+		_, _ = io.WriteString(w, `{"access_token":"at","refresh_token":"rt","expires_in":3600,`+
+			`"user":{"user_id":"u1","email":"alice@example.com","groups":[]}}`)
 	}))
 	defer ts.Close()
 	t.Setenv("BASTIO_API_URL", ts.URL)
@@ -608,7 +606,7 @@ func TestLoginJSONWritesOnlyJSONObjectToStdout(t *testing.T) {
 	cmd := loginCmd()
 	cmd.SetOut(&stdout)
 	cmd.SetErr(&stderr)
-	cmd.SetArgs(nil)
+	cmd.SetArgs([]string{"--code", "ABCD-EFGH"})
 	if err := cmd.Execute(); err != nil {
 		t.Fatal(err)
 	}
@@ -619,8 +617,16 @@ func TestLoginJSONWritesOnlyJSONObjectToStdout(t *testing.T) {
 	if got["logged_in"] != true || got["user"] != "alice@example.com" {
 		t.Fatalf("login JSON = %v", got)
 	}
+	if loginBody["code"] != "ABCD-EFGH" {
+		t.Fatalf("login request body = %v", loginBody)
+	}
 	if strings.Contains(stdout.String(), "Open ") || strings.Contains(stdout.String(), "Logged in") {
 		t.Fatalf("human-readable progress leaked into stdout: %q", stdout.String())
+	}
+	// Instructions belong on stderr; the URL is always printed so a headless
+	// user can open it themselves.
+	if !strings.Contains(stderr.String(), "/auth/google/start?context=cli") {
+		t.Fatalf("login URL missing from stderr: %q", stderr.String())
 	}
 }
 

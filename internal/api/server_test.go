@@ -6,6 +6,7 @@ import (
 	"errors"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"strings"
 	"testing"
 
@@ -13,23 +14,47 @@ import (
 )
 
 type fakeAuth struct {
-	device    *auth.DeviceCode
-	deviceErr error
-	poll      *auth.Tokens
-	pollErr   error
-	identity  *auth.Identity
-	token     string
-	revokeErr error
-	revoked   string
+	loginURL     string
+	startErr     error
+	lastContext  auth.LoginContext
+	finish       *auth.LoginResult
+	finishErr    error
+	tokens       *auth.Tokens
+	loginErr     error
+	identity     *auth.Identity
+	token        string
+	revokeErr    error
+	revoked      string
+	adminErr     error
+	adminContext auth.LoginContext
 }
 
-func (f *fakeAuth) StartDevice(context.Context) (*auth.DeviceCode, error) {
-	return f.device, f.deviceErr
+func (f *fakeAuth) StartLogin(_ context.Context, loginContext auth.LoginContext) (string, error) {
+	f.lastContext = loginContext
+	return f.loginURL, f.startErr
 }
-func (f *fakeAuth) PollDevice(context.Context, string) (*auth.Tokens, error) {
-	return f.poll, f.pollErr
+func (f *fakeAuth) FinishLogin(context.Context, string, string) (*auth.LoginResult, error) {
+	return f.finish, f.finishErr
 }
-func (f *fakeAuth) Refresh(context.Context, string) (*auth.Tokens, error) { return f.poll, f.pollErr }
+func (f *fakeAuth) Login(context.Context, string) (*auth.Tokens, error) {
+	return f.tokens, f.loginErr
+}
+func (f *fakeAuth) ConsumeLoginCode(context.Context, string) (*auth.Identity, auth.LoginContext, error) {
+	if f.adminErr != nil {
+		return nil, "", f.adminErr
+	}
+	if f.identity == nil {
+		return nil, auth.ContextUI, auth.ErrInvalidLoginCode
+	}
+	ctx := f.adminContext
+	if ctx == "" {
+		ctx = auth.ContextUI
+	}
+	return f.identity, ctx, nil
+}
+func (f *fakeAuth) Refresh(context.Context, string) (*auth.Tokens, error) {
+	return f.tokens, f.loginErr
+}
 func (f *fakeAuth) Validate(_ context.Context, tok string) (*auth.Identity, error) {
 	if tok != f.token || f.identity == nil {
 		return nil, auth.ErrInvalidToken
@@ -61,38 +86,152 @@ func postJSON(t *testing.T, url, body string) (*http.Response, map[string]any) {
 	return resp, out
 }
 
-func TestDeviceCodeEndpoint(t *testing.T) {
-	ts := newTestServer(t, &fakeAuth{device: &auth.DeviceCode{
-		DeviceCode: "dc", UserCode: "ABCD-1234", VerificationURI: "http://idp/device", ExpiresIn: 600,
-	}})
-	resp, out := postJSON(t, ts.URL+"/device/code", `{}`)
-	if resp.StatusCode != http.StatusOK {
-		t.Fatalf("status %d: %v", resp.StatusCode, out)
+func getNoRedirect(t *testing.T, url string) *http.Response {
+	t.Helper()
+	hc := &http.Client{CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
+	resp, err := hc.Get(url)
+	if err != nil {
+		t.Fatal(err)
 	}
-	if out["user_code"] != "ABCD-1234" {
-		t.Fatalf("unexpected response %v", out)
+	return resp
+}
+
+func TestAuthGoogleStartRedirectsToIssuer(t *testing.T) {
+	a := &fakeAuth{loginURL: "https://accounts.google.com/o/oauth2/v2/auth?client_id=x"}
+	ts := newTestServer(t, a)
+	resp := getNoRedirect(t, ts.URL+"/auth/google/start?context=cli")
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusFound {
+		t.Fatalf("status %d, want 302", resp.StatusCode)
+	}
+	if loc := resp.Header.Get("Location"); loc != a.loginURL {
+		t.Fatalf("Location = %q, want %q", loc, a.loginURL)
+	}
+	if resp.Header.Get("Cache-Control") != "no-store" {
+		t.Fatal("the login redirect must not be cached")
+	}
+	if a.lastContext != auth.ContextCLI {
+		t.Fatalf("context = %q", a.lastContext)
+	}
+
+	getNoRedirect(t, ts.URL+"/auth/google/start?context=ui").Body.Close()
+	if a.lastContext != auth.ContextUI {
+		t.Fatalf("UI context not forwarded: %q", a.lastContext)
 	}
 }
 
-func TestTokenEndpointPendingAndSuccess(t *testing.T) {
-	a := &fakeAuth{pollErr: auth.ErrPending}
+func TestAuthGoogleCallbackRendersCLICode(t *testing.T) {
+	a := &fakeAuth{finish: &auth.LoginResult{
+		User:    &auth.Identity{Email: "alice@example.com"},
+		Context: auth.ContextCLI, Code: "ABCD-EFGH",
+	}}
 	ts := newTestServer(t, a)
-	resp, out := postJSON(t, ts.URL+"/token", `{"grant_type":"device_code","device_code":"dc"}`)
-	if resp.StatusCode != http.StatusConflict || out["error"] != "authorization_pending" {
-		t.Fatalf("pending: status %d body %v", resp.StatusCode, out)
+	resp, err := http.Get(ts.URL + "/auth/google/callback?state=s&code=c")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("status %d", resp.StatusCode)
+	}
+	var sb strings.Builder
+	buf := make([]byte, 4096)
+	for {
+		n, err := resp.Body.Read(buf)
+		sb.Write(buf[:n])
+		if err != nil {
+			break
+		}
+	}
+	if !strings.Contains(sb.String(), "ABCD-EFGH") || !strings.Contains(sb.String(), "Paste this code") {
+		t.Fatalf("callback page does not show the code: %s", sb.String())
+	}
+	if resp.Header.Get("Cache-Control") != "no-store" {
+		t.Fatal("the code page must not be cached")
+	}
+}
+
+func TestAuthGoogleCallbackUIRedirects(t *testing.T) {
+	cfg := testAdminConfig()
+	a := &fakeAuth{finish: &auth.LoginResult{
+		User: &auth.Identity{Email: "alice@example.com"}, Context: auth.ContextUI, Code: "WXYZ-2345",
+	}}
+	s := New(cfg, a, nil, nil, nil, nil, "serverpub")
+	ts := httptest.NewServer(s.Handler())
+	t.Cleanup(ts.Close)
+
+	resp := getNoRedirect(t, ts.URL+"/auth/google/callback?state=s&code=c")
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusFound {
+		t.Fatalf("status %d, want 302", resp.StatusCode)
+	}
+	loc, err := url.Parse(resp.Header.Get("Location"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.HasSuffix(loc.Path, "/ui/") || loc.Query().Get("login_code") != "WXYZ-2345" {
+		t.Fatalf("redirect = %q", resp.Header.Get("Location"))
+	}
+}
+
+func TestAuthGoogleCallbackStateRejected(t *testing.T) {
+	ts := newTestServer(t, &fakeAuth{finishErr: auth.ErrInvalidLoginState})
+	resp, err := http.Get(ts.URL + "/auth/google/callback?state=old&code=c")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusBadRequest {
+		t.Fatalf("replayed/expired state: status %d, want 400", resp.StatusCode)
+	}
+}
+
+func TestLoginEndpoint(t *testing.T) {
+	a := &fakeAuth{tokens: &auth.Tokens{AccessToken: "access", RefreshToken: "refresh", ExpiresIn: 28800,
+		User: &auth.Identity{UserID: "u1", Email: "u@example.com"}}}
+	ts := newTestServer(t, a)
+	resp, out := postJSON(t, ts.URL+"/auth/login", `{"code":"ABCD-EFGH"}`)
+	if resp.StatusCode != http.StatusOK || out["access_token"] != "access" {
+		t.Fatalf("status %d body %v", resp.StatusCode, out)
 	}
 
-	a.pollErr = nil
-	a.poll = &auth.Tokens{AccessToken: "access", RefreshToken: "refresh", ExpiresIn: 28800,
-		User: &auth.Identity{UserID: "u1", Email: "u@example.com"}}
-	resp, out = postJSON(t, ts.URL+"/token", `{"grant_type":"device_code","device_code":"dc"}`)
-	if resp.StatusCode != http.StatusOK || out["access_token"] != "access" {
-		t.Fatalf("success: status %d body %v", resp.StatusCode, out)
+	a.loginErr = auth.ErrInvalidLoginCode
+	resp, out = postJSON(t, ts.URL+"/auth/login", `{"code":"nope"}`)
+	if resp.StatusCode != http.StatusUnauthorized || out["error"] != "invalid_grant" {
+		t.Fatalf("invalid code: status %d body %v", resp.StatusCode, out)
+	}
+
+	a.loginErr = auth.ErrUserDisabled
+	resp, out = postJSON(t, ts.URL+"/auth/login", `{"code":"ABCD-EFGH"}`)
+	if resp.StatusCode != http.StatusForbidden || out["error"] != "user_disabled" {
+		t.Fatalf("disabled: status %d body %v", resp.StatusCode, out)
+	}
+
+	resp, _ = postJSON(t, ts.URL+"/auth/login", `{}`)
+	if resp.StatusCode != http.StatusBadRequest {
+		t.Fatalf("missing code: status %d, want 400", resp.StatusCode)
+	}
+}
+
+func TestDeviceGrantIsGone(t *testing.T) {
+	ts := newTestServer(t, &fakeAuth{})
+	resp, out := postJSON(t, ts.URL+"/token", `{"grant_type":"device_code","device_code":"dc"}`)
+	if resp.StatusCode != http.StatusBadRequest || out["error"] != "unsupported_grant_type" {
+		t.Fatalf("device grant: status %d body %v", resp.StatusCode, out)
+	}
+	// The old device endpoint is not routed at all.
+	dc, err := http.Post(ts.URL+"/device/code", "application/json", strings.NewReader(`{}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer dc.Body.Close()
+	if dc.StatusCode != http.StatusNotFound && dc.StatusCode != http.StatusMethodNotAllowed {
+		t.Fatalf("POST /device/code = %d, want 404", dc.StatusCode)
 	}
 }
 
 func TestTokenEndpointRefreshReuse(t *testing.T) {
-	ts := newTestServer(t, &fakeAuth{pollErr: auth.ErrReuseDetected})
+	ts := newTestServer(t, &fakeAuth{loginErr: auth.ErrReuseDetected})
 	resp, out := postJSON(t, ts.URL+"/token", `{"grant_type":"refresh_token","refresh_token":"r"}`)
 	if resp.StatusCode != http.StatusUnauthorized || out["error"] != "reuse_detected" {
 		t.Fatalf("status %d body %v", resp.StatusCode, out)
@@ -156,15 +295,14 @@ func TestAuthErrorMappingAllCodes(t *testing.T) {
 		err    error
 		status int
 	}{
-		{auth.ErrPending, http.StatusConflict},
-		{auth.ErrExpired, http.StatusGone},
-		{auth.ErrDenied, http.StatusForbidden},
 		{auth.ErrReuseDetected, http.StatusUnauthorized},
+		{auth.ErrInvalidToken, http.StatusUnauthorized},
+		{auth.ErrUserDisabled, http.StatusForbidden},
 		{errors.New("boom"), http.StatusBadGateway},
 	}
 	for _, tc := range cases {
-		ts := newTestServer(t, &fakeAuth{pollErr: tc.err})
-		resp, _ := postJSON(t, ts.URL+"/token", `{"device_code":"dc"}`)
+		ts := newTestServer(t, &fakeAuth{loginErr: tc.err})
+		resp, _ := postJSON(t, ts.URL+"/token", `{"grant_type":"refresh_token","refresh_token":"r"}`)
 		if resp.StatusCode != tc.status {
 			t.Errorf("err %v: got %d want %d", tc.err, resp.StatusCode, tc.status)
 		}

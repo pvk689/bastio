@@ -37,7 +37,7 @@ func policyDigest(cp peer.ClientPolicy) string {
 // atomic ruleset for the embedded data plane, one firewall_apply command per
 // changed remote peer. It returns the evaluated peers (the maintenance loop
 // reuses them) and the number of failures. Triggers: rule change, group
-// membership/rename/delete, user disable/enable, login (fresh IdP groups) and
+// membership/rename/delete, user disable/enable, login (fresh profile) and
 // the periodic pass that applies time windows.
 func (s *Server) reconcile(ctx context.Context, opts reconcileOpts) ([]enforcedPeer, int) {
 	ctx, cancel := s.detached(ctx)

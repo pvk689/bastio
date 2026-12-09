@@ -15,16 +15,17 @@ UI, and verifying everything before going live. It complements
 
 ```
  Admin browser ── /ui/ ─────────────┐
- Bastio clients ── /device/code,/token │
+ Bastio clients ── /auth/*,/token    │
                /sessions,/policy/stream
                                     ▼
                      bastiod (stateless, 1..N replicas)
                        │        │        │
           ┌────────────┘        │        └────────────┐
           ▼                     ▼                     ▼
-    PostgreSQL              Redis              IdP (Keycloak/OIDC)
-    users, groups,          device codes,      device flow, userinfo
-    rules, sessions,        token index,       groups + posture claims
+    PostgreSQL              Redis              Google (OIDC issuer)
+    users, groups,          login state,       authorization code + PKCE,
+    rules, sessions,        token index,       RS256 ID tokens, JWKS
+    peers, leases,          IP leases,
     peers, leases,          IP leases,
     gateway_commands,       rate limits
     audit_events
@@ -42,8 +43,9 @@ UI, and verifying everything before going live. It complements
   them with `wgctrl` + nftables on the machine it runs on. Each session has one
   peer/lease per gateway serving that destination.
 - **Admin UI**: static assets embedded in `bastiod`, served at `/ui/` (not under
-  `/admin/*`, to avoid the rate limit). Sign in via SSO device flow and
-  exchange the token for a short-lived admin JWT.
+  `/admin/*`, to avoid the rate limit). Sign in with Google (`context=ui`) and
+  exchange the one-time login code for a short-lived admin JWT (the UI handoff is
+  phase 2; the API side is ready).
 
 ## 2. Prerequisites
 
@@ -51,8 +53,8 @@ UI, and verifying everything before going live. It complements
 | --- | --- |
 | Build | Go 1.27+, Docker + Compose v2. Node is only needed when editing the UI (`make build-ui`); `web/admin/dist` is committed. |
 | PostgreSQL | 16+ (migrations run automatically, with an advisory lock). Use managed/multi-AZ in production. |
-| Redis | 7+; device codes, token index, IP leases and rate limits. Enable persistence. |
-| IdP | OIDC supporting the **Device Authorization Grant (RFC 8628)** and returning `groups` + posture claims via userinfo. |
+| Redis | 7+; OIDC login state, one-time codes, token index, IP leases and rate limits. Enable persistence. |
+| IdP | **Google** OAuth client of type Web application (client id + secret, redirect URI `{public_url}/auth/google/callback`). Personal Gmail is allowed. |
 | TLS | `server.public_url` must be HTTPS; either a cert/key for `bastiod`, or a trusted TLS-terminating proxy (`BASTIO_TLS_UPSTREAM=1`). |
 | Data plane | Linux host with the WireGuard kernel module (`wg`), `nft`, `ip_forward` enabled by you, and return route/SNAT. The `bastiod` container does **not** have this capability by default. |
 | Network | TCP to `bastiod` (443 via proxy), UDP to the WireGuard endpoint (default `51820`) of the embedded gateway/gateways. |
@@ -61,7 +63,7 @@ UI, and verifying everything before going live. It complements
 ## 3. Quick dev setup (not production)
 
 ```bash
-make dev-up                            # postgres + redis + keycloak (:8088, admin/admin)
+make dev-up                            # postgres + redis (the old compose still starts Keycloak; unused)
 cp config.example.yaml config.yaml     # optional
 make check                             # validate config, no DB needed
 make migrate                           # apply migrations (idempotent)
@@ -69,24 +71,26 @@ make build                             # bin/bastiod, bin/bastio, bin/bastiogw
 BASTIO_DEV_MODE=1 make run                # dev: fake WireGuard + noop firewall
 ```
 
-Open `http://localhost:8080/ui/`. With Keycloak, create the realm `bastio`, the
-public client `bastio-cli` (enable Device authorization grant) and the `groups`
-mapper as in §4.
-Instead of Keycloak you can use a mock IdP for dev/test:
+Use a mock IdP for dev/test (no Google credentials needed): it speaks the same
+authorization-code + PKCE flow and signs real RS256 ID tokens.
 
 ```bash
 make build-idp
-./bin/fakeidp                          # :8089, localhost only; approves issued device codes
-BASTIO_DEV_MODE=1 BASTIO_OIDC_ISSUER=http://localhost:8089/realms/bastio \
+./bin/fakeidp                          # :8089, localhost only, default user alice
+BASTIO_DEV_MODE=1 BASTIO_OIDC_ISSUER=http://localhost:8089 \
+  BASTIO_OIDC_CLIENT_ID=bastio BASTIO_OIDC_CLIENT_SECRET=fake-client-secret \
+  BASTIO_ADMIN_EMAILS=alice@example.com \
+  BASTIO_SERVER_PUBLIC_URL=http://localhost:18080 \
   BASTIO_SERVER_ADDR=:18080 ./bin/bastiod
-# approve: curl 'http://localhost:8089/approve?code=<device_code>'
-# ?user=bob for a regular user (not in bastio-admins) to try the 403
+# then: ./bin/bastio login --code "$(e2e_login_code ...)" or open the printed URL
+# ?user=bob selects a regular user (not in BASTIO_ADMIN_EMAILS) to try the 403
 ```
 
-`fakeidp` is for dev/E2E **only** (random device codes, it only approves codes it
-issued itself; unknown grant → `invalid_grant`). When `BASTIO_FAKEIDP_PUBLIC_URL` is not
-localhost, it **refuses to start** without `BASTIO_FAKEIDP_APPROVE_SECRET`, `/approve`
-requires that secret (basic-auth password or the `X-Approve-Secret` header) and the default user is
+`fakeidp` is for dev/E2E **only** (random one-time codes, client id/secret, redirect
+URI and PKCE are verified; a code can be exchanged once). When
+`BASTIO_FAKEIDP_PUBLIC_URL` is a public host, it **refuses to start** without
+`BASTIO_FAKEIDP_APPROVE_SECRET`, `/authorize` requires that secret (basic-auth
+password or the `X-Approve-Secret` header) and the default user is
 `bob` (not admin); see §4.6. In dev mode, `bastiod` uses a fixed admin JWT
 secret (`config.DevAdminJWTSecret`) so replicas can verify each other's tokens;
 this secret is rejected whenever `BASTIO_DEV_MODE` is not `1`.
@@ -229,83 +233,34 @@ make test-install    # 86 assertions: binary, Docker server, gateway join, check
 
 ### 4.6 Remote evaluation with fakeidp
 
-> **Warning:** `fakeidp` grants an identity to anyone who can call `/approve`. If it is public
-> without a secret, a stranger gets a tunnel + admin JWT, so `fakeidp`
-> **refuses to start** when `BASTIO_FAKEIDP_PUBLIC_URL` is not localhost and
-> `BASTIO_FAKEIDP_APPROVE_SECRET` is missing. It is a fake IdP; do not use it for real data.
+> **Warning:** `fakeidp` signs in whoever reaches `/authorize`. If it is public
+> without a secret, a stranger gets a tunnel (and possibly an admin JWT), so
+> `fakeidp` **refuses to start** when `BASTIO_FAKEIDP_PUBLIC_URL` is a public host
+> and `BASTIO_FAKEIDP_APPROVE_SECRET` is missing. It is a fake IdP; never use it
+> for real data.
 
-The installer does not install `fakeidp` (dev/E2E only). To evaluate on a remote host:
+`fakeidp` now implements the same authorization-code + PKCE flow as Google:
+discovery, `/authorize`, `/token`, `/jwks` and `/userinfo`, with real RS256 ID
+tokens. `?user=alice|bob` selects the identity. Because the browser must reach
+both the control plane and the fake IdP, the fake IdP needs a public URL of its
+own (e.g. a Caddy site or an nginx location) and must be reachable by `bastiod`
+through the issuer:
 
-- build/copy the `fakeidp` binary matching the host architecture to `/opt/bastio-server/fakeidp`, add a
-  `fakeidp` service to `docker-compose.yml` on the shared network `bastio_default` (`image: alpine:3.25`, mount the binary,
-  `ports: ["127.0.0.1:8089:8089"]`, `BASTIO_FAKEIDP_PUBLIC_URL=https://<domain>`,
-  `BASTIO_FAKEIDP_APPROVE_SECRET=<long random string>`), then set
-  `BASTIO_OIDC_ISSUER=http://fakeidp:8089/realms/bastio` in `.env` together with
-  `BASTIO_OIDC_ALLOW_INSECURE_ISSUER=1` (the installer adds it automatically when the issuer is `http://`): production
-  requires an `https` issuer, and this escape hatch only accepts non-public hosts (a single-label name like `fakeidp`, private IP,
-  loopback). An `http://` issuer on a public domain is still rejected by `bastiod`.
-- `/approve` requires that secret: basic-auth (any username, password = secret; the browser
-  prompts for it) or the `X-Approve-Secret` header. When public, the default user of `/approve` is `bob`
-  (not in `bastio-admins`); to grant admin you must deliberately add `&user=alice` (or set
-  `BASTIO_FAKEIDP_DEFAULT_USER=alice`). Device codes are random 128-bit values, and only issued codes can be
-  approved. Caddy should still add `basic_auth`/an IP allow-list for `/approve*` as a second layer.
-  E2E passes the secret via `e2e_approve` (`e2e/lib.sh`, variable `BASTIO_FAKEIDP_APPROVE_SECRET`).
-- `BASTIO_FAKEIDP_PUBLIC_URL` only changes the `verification_uri` returned to the browser; the issuer remains the service name
-  so bastiod calls it internally. You must not use `localhost` or a public IP as the issuer from inside a container.
-- `BASTIO_DEV_MODE=1` is not needed: the Docker install runs `BASTIO_EMBEDDED_DATAPLANE=0` by default
-  (control plane, still validating production: HTTPS public URL, `BASTIO_TLS_UPSTREAM`, strong
-  admin JWT secret). The real data plane lives on a gateway (`--mode=gateway`, §4.3). Only use `--dev` when you deliberately
-  want a fake data plane inside bastiod itself.
-- If the host already has a service occupying 443 (for example Caddy), set `BASTIO_INSTALL_HTTPS_PORT` and use a public URL
-  that includes the port. The health check runs `curl -k` against `https://127.0.0.1:<port>/healthz` in `self` mode.
-  If Caddy runs on the same host, nginx's proxy-mode port only needs to be open on `127.0.0.1`; set
-  `BASTIO_INSTALL_BIND=0.0.0.0` only when the proxy is on another machine.
-
-The cloud firewall only needs to open `80/tcp` + `443/tcp` (a reverse proxy such as Caddy) and `51820/udp` (WireGuard);
-the installer's nginx (e.g. `127.0.0.1:8443`) and fakeidp (`127.0.0.1:8089`) only need to be on localhost for the proxy.
-
-Example proxy chain for rate limiting by real client IP: Caddy writes `X-Forwarded-For` = client; nginx only trusts it
-from the proxy network (`set_real_ip_from <docker network>,127.0.0.1` + `real_ip_header X-Forwarded-For` +
-`real_ip_recursive on`) and then sends bastiod `X-Forwarded-For $remote_addr`; set bastiod's
-`BASTIO_TRUSTED_PROXIES` to that same network. Verify: Redis key `bastio:ratelimit:device_code:<client ip>`.
-
-Caddy terminates TLS (Let's Encrypt) for the domain, proxies `/approve*` to fakeidp and everything else to nginx,
-so clients do not need `SSL_CERT_FILE`:
-
-```bash
-export BASTIO_API_URL=https://vpn.example.com
-bastio login          # opens verification_uri https://vpn.example.com/approve?code=... to approve
-bastio connect --dry-run   # try without changing the network; dropping --dry-run needs root to set up wg0 + routes
-bastio status
-bastio disconnect && bastio logout
+```
+BASTIO_OIDC_ISSUER=https://idp.example.com
+BASTIO_OIDC_CLIENT_ID=bastio
+BASTIO_OIDC_CLIENT_SECRET=fake-client-secret
+BASTIO_FAKEIDP_PUBLIC_URL=https://idp.example.com
+BASTIO_FAKEIDP_APPROVE_SECRET=<long random string>
+BASTIO_ADMIN_EMAILS=alice@example.com
+BASTIO_OIDC_ALLOW_INSECURE_ISSUER=1   # only when the issuer itself is http on a private host
 ```
 
-UI: `https://vpn.example.com/ui/`. The corresponding configuration: `BASTIO_SERVER_PUBLIC_URL=https://vpn.example.com`
-in `.env`, `BASTIO_FAKEIDP_PUBLIC_URL=https://vpn.example.com` in the compose file, and
-`BASTIO_GW_CONTROL_URL=https://vpn.example.com` in `/etc/bastio-gateway.env`.
-
-Note: bastiod in the container has no embedded data plane (`BASTIO_EMBEDDED_DATAPLANE=0`,
-or a fake one with `--dev`). To run a real VPN: set up a
-gateway agent on the host itself (`network_mode: host` or run the binary as root), open
-`51820/udp`, create rules for the destination CIDRs (§10). The client then receives this gateway's profile and
-WireGuard/nftables run for real. One condition is mandatory: the agent's WireGuard interface must
-use **the very private key it sent at registration** (`gatewayDeviceConfig` in `cmd/bastiogw`),
-with the listen port taken from the endpoint; if the manager generates a different key itself, the client encrypts the handshake
-to a public key nobody holds. The agent also needs a return route to the lease subnet (`ip route replace <subnet> dev <iface>`)
-and `rp_filter=0` on the interface. The gateway can run as the systemd unit `bastio-gateway.service`
-(`/opt/bastio-gateway/`, env `/etc/bastio-gateway.env`) with a subnet (e.g. `198.51.100.0/24` or a private range) and
-destinations (e.g. `10.10.0.0/16`). For production: replace fakeidp with a real IdP (§5) and drop `--dev` if present.
-
-Rotating the Postgres password (embedded Docker). The `pgdata` volume only takes
-`POSTGRES_PASSWORD` on first init, so changing `.env`/compose alone does **not** change the real password.
-Order: back up `.env` + `docker-compose.yml` (0700) → generate a `[A-Za-z0-9._~-]` password of ≥32 characters
-on the server → `ALTER USER bastio PASSWORD '...'` via stdin of `docker compose exec -T postgres psql`
-(not placed in argv) → edit the DSN in `.env` **and** `POSTGRES_PASSWORD` in compose →
-`docker compose up -d postgres` then `up -d --force-recreate --no-deps bastiod-1 bastiod-2`. Verify
-that the old password is rejected **from another container over the network** (`docker run --network <net> postgres:16-alpine
-psql -h postgres`, `PGPASSWORD` via env): a 127.0.0.1 connection inside the postgres container itself is
-`trust` and always succeeds, so do not use it to verify. Rollback: `ALTER USER` back to the old password (taken from the backup),
-restore the two backup files, recreate postgres + bastiod.
+`/authorize` requires the approve secret (basic-auth password or
+`X-Approve-Secret`) whenever the fake IdP is public. The client id/secret defaults
+are `bastio` / `fake-client-secret` (`BASTIO_FAKEIDP_CLIENT_ID`,
+`BASTIO_FAKEIDP_CLIENT_SECRET`). Registering the fake IdP in the installer/compose
+is part of phase 2; for now add it manually.
 
 ### 4.7 Internet through the VPN (full tunnel)
 
@@ -343,61 +298,32 @@ On `disconnect`/`logout`, the Linux client must restore the original default rou
 removing the interface (`internal/tunnel.DownWithEndpoint`): if the interface is removed first, there is no route
 left to the control plane, so the revoke call fails and the peer/IP lease leaks.
 
-## 5. IdP configuration (Keycloak)
+## 5. IdP configuration (Google)
 
-1. Create the realm `bastio`.
-2. Client `bastio-cli`, access type **public**, enable **Device authorization grant**
-   and the redirect URI `http://localhost/*`.
-3. Client scope `groups` with a "Group Membership" mapper → claim `groups`.
-4. Add user attributes/mappers as claims from **userinfo**: `bastio_managed`
-   (bool), `bastio_client_version` (string), `bastio_device_os` (string). `X-Bastio-*` headers
-   sent by the client are ignored entirely; posture only trusts claims issued by the IdP.
-5. Create the IdP group `bastio-admins` and add the admin users to it. Only membership with
-   `source=idp` can exchange an access token for an admin JWT; creating a local group with the same
-   name is not enough, and admins cannot grant themselves the permission.
+Google is the only IdP; the control plane is a confidential OIDC web client.
 
-If the issuer does not use the standard Keycloak paths, explicitly set
-`BASTIO_OIDC_DEVICE_AUTH_ENDPOINT`, `BASTIO_OIDC_TOKEN_ENDPOINT` (userinfo is derived
-from the token endpoint when needed). Claim names can be changed via `BASTIO_OIDC_*_CLAIM`.
+1. In Google Cloud Console create (or reuse) a project and configure the **OAuth
+   consent screen**. Personal Gmail accounts are allowed: "Internal" is not
+   required and there is no `hd` restriction.
+2. Create **Credentials → OAuth client ID → Web application**.
+3. Authorized redirect URI: `https://<server.public_url>/auth/google/callback`.
+4. In `.env` set:
+   `BASTIO_OIDC_ISSUER=https://accounts.google.com` (default),
+   `BASTIO_OIDC_CLIENT_ID=...`, `BASTIO_OIDC_CLIENT_SECRET=...` and
+   `BASTIO_ADMIN_EMAILS=admin@example.com,ops@example.com` (case-insensitive
+   allowlist of the operators allowed into `/ui/` and the admin API).
+5. No IdP groups or posture claims exist. Users are created on first login with no
+   groups; assign local groups in the admin UI and reference them by name in rules.
+   Rules with a `device_posture` block are rejected (`400 invalid_rule`).
 
-### Google Workspace SSO
+Production validation fails closed if the issuer is not https, the client id/secret
+is empty, or the admin allowlist is empty.
 
-It works through Keycloak (or another OIDC/SAML broker) as the IdP that
-`bastiod` talks to directly; Google is Keycloak's upstream identity provider. The device flow is
-still Keycloak's, so the CLI/admin UI do not change, and all
-permissions still come from `source=idp` groups.
-
-Google OAuth cannot be plugged directly into `bastiod`, for these reasons:
-
-- `bastiod` derives device/token/userinfo from the issuer using Keycloak paths; userinfo
-  has **no override variable**. Google's endpoints are
-  `https://oauth2.googleapis.com/device/code`,
-  `https://oauth2.googleapis.com/token`,
-  `https://openidconnect.googleapis.com/v1/userinfo`.
-- Google returns `verification_url`, while the code only reads `verification_uri`.
-- Google's userinfo has **no `groups` claim**, nor posture claims
-  (`bastio_managed`, `bastio_client_version`, `bastio_device_os`). Both policy and admin
-  permission need groups from the IdP (`bastio-admins` must be `source=idp`); the Cloud OAuth API
-  does return groups, but only for Looker and in Pre-GA status.
-
-Recommended setup:
-
-1. In Keycloak, add a **Google** identity provider (OIDC), using the client ID/secret
-   from Google Cloud Console with an application of type TV/limited-input (device flow).
-2. Keep the device flow, the `bastio-cli` client and the `groups` mapper on the Keycloak side as before;
-   the user clicks "Sign in with Google" on the Keycloak login page when approving the code.
-3. Provision groups into Keycloak (Google Workspace Admin API / SCIM, or assign
-   manually) and then map them to the `groups` claim; map `bastio-admins` to the correct
-   admin accounts. Posture claims are issued by Keycloak (user attribute/mapper) and must not be
-   derived from client headers.
-4. If you need to restrict the domain, check the `hd` claim on Google/the Keycloak side;
-   `bastiod` does not currently check `hd` itself.
-
-To drop Keycloak entirely you would have to change the code: add an override/discovery for userinfo,
-accept `verification_url`, and fetch groups from the Google Workspace Admin API (service
-account + domain-wide delegation) and store them as `source=idp`; posture must still
-be provided by a trusted source. This change touches invariants 1/11
-in `AGENTS.md` and is not worth doing just to swap the sign-in provider.
+> **Phase 2:** the compose files, the pipe-to-shell installer and the admin UI in
+> this repository still describe Keycloak and the device flow (`deploy/` is
+> intentionally untouched in phase 1). Until they are updated, use a custom `.env`
+> with the variables above and drive the admin API with a `context=ui` login code
+> (see `docs/operations.md §4`). The API refuses a CLI code at `/admin/login`.
 
 ## 6. `bastiod` configuration
 
@@ -416,16 +342,15 @@ so **env wins over YAML**. Full sample: [`config.example.yaml`](../config.exampl
 | | `BASTIO_ALLOW_WEAK_DB_PASSWORD` | empty. `=1` waives the weak-password check for a throwaway database on a private network (the data-plane E2E uses it); never for a real deployment |
 | | `BASTIO_DB_MAX_CONNS` | `10` |
 | Redis | `BASTIO_REDIS_ADDR`, `BASTIO_REDIS_PASSWORD`, `BASTIO_REDIS_DB` | `localhost:6379`, index `0` (separate environments by using separate indexes) |
-| OIDC | `BASTIO_OIDC_ISSUER`, `BASTIO_OIDC_CLIENT_ID`, `BASTIO_OIDC_CLIENT_SECRET` | issuer + client id required |
-| | `BASTIO_OIDC_GROUPS_CLAIM`, `BASTIO_OIDC_MANAGED_CLAIM`, `BASTIO_OIDC_CLIENT_VERSION_CLAIM`, `BASTIO_OIDC_DEVICE_OS_CLAIM` | `groups`, `bastio_managed`, `bastio_client_version`, `bastio_device_os` |
-| Device flow | `BASTIO_DEVICE_POLL_INTERVAL`, `BASTIO_DEVICE_CODE_TTL` | `5s`, `10m` |
+| OIDC | `BASTIO_OIDC_ISSUER`, `BASTIO_OIDC_CLIENT_ID`, `BASTIO_OIDC_CLIENT_SECRET` | `https://accounts.google.com`; client id/secret required in production |
+| | `BASTIO_OIDC_SCOPES` | `openid email profile` (space or comma separated; `openid` is mandatory) |
 | WireGuard | `BASTIO_WG_INTERFACE`, `BASTIO_WG_ENDPOINT`, `BASTIO_WG_SUBNET`, `BASTIO_WG_MTU`, `BASTIO_WG_KEY_FILE` | `wg0`, `bastio.example.com:51820`, `10.42.0.0/24`, `1420`, `wg0.key`. `dns` can only be set in YAML. |
 | Policy | `BASTIO_SESSION_TTL`, `BASTIO_REFRESH_TTL` | `8h`, `720h` (30 days; rotating refresh + reuse detection) |
 | Admin | `BASTIO_ADMIN_JWT_SECRET` | **required, strong** when not dev; ≥16 characters, not a sample value; same value on every replica |
-| | `BASTIO_ADMIN_GROUP`, `BASTIO_ADMIN_TTL` | `bastio-admins`, `1h` (max `12h`; the admin JWT is also checked against current IdP group membership on every request, so removal from `bastio-admins` revokes access immediately) |
+| | `BASTIO_ADMIN_EMAILS`, `BASTIO_ADMIN_TTL` | comma-separated, case-insensitive Google email allowlist (required in production), `1h` (max `12h`; the admin JWT is also checked against the user's current email on every request, so removing an address revokes access immediately) |
 | Gateway | `BASTIO_GATEWAY_BOOTSTRAP_TOKEN`, `BASTIO_GATEWAY_REGION`, `BASTIO_GATEWAY_STALE_AFTER` | the bootstrap token is only used for the first registration (≥32 characters, not a sample value: production rejects weak tokens; `openssl rand -hex 32`); an online gateway cannot be rebound unless an admin arms it (`POST /admin/gateways/{id}/rebind`) or the gateway is stale (`2m`) and the public key matches |
 | Rate limit | `BASTIO_TRUSTED_PROXIES` | empty. Set the CIDR/IP of the reverse proxy (nginx/Caddy/LB) in front of bastiod, for example `172.16.0.0/12`: `X-Forwarded-For` is only trusted when the TCP peer is in this list, otherwise **all clients share one bucket** of the proxy and a single host can lock the whole organization out of login. The installer/HA compose already set the docker network value and nginx overwrites `X-Forwarded-For $remote_addr`; behind Caddy/another LB you must enable `real_ip` in nginx (`set_real_ip_from`, `real_ip_header X-Forwarded-For`, `real_ip_recursive on`). |
-| OIDC (https) | `BASTIO_OIDC_ALLOW_INSECURE_ISSUER` | empty. Production requires the OIDC issuer/endpoints to be `https` (groups and admin permission come from userinfo). `=1` allows `http://` **only** for non-public hosts (loopback, private IP, a single-label name like `http://fakeidp:8089`, `.internal`/`.local`): for internal fakeidp PoCs without enabling dev mode; a public issuer over http is still rejected. |
+| OIDC (https) | `BASTIO_OIDC_ALLOW_INSECURE_ISSUER` | empty. Production requires the OIDC issuer to be `https` (the ID token decides the identity). `=1` allows `http://` **only** for non-public hosts (loopback, private IP, a single-label name like `http://fakeidp:8089`, `.internal`/`.local`): for internal fakeidp PoCs without enabling dev mode; a public issuer over http is still rejected. |
 | Maintenance | `BASTIO_REAPER_INTERVAL` | `1m` (use `1s` when testing) |
 
 Pre-run check (fail-closed, no DB needed):
@@ -577,11 +502,13 @@ bastio logout                   # revokes the token, no need to disconnect first
 
 ## 10. Admin onboarding and the first rule
 
-1. Open `https://bastio.example.com/ui/` → sign in via device flow → approve with an account
-   in the IdP group `bastio-admins`. The UI exchanges the access token for an admin JWT (TTL
-   `1h`) and stores it in `sessionStorage`; sign in again when it expires.
-2. Go to **Groups** and check that `bastio-admins` has `source=idp`. Create a local group (for example
-   `engineering-local`) if you need to assign membership manually via `PUT /admin/groups/{id}/members`.
+1. Open `https://bastio.example.com/ui/` and sign in with Google using an address in
+   `BASTIO_ADMIN_EMAILS`. The UI exchanges the one-time `login_code` for an admin JWT (TTL
+   `1h`) and stores it in `sessionStorage`; sign in again when it expires. (The UI half of the
+   Google flow is phase 2; until then use the API example in `docs/operations.md §4`.)
+2. Go to **Groups**: Google logins create users with no groups, so create a local group (for example
+   `engineering`) and assign members via `PUT /admin/groups/{id}/members`. Every group is local
+   (`source=local`); there are no IdP groups or posture claims any more.
 3. Go to **Policy rules** and create a rule. The subject group uses the group **name**, not the
    UUID. Example:
 
@@ -606,7 +533,8 @@ bastio logout                   # revokes the token, no need to disconnect first
    Sessions (revoke), Gateways (view/delete), Audit log (every mutation has a real
    `actor_id` and `via=admin_jwt`).
 
-Calling the API directly (scripts/CI) is still possible: device flow → `POST /admin/login` → Bearer
+Calling the API directly (scripts/CI) is still possible: `context=ui` Google login code →
+`POST /admin/login {"login_code": ...}` → Bearer
 admin JWT for every `/admin/*`. See the curl examples in `docs/operations.md` §4.
 
 ## 11. Verification before going live
@@ -648,8 +576,8 @@ is for when services already exist; always point E2E at a dedicated DB/Redis.
 | Symptom | Cause / fix |
 | --- | --- |
 | `bastiod` exits: `insecure production config` | Missing HTTPS `public_url`, missing TLS cert/key without `BASTIO_TLS_UPSTREAM=1`, a weak admin JWT secret, or a database DSN whose password is empty/well-known (`bastio`, `postgres`, ...). This fail-closed behavior is deliberate. |
-| `/admin/*` returns `401` | Missing/wrong admin JWT. The JWT has no refresh: redo the device flow and then `POST /admin/login`. |
-| `/admin/login` returns `403` | The user is not in the IdP group `bastio-admins`, or the user is disabled (which also blocks old JWTs). Check `source=idp` membership in userinfo. |
+| `/admin/*` returns `401` | Missing/wrong admin JWT. The JWT has no refresh: redo the Google login and then `POST /admin/login`. |
+| `/admin/login` returns `403` | The email is not in `BASTIO_ADMIN_EMAILS`, the login code was minted for `context=cli` (start from `/auth/google/start?context=ui`), or the user is disabled (which also blocks old JWTs). |
 | `429` with `Retry-After` | Per-IP rate limit via Redis Lua; reduce polling frequency/wait. If Redis fails it fails open. |
 | Rule changed but old traffic still flows | A remote gateway has not received `firewall_apply`: check that the agent is online/acking and the failed-command log; a changed rule has already been re-applied to embedded peers. |
 | Gateway `offline` does not come back on its own | An admin-set offline is sticky; heartbeat does not turn it back on. Delete/re-register or set it again via the API/the DB owner. |

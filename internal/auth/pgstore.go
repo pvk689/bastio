@@ -5,7 +5,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"log"
 	"time"
 
 	"github.com/jackc/pgx/v5"
@@ -31,79 +30,23 @@ func tokenHashFromContext(ctx context.Context) string {
 	return h
 }
 
-// UpsertUser inserts or updates a user by IdP subject and replaces its IdP
-// group memberships in a single transaction.
-func (p *pgStore) UpsertUser(ctx context.Context, sub, email, name string, groups []string, posture map[string]string) (string, error) {
-	tx, err := p.db.Begin(ctx)
-	if err != nil {
-		return "", fmt.Errorf("auth: begin upsert: %w", err)
-	}
-	defer tx.Rollback(ctx) //nolint:errcheck // no-op after a successful commit
-
-	if posture == nil {
-		posture = map[string]string{}
-	}
-	postureJSON, err := json.Marshal(posture)
-	if err != nil {
-		return "", fmt.Errorf("auth: encode device posture: %w", err)
-	}
+// UpsertUser inserts or updates a user by OIDC subject. Only the profile
+// fields are refreshed: group memberships are assigned by an administrator
+// (there are no IdP groups any more) and device posture is no longer populated,
+// so an existing value stays readable for rules created before posture was
+// dropped.
+func (p *pgStore) UpsertUser(ctx context.Context, sub, email, name string) (string, error) {
 	var userID string
-	err = tx.QueryRow(ctx, `
-		INSERT INTO users (external_subject, email, display_name, device_posture, last_login_at)
-		VALUES ($1, $2, $3, $4::jsonb, now())
+	err := p.db.QueryRow(ctx, `
+		INSERT INTO users (external_subject, email, display_name, last_login_at)
+		VALUES ($1, $2, $3, now())
 		ON CONFLICT (external_subject) DO UPDATE
 			SET email = EXCLUDED.email,
 			    display_name = EXCLUDED.display_name,
-			    device_posture = EXCLUDED.device_posture,
 			    last_login_at = now()
-		RETURNING id`, sub, email, name, string(postureJSON)).Scan(&userID)
+		RETURNING id`, sub, email, name).Scan(&userID)
 	if err != nil {
 		return "", fmt.Errorf("auth: upsert user row: %w", err)
-	}
-
-	// Only IdP-managed memberships are replaced on login. Local groups are
-	// assigned by an admin and must survive every SSO login.
-	if _, err := tx.Exec(ctx, `
-		DELETE FROM user_groups
-		WHERE user_id = $1
-		  AND group_id IN (SELECT id FROM "groups" WHERE source = 'idp')`, userID); err != nil {
-		return "", fmt.Errorf("auth: clear idp group membership: %w", err)
-	}
-	seen := make(map[string]bool, len(groups))
-	for _, groupName := range groups {
-		if groupName == "" || seen[groupName] {
-			continue
-		}
-		seen[groupName] = true
-
-		// A group an admin created locally (source = 'local') keeps its source:
-		// the old `DO UPDATE SET source = 'idp'` turned it into an IdP group, so
-		// the next login wiped its admin-assigned members, made it read-only and,
-		// when named like the admin group, let local members become admins without
-		// an IdP decision. No row is returned for such a conflict and the IdP
-		// claim is skipped.
-		var groupID string
-		err := tx.QueryRow(ctx, `
-			INSERT INTO "groups" (name, source, external_id)
-			VALUES ($1, 'idp', $1)
-			ON CONFLICT (name) DO UPDATE SET external_id = EXCLUDED.external_id
-			WHERE "groups".source = 'idp'
-			RETURNING id`, groupName).Scan(&groupID)
-		if errors.Is(err, pgx.ErrNoRows) {
-			log.Printf("auth: ignoring IdP group %q: a local group has that name", groupName)
-			continue
-		}
-		if err != nil {
-			return "", fmt.Errorf("auth: upsert group %q: %w", groupName, err)
-		}
-		if _, err := tx.Exec(ctx, `
-			INSERT INTO user_groups (user_id, group_id) VALUES ($1, $2)
-			ON CONFLICT DO NOTHING`, userID, groupID); err != nil {
-			return "", fmt.Errorf("auth: add group membership: %w", err)
-		}
-	}
-	if err := tx.Commit(ctx); err != nil {
-		return "", fmt.Errorf("auth: commit upsert: %w", err)
 	}
 	return userID, nil
 }
@@ -176,8 +119,9 @@ func (p *pgStore) RevokeAllSessions(ctx context.Context, userID string) error {
 	return nil
 }
 
-// Identity loads the profile, current IdP group names and trusted device
-// posture of a user.
+// Identity loads the profile, the current group names and the legacy device
+// posture of a user. Groups are local memberships an admin assigned; posture is
+// empty for every account created after the Google migration.
 func (p *pgStore) Identity(ctx context.Context, userID string) (*Identity, error) {
 	var identity Identity
 	var posture []byte

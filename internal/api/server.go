@@ -8,11 +8,13 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"html"
 	"io"
 	"log"
 	"net"
 	"net/http"
 	"net/netip"
+	"net/url"
 	"strconv"
 	"strings"
 	"sync"
@@ -32,8 +34,15 @@ import (
 // Authenticator is the auth surface the HTTP layer needs. Kept as an
 // interface so the API can be tested without a live IdP or database.
 type Authenticator interface {
-	StartDevice(ctx context.Context) (*auth.DeviceCode, error)
-	PollDevice(ctx context.Context, deviceCode string) (*auth.Tokens, error)
+	// StartLogin stores state + PKCE and returns the issuer URL to open.
+	StartLogin(ctx context.Context, loginContext auth.LoginContext) (string, error)
+	// FinishLogin verifies the callback and returns the one-time login code.
+	FinishLogin(ctx context.Context, state, code string) (*auth.LoginResult, error)
+	// Login redeems a one-time code for a Bastio session.
+	Login(ctx context.Context, code string) (*auth.Tokens, error)
+	// ConsumeLoginCode redeems a one-time code without creating a session;
+	// /admin/login uses it to mint the admin JWT.
+	ConsumeLoginCode(ctx context.Context, code string) (*auth.Identity, auth.LoginContext, error)
 	Refresh(ctx context.Context, refreshToken string) (*auth.Tokens, error)
 	Validate(ctx context.Context, token string) (*auth.Identity, error)
 	Revoke(ctx context.Context, token string) error
@@ -71,7 +80,8 @@ type Store interface {
 	PeerSessionByIP(ctx context.Context, ip string) (string, error)
 	SessionIDByPeerKey(ctx context.Context, publicKey string) (string, error)
 	SetPeerFirewallDigest(ctx context.Context, ip, digest string) error
-	UserHasIdPGroup(ctx context.Context, userID, groupName string) (bool, error)
+	// UserEmail backs the admin allowlist check on every /admin/* request.
+	UserEmail(ctx context.Context, userID string) (string, error)
 }
 
 // GatewayStore is the gateway-facing persistence surface used by the API.
@@ -176,7 +186,12 @@ type SessionConfig struct {
 
 func (s *Server) Handler() http.Handler {
 	mux := http.NewServeMux()
-	mux.HandleFunc("POST /device/code", s.deviceCode)
+	// Browser half of the OIDC login: start stores state + PKCE and redirects
+	// to the issuer, callback exchanges the code and mints a one-time login
+	// code for the CLI/UI. /token keeps only the refresh grant.
+	mux.HandleFunc("GET /auth/google/start", s.authGoogleStart)
+	mux.HandleFunc("GET /auth/google/callback", s.authGoogleCallback)
+	mux.HandleFunc("POST /auth/login", s.loginWithCode)
 	mux.HandleFunc("POST /token", s.token)
 	mux.HandleFunc("POST /sessions", s.createSession)
 	mux.HandleFunc("GET /sessions/gateways", s.sessionGateways)
@@ -301,46 +316,131 @@ func (s *Server) rules(ctx context.Context) ([]policy.Rule, error) {
 	return s.store.ListRules(ctx)
 }
 
-func (s *Server) deviceCode(w http.ResponseWriter, r *http.Request) {
-	dc, err := s.auth.StartDevice(r.Context())
+// authGoogleStart begins the browser login. The CLI opens this URL directly;
+// context=ui is what the admin UI uses (it receives a redirect back to /ui/).
+func (s *Server) authGoogleStart(w http.ResponseWriter, r *http.Request) {
+	loginContext := auth.ContextCLI
+	if r.URL.Query().Get("context") == string(auth.ContextUI) {
+		loginContext = auth.ContextUI
+	}
+	u, err := s.auth.StartLogin(r.Context(), loginContext)
 	if err != nil {
-		// err can carry IdP URLs, HTTP bodies or driver text: log it, tell the
-		// caller only what it can act on.
-		log.Printf("api: device code: %v", err)
-		writeErr(w, http.StatusBadGateway, "device_error", "identity provider request failed")
+		// err can carry issuer URLs or driver text: log it, tell the caller
+		// only what it can act on.
+		log.Printf("api: auth start: %v", err)
+		writeErr(w, http.StatusBadGateway, "auth_error", "identity provider request failed")
 		return
 	}
-	writeJSON(w, http.StatusOK, dc)
+	w.Header().Set("Cache-Control", "no-store")
+	http.Redirect(w, r, u, http.StatusFound)
+}
+
+// authGoogleCallback completes the browser login. For context=cli it renders a
+// page with the one-time code to paste into the terminal (the Firezone
+// paste-back pattern); for context=ui it redirects to /ui/?login_code=... so
+// the admin UI can exchange it.
+func (s *Server) authGoogleCallback(w http.ResponseWriter, r *http.Request) {
+	if providerErr := r.URL.Query().Get("error"); providerErr != "" {
+		log.Printf("api: auth callback: issuer returned %q", providerErr)
+		writeLoginPage(w, http.StatusForbidden, "Sign-in cancelled",
+			"The identity provider did not complete the sign-in. Run <code>bastio login</code> to try again.")
+		return
+	}
+	result, err := s.auth.FinishLogin(r.Context(), r.URL.Query().Get("state"), r.URL.Query().Get("code"))
+	switch {
+	case errors.Is(err, auth.ErrInvalidLoginState):
+		writeLoginPage(w, http.StatusBadRequest, "Sign-in link expired",
+			"This sign-in link is invalid, expired or was already used. Run <code>bastio login</code> to start again.")
+		return
+	case errors.Is(err, auth.ErrIdentityProvider):
+		log.Printf("api: auth callback: %v", err)
+		writeLoginPage(w, http.StatusBadGateway, "Sign-in failed",
+			"The identity provider could not be verified. Try again in a moment.")
+		return
+	case err != nil:
+		log.Printf("api: auth callback: %v", err)
+		writeLoginPage(w, http.StatusInternalServerError, "Sign-in failed", "Could not complete the sign-in.")
+		return
+	}
+	// Codes are bearer credentials: never let a shared cache keep the page.
+	w.Header().Set("Cache-Control", "no-store")
+	if result.Context == auth.ContextUI {
+		target := strings.TrimRight(s.cfg.Server.PublicURL, "/") + "/ui/?login_code=" + url.QueryEscape(result.Code)
+		http.Redirect(w, r, target, http.StatusFound)
+		return
+	}
+	writeLoginPage(w, http.StatusOK, "Signed in",
+		"Paste this code into the terminal:<br><code class=\"login-code\">"+html.EscapeString(result.Code)+"</code><br>"+
+			"This code can be used once and expires in 5 minutes.")
+}
+
+// writeLoginPage renders the tiny, self-contained page the browser sees after
+// the callback. It is intentionally free of assets and scripts: the page may be
+// served before the admin UI exists and must work behind any proxy.
+func writeLoginPage(w http.ResponseWriter, status int, title, body string) {
+	w.Header().Set("Content-Type", "text/html; charset=utf-8")
+	w.Header().Set("Cache-Control", "no-store")
+	w.Header().Set("Referrer-Policy", "no-referrer")
+	w.Header().Set("X-Frame-Options", "DENY")
+	w.Header().Set("X-Content-Type-Options", "nosniff")
+	w.Header().Set("Content-Security-Policy", "default-src 'none'; style-src 'unsafe-inline'; frame-ancestors 'none'")
+	w.WriteHeader(status)
+	fmt.Fprintf(w, `<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><meta name="referrer" content="no-referrer">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>%s · Bastio</title>
+<style>
+ body{font-family:system-ui,sans-serif;max-width:36rem;margin:4rem auto;padding:0 1.5rem;line-height:1.5;color:#111;background:#fff}
+ h1{font-size:1.3rem} code{background:#f3f3f3;border-radius:.35rem;padding:.15rem .4rem}
+ code.login-code{display:inline-block;font-size:1.6rem;letter-spacing:.12em;margin:.75rem 0;padding:.5rem .9rem}
+</style></head><body><h1>%s</h1><p>%s</p></body></html>`,
+		html.EscapeString(title), html.EscapeString(title), body)
+}
+
+func (s *Server) loginWithCode(w http.ResponseWriter, r *http.Request) {
+	var req struct {
+		Code string `json:"code"`
+	}
+	if err := decode(r, &req); err != nil || strings.TrimSpace(req.Code) == "" {
+		writeErr(w, http.StatusBadRequest, "invalid_request", "code is required")
+		return
+	}
+	tokens, err := s.auth.Login(r.Context(), req.Code)
+	switch {
+	case errors.Is(err, auth.ErrInvalidLoginCode):
+		writeErr(w, http.StatusUnauthorized, "invalid_grant", "login code is invalid or expired")
+	case errors.Is(err, auth.ErrUserDisabled):
+		writeErr(w, http.StatusForbidden, "user_disabled", "user account is disabled")
+	case err != nil:
+		log.Printf("api: login: %v", err)
+		writeErr(w, http.StatusBadGateway, "login_error", "could not complete the login")
+	default:
+		// A login re-reads the user profile; apply it to live peers now instead
+		// of at the next reconcile.
+		if tokens != nil && tokens.User != nil && tokens.User.UserID != "" {
+			s.reconcile(r.Context(), reconcileOpts{userID: tokens.User.UserID, force: true})
+		}
+		writeJSON(w, http.StatusOK, tokens)
+	}
 }
 
 func (s *Server) token(w http.ResponseWriter, r *http.Request) {
 	var req struct {
 		GrantType    string `json:"grant_type"`
-		DeviceCode   string `json:"device_code"`
 		RefreshToken string `json:"refresh_token"`
 	}
 	if err := decode(r, &req); err != nil {
 		writeErr(w, http.StatusBadRequest, "invalid_request", err.Error())
 		return
 	}
-	var tokens *auth.Tokens
-	var err error
-	switch req.GrantType {
-	case "", "device_code":
-		tokens, err = s.auth.PollDevice(r.Context(), req.DeviceCode)
-	case "refresh_token":
-		tokens, err = s.auth.Refresh(r.Context(), req.RefreshToken)
-	default:
+	// The device-code grant was removed with Keycloak. Refreshing is the only
+	// remaining grant; browser logins use /auth/login.
+	if req.GrantType != "refresh_token" {
 		writeErr(w, http.StatusBadRequest, "unsupported_grant_type", req.GrantType)
 		return
 	}
+	tokens, err := s.auth.Refresh(r.Context(), req.RefreshToken)
 	switch {
-	case errors.Is(err, auth.ErrPending):
-		writeErr(w, http.StatusConflict, "authorization_pending", "user has not approved yet")
-	case errors.Is(err, auth.ErrExpired):
-		writeErr(w, http.StatusGone, "expired_token", "device code expired")
-	case errors.Is(err, auth.ErrDenied):
-		writeErr(w, http.StatusForbidden, "access_denied", "user denied the request")
 	case errors.Is(err, auth.ErrReuseDetected):
 		writeErr(w, http.StatusUnauthorized, "reuse_detected", "refresh token reused; all sessions revoked")
 	case errors.Is(err, auth.ErrInvalidToken):
@@ -351,11 +451,6 @@ func (s *Server) token(w http.ResponseWriter, r *http.Request) {
 		log.Printf("api: token: %v", err)
 		writeErr(w, http.StatusBadGateway, "token_error", "token request failed")
 	default:
-		// A device login re-reads the user's IdP groups and posture; apply
-		// them to the user's live peers now instead of at the next reconcile.
-		if req.GrantType != "refresh_token" && tokens != nil && tokens.User != nil && tokens.User.UserID != "" {
-			s.reconcile(r.Context(), reconcileOpts{userID: tokens.User.UserID, force: true})
-		}
 		writeJSON(w, http.StatusOK, tokens)
 	}
 }
@@ -870,10 +965,10 @@ func (s *Server) adminGroups(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, groups)
 }
 
-// groupByID looks up a group through ListGroups so the admin API can enforce
-// that IdP-sourced groups stay read-only. IdP groups are provisioned by
-// UpsertUser at login; allowing admins to edit their name, source or membership
-// would let them grant the configured admin group without an IdP decision.
+// groupByID looks up a group through ListGroups so the admin API can keep a
+// legacy source=idp row read-only. Migration 0012 converts every IdP group to
+// local, but a row left behind by a failed migration must never become a way to
+// grant rights implicitly.
 func (s *Server) groupByID(ctx context.Context, id string) (store.GroupRow, error) {
 	groups, err := s.store.ListGroups(ctx)
 	if err != nil {
@@ -905,13 +1000,6 @@ func (s *Server) groupInUse(ctx context.Context, name string) (bool, error) {
 	return false, nil
 }
 
-// reservedGroupName protects the admin group's name: admin rights come from
-// membership of the IdP group of that name, so a local group an admin creates
-// (or renames) to the same name must never be taken for it.
-func (s *Server) reservedGroupName(name string) bool {
-	return s.cfg.Admin.Group != "" && strings.EqualFold(strings.TrimSpace(name), s.cfg.Admin.Group)
-}
-
 // CleanupUserSessions tears down the peers of every session of a user. It is
 // the auth service's hook for a confirmed refresh-token reuse: the sessions are
 // already revoked, the peers must not outlive them until the next reaper pass.
@@ -939,11 +1027,7 @@ func (s *Server) adminCreateGroup(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if req.Source == "idp" {
-		writeErr(w, http.StatusBadRequest, "invalid_request", "IdP groups are created by SSO login")
-		return
-	}
-	if s.reservedGroupName(req.Name) {
-		writeErr(w, http.StatusBadRequest, "reserved_group", "this group name is reserved for IdP-managed administrators")
+		writeErr(w, http.StatusBadRequest, "invalid_request", "IdP groups no longer exist; create a local group")
 		return
 	}
 	id, err := s.store.CreateGroup(r.Context(), req.Name, req.Source)
@@ -963,8 +1047,8 @@ func (s *Server) adminCreateGroup(w http.ResponseWriter, r *http.Request) {
 // grants until the user reconnects, leaving a window where a revoked grant
 // still permits traffic.
 //
-// Each peer is evaluated against its own trusted identity (IdP groups and
-// device posture from the database). Embedded peers are applied with one
+// Each peer is evaluated against its own trusted identity (local groups and,
+// for legacy rules, the stored device posture). Embedded peers are applied with one
 // atomic ruleset (Sync); remote peers get a firewall_apply command each
 // through the queue, which is the authoritative transport and works from any
 // replica. It runs detached from the request context (a client that hangs up
@@ -1380,15 +1464,11 @@ func (s *Server) adminPutGroupsByID(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if current.Source == "idp" {
-		writeErr(w, http.StatusForbidden, "idp_group_readonly", "IdP groups cannot be edited here")
+		writeErr(w, http.StatusForbidden, "idp_group_readonly", "legacy IdP groups cannot be edited here")
 		return
 	}
 	if req.Source != current.Source {
 		writeErr(w, http.StatusBadRequest, "invalid_request", "group source cannot be changed")
-		return
-	}
-	if s.reservedGroupName(req.Name) {
-		writeErr(w, http.StatusBadRequest, "reserved_group", "this group name is reserved for IdP-managed administrators")
 		return
 	}
 	if req.Name != current.Name {
@@ -1436,7 +1516,7 @@ func (s *Server) adminDeleteGroup(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if current.Source == "idp" {
-		writeErr(w, http.StatusForbidden, "idp_group_readonly", "IdP groups cannot be deleted here")
+		writeErr(w, http.StatusForbidden, "idp_group_readonly", "legacy IdP groups cannot be deleted here")
 		return
 	}
 	inUse, err := s.groupInUse(r.Context(), current.Name)
@@ -1503,7 +1583,7 @@ func (s *Server) adminSetGroupMembers(w http.ResponseWriter, r *http.Request, gr
 		return
 	}
 	if current.Source == "idp" {
-		writeErr(w, http.StatusForbidden, "idp_group_readonly", "IdP group membership comes from SSO login")
+		writeErr(w, http.StatusForbidden, "idp_group_readonly", "legacy IdP groups are read-only")
 		return
 	}
 	if err := s.store.SetGroupMembers(r.Context(), groupID, req.UserIDs); err != nil {

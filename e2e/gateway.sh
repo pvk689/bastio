@@ -75,7 +75,10 @@ e2e_services_up
 
 e2e_start_fakeidp
 
-export BASTIO_OIDC_ISSUER=http://localhost:8089/realms/bastio
+export BASTIO_OIDC_ISSUER=http://localhost:8089
+export BASTIO_OIDC_CLIENT_ID=bastio
+export BASTIO_OIDC_CLIENT_SECRET=fake-client-secret
+export BASTIO_ADMIN_EMAILS=alice@example.com
 export BASTIO_DEV_MODE=1
 export BASTIO_GATEWAY_BOOTSTRAP_TOKEN=gw-bootstrap
 export BASTIO_GATEWAY_REGION=ap
@@ -85,11 +88,14 @@ export BASTIO_REDIS_DB="${BASTIO_REDIS_DB:-$E2E_REDIS_DB}"
 export BASTIO_SERVER_ADDR="${BASTIO_SERVER_ADDR:-:18081}"
 export XDG_CONFIG_HOME="$E2E_BIN/config"
 export BASTIO_API_URL="http://localhost:${BASTIO_SERVER_ADDR##*:}"
+export BASTIO_SERVER_PUBLIC_URL="$BASTIO_API_URL"
 
 "$E2E_BIN/bastiod" >"$E2E_BIN/bastiod.log" 2>&1 & BASTIO_PID=$!
 e2e_wait_http "$BASTIO_API_URL/healthz"
 e2e_truncate
 e2e_admin_token_forget
+# Rules below use the local engineering group; alice gets no groups from Google.
+e2e_seed_engineering
 
 e2e_log "register three gateway agents (two in region ap, one in us)"
 # All three are healthy here; the full-tunnel rule below uses Select so region

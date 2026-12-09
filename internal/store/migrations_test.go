@@ -10,8 +10,12 @@ func TestLoadMigrations(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(migrations) != 11 {
-		t.Fatalf("expected 11 migrations, got %d", len(migrations))
+	if len(migrations) != 12 {
+		t.Fatalf("expected 12 migrations, got %d", len(migrations))
+	}
+	groupsMigration := migrations[11]
+	if groupsMigration.Version != 12 || !strings.Contains(groupsMigration.Up, `UPDATE "groups" SET source = 'local' WHERE source = 'idp'`) {
+		t.Fatalf("migration 12 must turn existing IdP groups into local groups, got %+v", groupsMigration)
 	}
 	if !strings.Contains(migrations[5].Up, "idx_peers_session_id") {
 		t.Fatalf("migration 6 should link peers to sessions, got %+v", migrations[5])

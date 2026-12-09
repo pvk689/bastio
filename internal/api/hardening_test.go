@@ -48,9 +48,9 @@ type memStore struct {
 	userStatus    map[string]string
 	sessionStatus string
 	sessionsUser  map[string][]store.SessionRow
-	// idpGroups models only group memberships whose group source is 'idp';
-	// admin login must not accept local groups here.
-	idpGroups   map[string][]string
+	// emails is the users table's email column: admin rights come from the
+	// BASTIO_ADMIN_EMAILS allowlist, checked against this value.
+	emails      map[string]string
 	auditActors []string
 	auditMetas  []map[string]any
 }
@@ -62,10 +62,10 @@ func newMemStore() *memStore {
 		sessionPeers:  map[string][]store.SessionPeer{},
 		keyOwners:     map[string]string{},
 		members:       map[string][]string{},
-		groups:        []store.GroupRow{{ID: "group-1", Name: "eng", Source: "idp"}},
+		groups:        []store.GroupRow{{ID: "group-1", Name: "eng", Source: "local"}},
 		userStatus:    map[string]string{},
 		sessionsUser:  map[string][]store.SessionRow{},
-		idpGroups:     map[string][]string{"admin-user": {"bastio-admins"}},
+		emails:        map[string]string{"admin-user": "admin@example.com", "u1": "admin@example.com"},
 	}
 }
 
@@ -171,13 +171,11 @@ func (m *memStore) RecordAudit(_ context.Context, actor *string, action, _ strin
 	m.auditMetas = append(m.auditMetas, metadata)
 	return nil
 }
-func (m *memStore) UserHasIdPGroup(_ context.Context, userID, groupName string) (bool, error) {
-	for _, group := range m.idpGroups[userID] {
-		if group == groupName {
-			return true, nil
-		}
+func (m *memStore) UserEmail(_ context.Context, userID string) (string, error) {
+	if email, ok := m.emails[userID]; ok {
+		return email, nil
 	}
-	return false, nil
+	return userID + "@example.com", nil
 }
 func (m *memStore) Audit(context.Context, int) ([]store.AuditRow, error) { return nil, nil }
 func (m *memStore) AuditByAction(_ context.Context, action string, _ int) ([]store.AuditRow, error) {
@@ -520,37 +518,52 @@ func TestAdminRevokeSessionIdempotent(t *testing.T) {
 	}
 }
 
-func TestDevicePostureIgnoresClientHeaders(t *testing.T) {
+// Device posture is gone: Google issues no posture claims, so a new rule must
+// be rejected instead of silently denying traffic. Stored posture rules keep
+// evaluating against a legacy users.device_posture value so old deployments do
+// not lose access on upgrade.
+func TestDevicePostureRulesAreRejectedButLegacyEvaluationWorks(t *testing.T) {
+	ts := newHardenedServer(&fakeAuth{}, newMemStore(), &recordingIPAM{})
+	t.Cleanup(ts.Close)
+	headers := testAdminHeaders(t)
+
+	resp, out := doWithHeaders(t, http.MethodPost, ts.URL+"/admin/rules",
+		`{"name":"posture","effect":"allow","subjects":{"users":["*"]},"device_posture":{"managed":"true"}}`,
+		"", headers)
+	if resp.StatusCode != http.StatusBadRequest || out["error"] != "invalid_rule" {
+		t.Fatalf("posture rule create = %d %v, want 400 invalid_rule", resp.StatusCode, out)
+	}
+	if !strings.Contains(out["error_description"].(string), "device posture is not supported") {
+		t.Fatalf("unexpected error text: %v", out)
+	}
+
 	key, err := wgtypes.GeneratePrivateKey()
 	if err != nil {
 		t.Fatal(err)
 	}
-	rule := policy.Rule{ID: "r", Name: "managed-only", Priority: 10, Effect: "allow", Enabled: true,
+	legacy := policy.Rule{ID: "r", Name: "managed-only", Priority: 10, Effect: "allow", Enabled: true,
 		Subjects:      policy.Subjects{Users: []string{"*"}},
 		Destinations:  []string{"10.0.0.0/8"},
 		DevicePosture: map[string]string{"managed": "true"}}
-
 	for _, tc := range []struct {
 		name    string
 		posture map[string]string
-		headers map[string]string
 		want    int
 	}{
-		{"trusted posture", map[string]string{"managed": "true", "client_version": "1.0.0"},
-			map[string]string{"X-Bastio-Managed": "false", "X-Bastio-Client-Version": "0.0.1"}, http.StatusOK},
-		{"spoofed headers", map[string]string{"managed": "false"},
-			map[string]string{"X-Bastio-Managed": "true", "X-Bastio-Client-Version": "99.0.0"}, http.StatusForbidden},
+		{"legacy posture allows", map[string]string{"managed": "true"}, http.StatusOK},
+		{"no posture denies", map[string]string{}, http.StatusForbidden},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			a := &fakeAuth{token: "tok", identity: &auth.Identity{UserID: "u1", DevicePosture: tc.posture}}
 			ps := newMemStore()
-			ps.rules = []policy.Rule{rule}
+			ps.rules = []policy.Rule{legacy}
 			ps.sessionByHash[tokenHash("tok")] = "s1"
-			ipam := &recordingIPAM{}
-			ts := newHardenedServer(a, ps, ipam)
+			ts := newHardenedServer(a, ps, &recordingIPAM{})
 			t.Cleanup(ts.Close)
+			// Client headers must not be able to fake posture either.
 			resp, out := doWithHeaders(t, http.MethodPost, ts.URL+"/sessions",
-				`{"public_key":"`+key.PublicKey().String()+`"}`, "tok", tc.headers)
+				`{"public_key":"`+key.PublicKey().String()+`"}`, "tok",
+				map[string]string{"X-Bastio-Managed": "true", "X-Bastio-Client-Version": "99.0.0"})
 			if resp.StatusCode != tc.want {
 				t.Fatalf("status = %d, want %d: %v", resp.StatusCode, tc.want, out)
 			}
@@ -998,16 +1011,13 @@ func TestAdminGroupMembersAndStatusAudit(t *testing.T) {
 }
 
 func TestAdminLoginRejectsDisabledUser(t *testing.T) {
-	a := &fakeAuth{token: "opaque", identity: &auth.Identity{
-		UserID: "u1", Email: "admin@example.com", Groups: []string{"bastio-admins"},
-	}}
+	a := &fakeAuth{adminErr: auth.ErrUserDisabled}
 	ps := newMemStore()
-	ps.idpGroups["u1"] = []string{"bastio-admins"}
 	ps.userStatus["u1"] = "disabled"
 	ts := newHardenedServer(a, ps, &recordingIPAM{})
 	t.Cleanup(ts.Close)
 
-	resp, out := doWithHeaders(t, http.MethodPost, ts.URL+"/admin/login", `{"token":"opaque"}`, "", nil)
+	resp, out := doWithHeaders(t, http.MethodPost, ts.URL+"/admin/login", `{"login_code":"ABCD-EFGH"}`, "", nil)
 	if resp.StatusCode != http.StatusForbidden || out["error"] != "user_disabled" {
 		t.Fatalf("disabled admin login = %d: %v", resp.StatusCode, out)
 	}
@@ -1025,8 +1035,11 @@ func TestAdminJWTFromDisabledUserIsRejected(t *testing.T) {
 	}
 }
 
-func TestAdminCannotGrantItselfIdPAdminGroup(t *testing.T) {
-	ps := newMemStore() // group-1 is IdP-sourced by default
+func TestAdminCannotGrantItselfAdminRightsViaGroups(t *testing.T) {
+	ps := newMemStore()
+	// A row left behind by a failed migration must stay read-only: only the
+	// email allowlist can grant admin.
+	ps.groups = []store.GroupRow{{ID: "group-1", Name: "legacy-idp", Source: "idp"}}
 	ts := newHardenedServer(&fakeAuth{}, ps, &recordingIPAM{})
 	t.Cleanup(ts.Close)
 	headers := testAdminHeaders(t)

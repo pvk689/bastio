@@ -2,9 +2,16 @@ package auth
 
 import (
 	"context"
+	"crypto"
+	"crypto/hmac"
+	"crypto/rand"
+	"crypto/rsa"
+	"crypto/sha256"
+	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"math/big"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -20,141 +27,231 @@ import (
 )
 
 const (
-	testDeviceCode = "device-code-abc"
-	testClientID   = "bastio-cli"
-	testSecret     = "keycloak-secret-do-not-log"
+	testClientID     = "bastio-e2e.apps.googleusercontent.com"
+	testSecret       = "google-client-secret-do-not-log"
+	testServerURL    = "http://bastio.test"
+	testRedirectPath = "/auth/google/callback"
 )
 
-// fakeKeycloak implements the device, token and userinfo endpoints.
-type fakeKeycloak struct {
+// fakeCode is an authorization code issued by the fake issuer.
+type fakeCode struct {
+	challenge string
+	nonce     string
+	user      fakeClaims
+}
+
+// fakeClaims is the identity the fake issuer signs.
+type fakeClaims struct {
+	Sub   string
+	Email string
+	Name  string
+}
+
+// fakeOIDC is a minimal OIDC provider: discovery, authorize, token, jwks. It
+// signs real RS256 ID tokens so the control plane's verification runs for real.
+type fakeOIDC struct {
+	t   *testing.T
+	srv *httptest.Server
+	key *rsa.PrivateKey
+	// otherKey signs a token whose signature must not verify.
+	otherKey *rsa.PrivateKey
+
 	mu            sync.Mutex
-	modes         map[string]string
-	sub           string
-	email         string
-	name          string
-	groups        []string
-	groupsValue   any // overrides "groups" in userinfo when set
-	posture       map[string]any
-	tokenCalls    int
+	codes         map[string]fakeCode
 	lastTokenForm url.Values
+	tokenCalls    int
+
+	tokenStatus   int
+	tokenErrCode  string
+	omitIDToken   bool
+	claimsExtra   map[string]any
+	claimsReplace map[string]any
+	signWith      *rsa.PrivateKey
+	algOverride   string
 }
 
-func newFakeKeycloak() *fakeKeycloak {
-	return &fakeKeycloak{
-		modes:  make(map[string]string),
-		sub:    "kc-sub-123",
-		email:  "alice@example.com",
-		name:   "Alice Example",
-		groups: []string{"bastio-users", "admins"},
-		posture: map[string]any{
-			"bastio_managed":        true,
-			"bastio_client_version": "1.2.3",
-			"bastio_device_os":      "linux",
-		},
+func newFakeOIDC(t *testing.T) *fakeOIDC {
+	t.Helper()
+	key, err := rsa.GenerateKey(rand.Reader, 2048)
+	if err != nil {
+		t.Fatal(err)
 	}
+	other, err := rsa.GenerateKey(rand.Reader, 2048)
+	if err != nil {
+		t.Fatal(err)
+	}
+	f := &fakeOIDC{t: t, key: key, otherKey: other, codes: map[string]fakeCode{}}
+	mux := http.NewServeMux()
+	mux.HandleFunc("/.well-known/openid-configuration", f.discovery)
+	mux.HandleFunc("/authorize", f.authorize)
+	mux.HandleFunc("/token", f.token)
+	mux.HandleFunc("/jwks", f.jwks)
+	f.srv = httptest.NewServer(mux)
+	t.Cleanup(f.srv.Close)
+	return f
 }
 
-func (f *fakeKeycloak) setMode(deviceCode, mode string) {
+func (f *fakeOIDC) issuer() string { return f.srv.URL }
+
+func (f *fakeOIDC) discovery(w http.ResponseWriter, _ *http.Request) {
+	writeTestJSON(w, http.StatusOK, map[string]any{
+		"issuer":                 f.issuer(),
+		"authorization_endpoint": f.issuer() + "/authorize",
+		"token_endpoint":         f.issuer() + "/token",
+		"jwks_uri":               f.issuer() + "/jwks",
+		"userinfo_endpoint":      f.issuer() + "/userinfo",
+	})
+}
+
+// authorize issues a code immediately: the fake has no login page.
+func (f *fakeOIDC) authorize(w http.ResponseWriter, r *http.Request) {
+	q := r.URL.Query()
+	if q.Get("client_id") != testClientID || q.Get("state") == "" ||
+		q.Get("code_challenge_method") != "S256" || q.Get("code_challenge") == "" {
+		http.Error(w, "bad authorization request", http.StatusBadRequest)
+		return
+	}
+	redirect, err := url.Parse(q.Get("redirect_uri"))
+	if err != nil || redirect.Host == "" {
+		http.Error(w, "bad redirect_uri", http.StatusBadRequest)
+		return
+	}
+	code := "code-" + strings.Repeat("x", 8) + fmt.Sprint(len(f.codes))
 	f.mu.Lock()
-	defer f.mu.Unlock()
-	f.modes[deviceCode] = mode
+	f.codes[code] = fakeCode{challenge: q.Get("code_challenge"), nonce: q.Get("nonce"),
+		user: fakeClaims{Sub: "google-sub-1", Email: "alice@example.com", Name: "Alice Example"}}
+	f.mu.Unlock()
+	rq := redirect.Query()
+	rq.Set("code", code)
+	rq.Set("state", q.Get("state"))
+	redirect.RawQuery = rq.Encode()
+	http.Redirect(w, r, redirect.String(), http.StatusFound)
 }
 
-func (f *fakeKeycloak) form() url.Values {
+func (f *fakeOIDC) token(w http.ResponseWriter, r *http.Request) {
+	_ = r.ParseForm()
 	f.mu.Lock()
-	defer f.mu.Unlock()
-	return f.lastTokenForm
+	f.tokenCalls++
+	f.lastTokenForm = r.Form
+	status := f.tokenStatus
+	errCode := f.tokenErrCode
+	omitID := f.omitIDToken
+	extra := f.claimsExtra
+	replace := f.claimsReplace
+	signWith := f.signWith
+	alg := f.algOverride
+	f.mu.Unlock()
+
+	if status != 0 {
+		writeTestJSON(w, status, map[string]any{"error": errCode})
+		return
+	}
+	if r.Form.Get("grant_type") != "authorization_code" ||
+		r.Form.Get("client_id") != testClientID ||
+		r.Form.Get("client_secret") != testSecret ||
+		r.Form.Get("code_verifier") == "" {
+		writeTestJSON(w, http.StatusBadRequest, map[string]any{"error": "invalid_grant"})
+		return
+	}
+	f.mu.Lock()
+	issued, ok := f.codes[r.Form.Get("code")]
+	delete(f.codes, r.Form.Get("code"))
+	f.mu.Unlock()
+	if !ok {
+		writeTestJSON(w, http.StatusBadRequest, map[string]any{"error": "invalid_grant"})
+		return
+	}
+	sum := sha256.Sum256([]byte(r.Form.Get("code_verifier")))
+	if base64.RawURLEncoding.EncodeToString(sum[:]) != issued.challenge {
+		writeTestJSON(w, http.StatusBadRequest, map[string]any{"error": "invalid_grant"})
+		return
+	}
+	if omitID {
+		writeTestJSON(w, http.StatusOK, map[string]any{"access_token": "upstream-access"})
+		return
+	}
+	now := time.Now()
+	claims := map[string]any{
+		"iss": f.issuer(), "sub": issued.user.Sub, "aud": testClientID,
+		"iat": now.Unix(), "exp": now.Add(time.Hour).Unix(), "nonce": issued.nonce,
+		"email": issued.user.Email, "email_verified": true, "name": issued.user.Name,
+	}
+	for k, v := range extra {
+		claims[k] = v
+	}
+	for k, v := range replace {
+		if v == nil {
+			delete(claims, k)
+		} else {
+			claims[k] = v
+		}
+	}
+	key := f.key
+	if signWith != nil {
+		key = signWith
+	}
+	idToken, err := signTestJWT(key, claims, alg)
+	if err != nil {
+		http.Error(w, err.Error(), http.StatusInternalServerError)
+		return
+	}
+	writeTestJSON(w, http.StatusOK, map[string]any{
+		"access_token": "upstream-access-token", "id_token": idToken, "expires_in": 3600,
+	})
 }
 
-func (f *fakeKeycloak) handler(w http.ResponseWriter, r *http.Request) {
+func (f *fakeOIDC) jwks(w http.ResponseWriter, _ *http.Request) {
+	e := big.NewInt(int64(f.key.PublicKey.E)).Bytes()
+	writeTestJSON(w, http.StatusOK, map[string]any{
+		"keys": []map[string]any{{
+			"kty": "RSA", "use": "sig", "alg": "RS256", "kid": "test-key-1",
+			"n": base64.RawURLEncoding.EncodeToString(f.key.PublicKey.N.Bytes()),
+			"e": base64.RawURLEncoding.EncodeToString(e),
+		}},
+	})
+}
+
+func signTestJWT(key *rsa.PrivateKey, claims map[string]any, alg string) (string, error) {
+	header := map[string]any{"alg": "RS256", "typ": "JWT", "kid": "test-key-1"}
+	if alg != "" {
+		header["alg"] = alg
+	}
+	h, err := json.Marshal(header)
+	if err != nil {
+		return "", err
+	}
+	p, err := json.Marshal(claims)
+	if err != nil {
+		return "", err
+	}
+	unsigned := base64.RawURLEncoding.EncodeToString(h) + "." + base64.RawURLEncoding.EncodeToString(p)
+	if alg == "none" {
+		return unsigned + ".", nil
+	}
+	if alg == "HS256" {
+		// A symmetric token must never be accepted even if an attacker signs it
+		// with a key derived from the public JWKS material.
+		mac := hmacSHA256([]byte("shared-secret"), []byte(unsigned))
+		return unsigned + "." + base64.RawURLEncoding.EncodeToString(mac), nil
+	}
+	digest := sha256.Sum256([]byte(unsigned))
+	sig, err := rsa.SignPKCS1v15(rand.Reader, key, crypto.SHA256, digest[:])
+	if err != nil {
+		return "", err
+	}
+	return unsigned + "." + base64.RawURLEncoding.EncodeToString(sig), nil
+}
+
+func hmacSHA256(key, msg []byte) []byte {
+	mac := hmac.New(sha256.New, key)
+	mac.Write(msg)
+	return mac.Sum(nil)
+}
+
+func writeTestJSON(w http.ResponseWriter, status int, v any) {
 	w.Header().Set("Content-Type", "application/json")
-	switch {
-	case strings.HasSuffix(r.URL.Path, "/auth/device"):
-		if r.Method != http.MethodPost {
-			http.Error(w, "bad method", http.StatusMethodNotAllowed)
-			return
-		}
-		if err := r.ParseForm(); err != nil {
-			http.Error(w, "bad form", http.StatusBadRequest)
-			return
-		}
-		if r.Form.Get("client_id") != testClientID {
-			http.Error(w, "bad client", http.StatusBadRequest)
-			return
-		}
-		_ = json.NewEncoder(w).Encode(map[string]any{
-			"device_code":               testDeviceCode,
-			"user_code":                 "ABCD-EFGH",
-			"verification_uri":          "http://example.com/device",
-			"verification_uri_complete": "http://example.com/device?code=ABCD-EFGH",
-			"interval":                  0,
-			"expires_in":                600,
-		})
-	case strings.HasSuffix(r.URL.Path, "/token"):
-		if r.Method != http.MethodPost {
-			http.Error(w, "bad method", http.StatusMethodNotAllowed)
-			return
-		}
-		if err := r.ParseForm(); err != nil {
-			http.Error(w, "bad form", http.StatusBadRequest)
-			return
-		}
-		code := r.Form.Get("device_code")
-		f.mu.Lock()
-		f.tokenCalls++
-		f.lastTokenForm = r.Form
-		mode := f.modes[code]
-		f.mu.Unlock()
-		if r.Form.Get("grant_type") != "urn:ietf:params:oauth:grant-type:device_code" || code == "" {
-			http.Error(w, "bad grant", http.StatusBadRequest)
-			return
-		}
-		if mode != "ok" {
-			codeMap := map[string]string{
-				"pending":   "authorization_pending",
-				"slow_down": "slow_down",
-				"denied":    "access_denied",
-				"expired":   "expired_token",
-			}
-			errCode, ok := codeMap[mode]
-			if !ok {
-				errCode = "invalid_grant"
-			}
-			w.WriteHeader(http.StatusBadRequest)
-			_ = json.NewEncoder(w).Encode(map[string]string{"error": errCode})
-			return
-		}
-		_ = json.NewEncoder(w).Encode(map[string]any{
-			"access_token":  "kc-access-" + code,
-			"refresh_token": "kc-refresh-" + code,
-			"expires_in":    300,
-		})
-	case strings.HasSuffix(r.URL.Path, "/userinfo"):
-		if r.Method != http.MethodGet {
-			http.Error(w, "bad method", http.StatusMethodNotAllowed)
-			return
-		}
-		if !strings.HasPrefix(r.Header.Get("Authorization"), "Bearer kc-access-") {
-			w.WriteHeader(http.StatusUnauthorized)
-			return
-		}
-		groups := any(f.groups)
-		if f.groupsValue != nil {
-			groups = f.groupsValue
-		}
-		claims := map[string]any{
-			"sub":    f.sub,
-			"email":  f.email,
-			"name":   f.name,
-			"groups": groups,
-		}
-		for key, value := range f.posture {
-			claims[key] = value
-		}
-		_ = json.NewEncoder(w).Encode(claims)
-	default:
-		http.NotFound(w, r)
-	}
+	w.WriteHeader(status)
+	_ = json.NewEncoder(w).Encode(v)
 }
 
 // fakeStore is an in-memory implementation of Store for tests.
@@ -181,14 +278,6 @@ type memSession struct {
 	revoked   bool
 }
 
-func copyMap(in map[string]string) map[string]string {
-	out := make(map[string]string, len(in))
-	for k, v := range in {
-		out[k] = v
-	}
-	return out
-}
-
 func newFakeStore() *fakeStore {
 	return &fakeStore{
 		usersByID:  make(map[string]*memUser),
@@ -197,17 +286,15 @@ func newFakeStore() *fakeStore {
 	}
 }
 
-func (f *fakeStore) UpsertUser(_ context.Context, sub, email, name string, groups []string, posture map[string]string) (string, error) {
+func (f *fakeStore) UpsertUser(_ context.Context, sub, email, name string) (string, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	if u, ok := f.usersBySub[sub]; ok {
-		u.email, u.name, u.groups = email, name, append([]string(nil), groups...)
-		u.posture = copyMap(posture)
+		u.email, u.name = email, name
 		return u.id, nil
 	}
 	id := "user-" + sub
-	u := &memUser{id: id, sub: sub, email: email, name: name,
-		groups: append([]string(nil), groups...), posture: copyMap(posture)}
+	u := &memUser{id: id, sub: sub, email: email, name: name}
 	f.usersBySub[sub] = u
 	f.usersByID[id] = u
 	return id, nil
@@ -278,12 +365,16 @@ func (f *fakeStore) Identity(_ context.Context, userID string) (*Identity, error
 	if !ok {
 		return nil, fmt.Errorf("no user %q", userID)
 	}
+	posture := make(map[string]string, len(u.posture))
+	for k, v := range u.posture {
+		posture[k] = v
+	}
 	return &Identity{
 		UserID:        u.id,
 		Email:         u.email,
 		DisplayName:   u.name,
 		Groups:        append([]string(nil), u.groups...),
-		DevicePosture: copyMap(u.posture),
+		DevicePosture: posture,
 	}, nil
 }
 
@@ -342,11 +433,9 @@ func (f *fakeStore) allSessionsRevoked() bool {
 	return true
 }
 
-func newTestService(t *testing.T) (*Service, *fakeStore, *fakeKeycloak, *redis.Client) {
+func newTestService(t *testing.T) (*Service, *fakeStore, *fakeOIDC, *redis.Client) {
 	t.Helper()
-	kc := newFakeKeycloak()
-	srv := httptest.NewServer(http.HandlerFunc(kc.handler))
-	t.Cleanup(srv.Close)
+	idp := newFakeOIDC(t)
 
 	// miniredis.RunT registers its own cleanup with t.
 	mr := miniredis.RunT(t)
@@ -354,16 +443,12 @@ func newTestService(t *testing.T) (*Service, *fakeStore, *fakeKeycloak, *redis.C
 	t.Cleanup(func() { _ = rdb.Close() })
 
 	cfg := config.Config{
+		Server: config.ServerConfig{PublicURL: testServerURL},
 		OIDC: config.OIDCConfig{
-			Issuer:       srv.URL + "/realms/bastio",
+			Issuer:       idp.issuer(),
 			ClientID:     testClientID,
 			ClientSecret: testSecret,
-			Scopes:       []string{"openid", "profile", "email", "groups"},
-			GroupsClaim:  "groups",
-		},
-		DeviceFlow: config.DeviceFlowConfig{
-			PollInterval: 10 * time.Second,
-			CodeTTL:      5 * time.Minute,
+			Scopes:       []string{"openid", "email", "profile"},
 		},
 		Policy: config.PolicyConfig{
 			SessionTTL: time.Hour,
@@ -371,93 +456,113 @@ func newTestService(t *testing.T) (*Service, *fakeStore, *fakeKeycloak, *redis.C
 		},
 	}
 	store := newFakeStore()
-	svc, err := NewWithStore(cfg, store, rdb, srv.Client())
+	svc, err := NewWithStore(cfg, store, rdb, idp.srv.Client())
 	if err != nil {
 		t.Fatalf("NewWithStore: %v", err)
 	}
-	return svc, store, kc, rdb
+	return svc, store, idp, rdb
 }
 
-func login(t *testing.T, svc *Service, kc *fakeKeycloak) *Tokens {
+// beginLogin runs StartLogin and follows the redirect to the fake issuer,
+// returning the server state and the authorization code the issuer issued.
+func beginLogin(t *testing.T, svc *Service, idp *fakeOIDC, loginContext LoginContext) (state, code string) {
 	t.Helper()
 	ctx := context.Background()
-	if _, err := svc.StartDevice(ctx); err != nil {
-		t.Fatalf("StartDevice: %v", err)
-	}
-	kc.setMode(testDeviceCode, "ok")
-	tokens, err := svc.PollDevice(ctx, testDeviceCode)
+	raw, err := svc.StartLogin(ctx, loginContext)
 	if err != nil {
-		t.Fatalf("PollDevice: %v", err)
+		t.Fatalf("StartLogin: %v", err)
+	}
+	parsed, err := url.Parse(raw)
+	if err != nil {
+		t.Fatal(err)
+	}
+	state = parsed.Query().Get("state")
+	if state == "" || parsed.Query().Get("code_challenge") == "" {
+		t.Fatalf("authorization URL lacks state/PKCE: %s", raw)
+	}
+	// Fetch the authorize URL without following its redirect: the callback
+	// address is the control plane, which this unit test does not run.
+	hc := idp.srv.Client()
+	hc.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
+	resp, err := hc.Get(raw)
+	if err != nil {
+		t.Fatalf("GET authorize: %v", err)
+	}
+	_ = resp.Body.Close()
+	loc, err := url.Parse(resp.Header.Get("Location"))
+	if err != nil || loc == nil {
+		t.Fatal("authorize did not redirect")
+	}
+	if got := loc.Query().Get("state"); got != state {
+		t.Fatalf("redirect state = %q, want %q", got, state)
+	}
+	if !strings.HasSuffix(loc.Path, testRedirectPath) {
+		t.Fatalf("redirect URI = %q, want %q", loc.Path, testRedirectPath)
+	}
+	code = loc.Query().Get("code")
+	if code == "" {
+		t.Fatal("authorize redirect has no code")
+	}
+	return state, code
+}
+
+func login(t *testing.T, svc *Service, idp *fakeOIDC) *Tokens {
+	t.Helper()
+	state, code := beginLogin(t, svc, idp, ContextCLI)
+	result, err := svc.FinishLogin(context.Background(), state, code)
+	if err != nil {
+		t.Fatalf("FinishLogin: %v", err)
+	}
+	tokens, err := svc.Login(context.Background(), result.Code)
+	if err != nil {
+		t.Fatalf("Login: %v", err)
 	}
 	return tokens
 }
 
-func resetLastPoll(t *testing.T, rdb *redis.Client, deviceCode string) {
-	t.Helper()
+func TestLoginFlowSuccess(t *testing.T) {
 	ctx := context.Background()
-	key := deviceKey(deviceCode)
-	raw, err := rdb.Get(ctx, key).Bytes()
-	if err != nil {
-		t.Fatalf("read device state: %v", err)
-	}
-	var st deviceState
-	if err := json.Unmarshal(raw, &st); err != nil {
-		t.Fatalf("parse device state: %v", err)
-	}
-	st.LastPoll = 0
-	raw, err = json.Marshal(st)
-	if err != nil {
-		t.Fatalf("encode device state: %v", err)
-	}
-	if err := rdb.Set(ctx, key, raw, time.Minute).Err(); err != nil {
-		t.Fatalf("write device state: %v", err)
-	}
-}
+	svc, store, idp, rdb := newTestService(t)
+	state, code := beginLogin(t, svc, idp, ContextCLI)
 
-func TestDeviceFlowSuccess(t *testing.T) {
-	ctx := context.Background()
-	svc, store, kc, rdb := newTestService(t)
-
-	dc, err := svc.StartDevice(ctx)
+	result, err := svc.FinishLogin(ctx, state, code)
 	if err != nil {
-		t.Fatalf("StartDevice: %v", err)
+		t.Fatalf("FinishLogin: %v", err)
 	}
-	if dc.DeviceCode != testDeviceCode || dc.UserCode != "ABCD-EFGH" {
-		t.Errorf("device code = %q/%q", dc.DeviceCode, dc.UserCode)
+	if result.Context != ContextCLI || result.Code == "" {
+		t.Fatalf("unexpected login result: %+v", result)
 	}
-	if dc.VerificationURI != "http://example.com/device" {
-		t.Errorf("verification URI = %q", dc.VerificationURI)
+	if result.User == nil || result.User.Email != "alice@example.com" || result.User.DisplayName != "Alice Example" {
+		t.Fatalf("unexpected identity: %+v", result.User)
 	}
-	if dc.Interval != 10*time.Second || dc.ExpiresIn != 600 {
-		t.Errorf("interval/expires = %v/%d", dc.Interval, dc.ExpiresIn)
-	}
-	if _, err := rdb.Get(ctx, deviceKey(dc.DeviceCode)).Result(); err != nil {
-		t.Fatalf("device state not stored: %v", err)
+	if !strings.Contains(result.Code, "-") || len(result.Code) != 9 {
+		t.Fatalf("login code %q is not in XXXX-XXXX form", result.Code)
 	}
 
-	kc.setMode(testDeviceCode, "ok")
-	tokens, err := svc.PollDevice(ctx, dc.DeviceCode)
+	form := idp.lastTokenForm
+	if form.Get("client_secret") != testSecret || form.Get("code_verifier") == "" ||
+		form.Get("redirect_uri") != testServerURL+testRedirectPath {
+		t.Fatalf("token exchange form missing PKCE/secret/redirect: %v", form)
+	}
+
+	tokens, err := svc.Login(ctx, strings.ToLower(result.Code)) // pasted codes are forgiving
 	if err != nil {
-		t.Fatalf("PollDevice: %v", err)
+		t.Fatalf("Login: %v", err)
 	}
 	if tokens.AccessToken == "" || tokens.RefreshToken == "" {
 		t.Fatal("empty tokens")
 	}
-	if strings.HasPrefix(tokens.AccessToken, "kc-") || strings.HasPrefix(tokens.RefreshToken, "kc-") {
-		t.Fatalf("returned upstream Keycloak tokens: %+v", tokens)
+	if strings.Contains(tokens.AccessToken, "upstream") || strings.Contains(tokens.RefreshToken, "upstream") {
+		t.Fatalf("returned upstream tokens: %+v", tokens)
 	}
 	if tokens.ExpiresIn != 3600 {
 		t.Errorf("ExpiresIn = %d, want 3600", tokens.ExpiresIn)
 	}
-	if tokens.User == nil || tokens.User.Email != "alice@example.com" || tokens.User.DisplayName != "Alice Example" {
-		t.Errorf("unexpected identity: %+v", tokens.User)
+	if tokens.User == nil || tokens.User.Email != "alice@example.com" {
+		t.Fatalf("unexpected identity: %+v", tokens.User)
 	}
-	if !reflect.DeepEqual(tokens.User.Groups, []string{"bastio-users", "admins"}) {
-		t.Errorf("groups = %v", tokens.User.Groups)
-	}
-	form := kc.form()
-	if form.Get("client_secret") != testSecret {
-		t.Errorf("token request did not carry client_secret: %v", form)
+	if len(tokens.User.Groups) != 0 {
+		t.Fatalf("a new Google user must start with no groups, got %v", tokens.User.Groups)
 	}
 
 	identity, err := svc.Validate(ctx, tokens.AccessToken)
@@ -466,9 +571,6 @@ func TestDeviceFlowSuccess(t *testing.T) {
 	}
 	if identity.UserID != tokens.User.UserID {
 		t.Errorf("validated user %q, want %q", identity.UserID, tokens.User.UserID)
-	}
-	if !reflect.DeepEqual(identity.Groups, tokens.User.Groups) {
-		t.Errorf("validated groups = %v", identity.Groups)
 	}
 
 	sessionID, err := rdb.Get(ctx, accessKey(hashToken(tokens.AccessToken))).Result()
@@ -484,86 +586,251 @@ func TestDeviceFlowSuccess(t *testing.T) {
 	if ttl := rdb.TTL(ctx, refreshKey(hashToken(tokens.RefreshToken))).Val(); ttl <= 0 || ttl > 24*time.Hour {
 		t.Errorf("refresh token TTL = %v", ttl)
 	}
-	if _, err := rdb.Get(ctx, deviceKey(testDeviceCode)).Result(); !errors.Is(err, redis.Nil) {
-		t.Errorf("device key was not deleted: %v", err)
-	}
 }
 
-func TestPollPendingAndSlowDown(t *testing.T) {
+func TestLoginCodeIsSingleUse(t *testing.T) {
 	ctx := context.Background()
-	svc, _, kc, rdb := newTestService(t)
-	dc, err := svc.StartDevice(ctx)
+	svc, store, idp, _ := newTestService(t)
+	state, code := beginLogin(t, svc, idp, ContextCLI)
+	result, err := svc.FinishLogin(ctx, state, code)
 	if err != nil {
-		t.Fatalf("StartDevice: %v", err)
+		t.Fatal(err)
 	}
+	if _, err := svc.Login(ctx, result.Code); err != nil {
+		t.Fatalf("first redemption: %v", err)
+	}
+	sessions := len(store.sessions)
+	if _, err := svc.Login(ctx, result.Code); !errors.Is(err, ErrInvalidLoginCode) {
+		t.Fatalf("second redemption = %v, want ErrInvalidLoginCode", err)
+	}
+	if len(store.sessions) != sessions {
+		t.Fatal("a replayed login code created a second session")
+	}
+	if _, err := svc.Login(ctx, "not-a-code"); !errors.Is(err, ErrInvalidLoginCode) {
+		t.Fatalf("unknown code = %v, want ErrInvalidLoginCode", err)
+	}
+}
 
-	kc.setMode(dc.DeviceCode, "pending")
-	if _, err := svc.PollDevice(ctx, dc.DeviceCode); !errors.Is(err, ErrPending) {
-		t.Fatalf("pending poll error = %v, want ErrPending", err)
+func TestLoginStateIsSingleUse(t *testing.T) {
+	ctx := context.Background()
+	svc, _, idp, _ := newTestService(t)
+	state, code := beginLogin(t, svc, idp, ContextCLI)
+	if _, err := svc.FinishLogin(ctx, state, code); err != nil {
+		t.Fatal(err)
 	}
-	// A poll immediately afterwards is throttled even if the IdP is ready.
-	kc.setMode(dc.DeviceCode, "ok")
-	if _, err := svc.PollDevice(ctx, dc.DeviceCode); !errors.Is(err, ErrPending) {
-		t.Fatalf("throttled poll error = %v, want ErrPending", err)
+	// A replayed callback (browser refresh, stolen URL) must find no state.
+	if _, err := svc.FinishLogin(ctx, state, code); !errors.Is(err, ErrInvalidLoginState) {
+		t.Fatalf("replayed callback = %v, want ErrInvalidLoginState", err)
 	}
+	if _, err := svc.FinishLogin(ctx, "", code); !errors.Is(err, ErrInvalidLoginState) {
+		t.Fatalf("empty state = %v, want ErrInvalidLoginState", err)
+	}
+}
 
-	resetLastPoll(t, rdb, dc.DeviceCode)
-	kc.setMode(dc.DeviceCode, "slow_down")
-	if _, err := svc.PollDevice(ctx, dc.DeviceCode); !errors.Is(err, ErrPending) {
-		t.Fatalf("slow_down poll error = %v, want ErrPending", err)
+func TestLoginStateExpires(t *testing.T) {
+	ctx := context.Background()
+	svc, _, idp, rdb := newTestService(t)
+	state, code := beginLogin(t, svc, idp, ContextCLI)
+	// A state that is not in Redis (e.g. evicted) is invalid before the issuer
+	// is even contacted: no token exchange for an unbound code.
+	if err := rdb.Del(ctx, stateKey(state)).Err(); err != nil {
+		t.Fatal(err)
 	}
-	st, err := svc.loadDevice(ctx, dc.DeviceCode)
+	idp.mu.Lock()
+	calls := idp.tokenCalls
+	idp.mu.Unlock()
+	if _, err := svc.FinishLogin(ctx, state, code); !errors.Is(err, ErrInvalidLoginState) {
+		t.Fatalf("expired state = %v, want ErrInvalidLoginState", err)
+	}
+	idp.mu.Lock()
+	defer idp.mu.Unlock()
+	if idp.tokenCalls != calls {
+		t.Fatal("an invalid state was exchanged with the issuer")
+	}
+}
+
+func TestFinishLoginRejectsBadIDTokens(t *testing.T) {
+	cases := []struct {
+		name   string
+		mutate func(*fakeOIDC)
+	}{
+		{"wrong signing key", func(f *fakeOIDC) { f.signWith = f.otherKey }},
+		{"alg none", func(f *fakeOIDC) { f.algOverride = "none" }},
+		{"alg HS256", func(f *fakeOIDC) { f.algOverride = "HS256" }},
+		{"wrong issuer", func(f *fakeOIDC) { f.claimsExtra = map[string]any{"iss": "https://evil.example"} }},
+		{"wrong audience", func(f *fakeOIDC) { f.claimsExtra = map[string]any{"aud": "someone-else"} }},
+		{"expired", func(f *fakeOIDC) { f.claimsExtra = map[string]any{"exp": time.Now().Add(-time.Hour).Unix()} }},
+		{"issued in the future", func(f *fakeOIDC) { f.claimsExtra = map[string]any{"iat": time.Now().Add(time.Hour).Unix()} }},
+		{"missing nonce", func(f *fakeOIDC) { f.claimsReplace = map[string]any{"nonce": nil} }},
+		{"wrong nonce", func(f *fakeOIDC) { f.claimsExtra = map[string]any{"nonce": "another-nonce"} }},
+		{"missing email", func(f *fakeOIDC) { f.claimsReplace = map[string]any{"email": nil} }},
+		{"unverified email", func(f *fakeOIDC) { f.claimsExtra = map[string]any{"email_verified": false} }},
+		{"no id_token", func(f *fakeOIDC) { f.omitIDToken = true }},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			svc, store, idp, _ := newTestService(t)
+			tc.mutate(idp)
+			state, code := beginLogin(t, svc, idp, ContextCLI)
+			if _, err := svc.FinishLogin(context.Background(), state, code); !errors.Is(err, ErrIdentityProvider) {
+				t.Fatalf("FinishLogin = %v, want ErrIdentityProvider", err)
+			}
+			store.mu.Lock()
+			defer store.mu.Unlock()
+			if len(store.usersByID) != 0 {
+				t.Fatal("a rejected ID token created a user")
+			}
+		})
+	}
+}
+
+func TestFinishLoginProxiesIssuerFailure(t *testing.T) {
+	svc, _, idp, _ := newTestService(t)
+	idp.tokenStatus = http.StatusBadRequest
+	idp.tokenErrCode = "invalid_grant"
+	state, code := beginLogin(t, svc, idp, ContextCLI)
+	if _, err := svc.FinishLogin(context.Background(), state, code); !errors.Is(err, ErrIdentityProvider) {
+		t.Fatalf("issuer error = %v, want ErrIdentityProvider", err)
+	}
+}
+
+func TestLoginContextIsBoundToCode(t *testing.T) {
+	ctx := context.Background()
+	svc, _, idp, _ := newTestService(t)
+
+	state, code := beginLogin(t, svc, idp, ContextUI)
+	result, err := svc.FinishLogin(ctx, state, code)
 	if err != nil {
-		t.Fatalf("load device state: %v", err)
+		t.Fatal(err)
 	}
-	if st.Interval != 15*time.Second {
-		t.Errorf("interval after slow_down = %v, want 15s", st.Interval)
+	if result.Context != ContextUI {
+		t.Fatalf("context = %q, want ui", result.Context)
+	}
+	id, gotContext, err := svc.ConsumeLoginCode(ctx, result.Code)
+	if err != nil {
+		t.Fatalf("ConsumeLoginCode: %v", err)
+	}
+	if gotContext != ContextUI || id.Email != "alice@example.com" {
+		t.Fatalf("consumed identity/context = %+v/%q", id, gotContext)
 	}
 
-	kc.setMode(dc.DeviceCode, "ok")
-	resetLastPoll(t, rdb, dc.DeviceCode)
-	if _, err := svc.PollDevice(ctx, dc.DeviceCode); err != nil {
-		t.Fatalf("poll after slow_down: %v", err)
+	// A CLI code must be marked as such so /admin/login can refuse it.
+	state, code = beginLogin(t, svc, idp, ContextCLI)
+	cliResult, err := svc.FinishLogin(ctx, state, code)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, gotContext, err := svc.ConsumeLoginCode(ctx, cliResult.Code); err != nil || gotContext != ContextCLI {
+		t.Fatalf("CLI context = %q, %v", gotContext, err)
 	}
 }
 
-func TestPollDenied(t *testing.T) {
+func TestDisabledUserGetsNoSession(t *testing.T) {
 	ctx := context.Background()
-	svc, _, kc, rdb := newTestService(t)
-	if _, err := svc.StartDevice(ctx); err != nil {
-		t.Fatalf("StartDevice: %v", err)
+	svc, store, idp, _ := newTestService(t)
+	first := login(t, svc, idp)
+	store.setDisabled(first.User.UserID, true)
+
+	// The browser flow still completes (Google does not know about Bastio's
+	// disabled flag), but redeeming the code must not create a session.
+	state, code := beginLogin(t, svc, idp, ContextCLI)
+	result, err := svc.FinishLogin(ctx, state, code)
+	if err != nil {
+		t.Fatalf("FinishLogin for a disabled user: %v", err)
 	}
-	kc.setMode(testDeviceCode, "denied")
-	if _, err := svc.PollDevice(ctx, testDeviceCode); !errors.Is(err, ErrDenied) {
-		t.Fatalf("denied poll error = %v, want ErrDenied", err)
+	sessions := len(store.sessions)
+	if _, err := svc.Login(ctx, result.Code); !errors.Is(err, ErrUserDisabled) {
+		t.Fatalf("login for a disabled user = %v, want ErrUserDisabled", err)
 	}
-	if _, err := rdb.Get(ctx, deviceKey(testDeviceCode)).Result(); !errors.Is(err, redis.Nil) {
-		t.Errorf("device key still present after denial: %v", err)
+	if len(store.sessions) != sessions {
+		t.Fatal("a disabled user got a new session")
+	}
+	// /admin/login consumes the code without a session and must refuse too.
+	state, code = beginLogin(t, svc, idp, ContextUI)
+	result, err = svc.FinishLogin(ctx, state, code)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := svc.ConsumeLoginCode(ctx, result.Code); !errors.Is(err, ErrUserDisabled) {
+		t.Fatalf("admin code for a disabled user = %v, want ErrUserDisabled", err)
 	}
 }
 
-func TestPollExpiredAndUnknownCode(t *testing.T) {
-	ctx := context.Background()
-	svc, _, kc, rdb := newTestService(t)
-	if _, err := svc.StartDevice(ctx); err != nil {
-		t.Fatalf("StartDevice: %v", err)
+func TestNewRequiresClientCredentials(t *testing.T) {
+	store := newFakeStore()
+	mr := miniredis.RunT(t)
+	rdb := redis.NewClient(&redis.Options{Addr: mr.Addr()})
+	t.Cleanup(func() { _ = rdb.Close() })
+	for name, mutate := range map[string]func(*config.Config){
+		"no issuer": func(c *config.Config) { c.OIDC.Issuer = "" },
+		"no client": func(c *config.Config) { c.OIDC.ClientID = "" },
+		"no secret": func(c *config.Config) { c.OIDC.ClientSecret = "" },
+	} {
+		cfg := config.Config{OIDC: config.OIDCConfig{Issuer: "https://accounts.google.com",
+			ClientID: "id", ClientSecret: "secret"}}
+		mutate(&cfg)
+		if _, err := NewWithStore(cfg, store, rdb, nil); err == nil {
+			t.Errorf("%s: constructor accepted an incomplete OIDC config", name)
+		}
 	}
-	kc.setMode(testDeviceCode, "expired")
-	if _, err := svc.PollDevice(ctx, testDeviceCode); !errors.Is(err, ErrExpired) {
-		t.Fatalf("expired poll error = %v, want ErrExpired", err)
+}
+
+func TestIDTokenAudienceArrayAndAzp(t *testing.T) {
+	// Google sends aud as a string, but other OIDC providers use an array. Both
+	// must work, while a mismatched azp is rejected.
+	svc, _, idp, _ := newTestService(t)
+	idp.claimsExtra = map[string]any{"aud": []string{"other-client", testClientID}}
+	state, code := beginLogin(t, svc, idp, ContextCLI)
+	if _, err := svc.FinishLogin(context.Background(), state, code); err != nil {
+		t.Fatalf("aud array rejected: %v", err)
 	}
-	if _, err := rdb.Get(ctx, deviceKey(testDeviceCode)).Result(); !errors.Is(err, redis.Nil) {
-		t.Errorf("device key still present after expiry: %v", err)
+
+	svc, _, idp, _ = newTestService(t)
+	idp.claimsExtra = map[string]any{"azp": "another-client"}
+	state, code = beginLogin(t, svc, idp, ContextCLI)
+	if _, err := svc.FinishLogin(context.Background(), state, code); !errors.Is(err, ErrIdentityProvider) {
+		t.Fatalf("wrong azp = %v, want ErrIdentityProvider", err)
 	}
-	if _, err := svc.PollDevice(ctx, "unknown-code"); !errors.Is(err, ErrExpired) {
-		t.Fatalf("unknown code error = %v, want ErrExpired", err)
+}
+
+func TestPKCEChallengeIsS256(t *testing.T) {
+	svc, _, idp, _ := newTestService(t)
+	raw, err := svc.StartLogin(context.Background(), ContextCLI)
+	if err != nil {
+		t.Fatal(err)
+	}
+	u, err := url.Parse(raw)
+	if err != nil {
+		t.Fatal(err)
+	}
+	q := u.Query()
+	if q.Get("response_type") != "code" || q.Get("client_id") != testClientID ||
+		q.Get("redirect_uri") != testServerURL+testRedirectPath ||
+		q.Get("code_challenge_method") != "S256" || q.Get("nonce") == "" ||
+		q.Get("prompt") != "select_account" {
+		t.Fatalf("authorization URL parameters wrong: %s", raw)
+	}
+	if !strings.Contains(q.Get("scope"), "openid") || !strings.Contains(q.Get("scope"), "email") {
+		t.Fatalf("scope = %q", q.Get("scope"))
+	}
+	_ = idp
+}
+
+func TestNormalizeLoginCode(t *testing.T) {
+	for in, want := range map[string]string{
+		"ABCD-EFGH": "ABCD-EFGH", "abcdefgh": "ABCD-EFGH", "ABCDEFGH": "ABCD-EFGH",
+		"  abcd-efgh\n": "ABCD-EFGH", "": "", "abc": "ABC",
+	} {
+		if got := normalizeLoginCode(in); got != want {
+			t.Errorf("normalizeLoginCode(%q) = %q, want %q", in, got, want)
+		}
 	}
 }
 
 func TestRefreshRotation(t *testing.T) {
 	ctx := context.Background()
-	svc, _, kc, rdb := newTestService(t)
-	first := login(t, svc, kc)
+	svc, _, idp, rdb := newTestService(t)
+	first := login(t, svc, idp)
 
 	second, err := svc.Refresh(ctx, first.RefreshToken)
 	if err != nil {
@@ -593,8 +860,8 @@ func TestRefreshRotation(t *testing.T) {
 
 func TestRefreshReuseDetection(t *testing.T) {
 	ctx := context.Background()
-	svc, store, kc, _ := newTestService(t)
-	first := login(t, svc, kc)
+	svc, store, idp, _ := newTestService(t)
+	first := login(t, svc, idp)
 	second, err := svc.Refresh(ctx, first.RefreshToken)
 	if err != nil {
 		t.Fatalf("Refresh: %v", err)
@@ -612,8 +879,8 @@ func TestRefreshReuseDetection(t *testing.T) {
 
 func TestRevoke(t *testing.T) {
 	ctx := context.Background()
-	svc, store, kc, _ := newTestService(t)
-	tokens := login(t, svc, kc)
+	svc, store, idp, _ := newTestService(t)
+	tokens := login(t, svc, idp)
 
 	if err := svc.Revoke(ctx, tokens.AccessToken); err != nil {
 		t.Fatalf("Revoke access: %v", err)
@@ -629,7 +896,7 @@ func TestRevoke(t *testing.T) {
 	}
 
 	// Revoking by refresh token must work as well.
-	other := login(t, svc, kc)
+	other := login(t, svc, idp)
 	if err := svc.Revoke(ctx, other.RefreshToken); err != nil {
 		t.Fatalf("Revoke refresh: %v", err)
 	}
@@ -641,70 +908,42 @@ func TestRevoke(t *testing.T) {
 	}
 }
 
-func TestStringGroupsClaim(t *testing.T) {
-	svc, _, kc, _ := newTestService(t)
-	kc.groupsValue = "bastio-users"
-	tokens := login(t, svc, kc)
-	if !reflect.DeepEqual(tokens.User.Groups, []string{"bastio-users"}) {
-		t.Errorf("groups from string claim = %v", tokens.User.Groups)
+func TestLocalGroupsSurviveLogin(t *testing.T) {
+	// Group membership is admin-managed; a new login must not wipe or add any.
+	svc, store, idp, _ := newTestService(t)
+	first := login(t, svc, idp)
+	store.mu.Lock()
+	store.usersByID[first.User.UserID].groups = []string{"engineering"}
+	store.mu.Unlock()
+
+	again := login(t, svc, idp)
+	if !reflect.DeepEqual(again.User.Groups, []string{"engineering"}) {
+		t.Fatalf("groups after a second login = %v, want [engineering]", again.User.Groups)
 	}
 }
 
-func TestParseGroups(t *testing.T) {
-	for _, tc := range []struct {
-		raw  string
-		want []string
-	}{
-		{`["bastio-users","admins"]`, []string{"bastio-users", "admins"}},
-		{`"bastio-users"`, []string{"bastio-users"}},
-		{`null`, nil},
-		{`123`, nil},
-	} {
-		got := parseGroups(json.RawMessage(tc.raw))
-		if !reflect.DeepEqual(got, tc.want) {
-			t.Errorf("parseGroups(%s) = %v, want %v", tc.raw, got, tc.want)
-		}
-	}
-}
-
-func TestClaimValueDottedPath(t *testing.T) {
-	var claims map[string]json.RawMessage
-	if err := json.Unmarshal([]byte(`{"groups":"flat","realm_access":{"groups":["nested"]}}`), &claims); err != nil {
-		t.Fatalf("unmarshal claims: %v", err)
-	}
-	if got := jsonString(claimValue(claims, "groups")); got != "flat" {
-		t.Errorf("flat claim = %q", got)
-	}
-	got := parseGroups(claimValue(claims, "realm_access.groups"))
-	if !reflect.DeepEqual(got, []string{"nested"}) {
-		t.Errorf("nested claim = %v", got)
-	}
-	if claimValue(claims, "missing.path") != nil {
-		t.Error("missing claim should return nil")
-	}
-}
-
-func TestDevicePostureFromUserinfo(t *testing.T) {
+func TestLegacyPostureIsStillReadable(t *testing.T) {
+	// Posture rules are no longer accepted, but users whose device_posture was
+	// written before the migration keep it so old rules keep evaluating.
 	ctx := context.Background()
-	svc, _, kc, _ := newTestService(t)
-	tokens := login(t, svc, kc)
-	want := map[string]string{"managed": "true", "client_version": "1.2.3", "os": "linux"}
-	if !reflect.DeepEqual(tokens.User.DevicePosture, want) {
-		t.Fatalf("posture in tokens = %v, want %v", tokens.User.DevicePosture, want)
-	}
-	identity, err := svc.Validate(ctx, tokens.AccessToken)
+	svc, store, idp, _ := newTestService(t)
+	first := login(t, svc, idp)
+	store.mu.Lock()
+	store.usersByID[first.User.UserID].posture = map[string]string{"managed": "true"}
+	store.mu.Unlock()
+	identity, err := svc.Validate(ctx, first.AccessToken)
 	if err != nil {
-		t.Fatalf("Validate: %v", err)
+		t.Fatal(err)
 	}
-	if !reflect.DeepEqual(identity.DevicePosture, want) {
-		t.Fatalf("persisted posture = %v, want %v", identity.DevicePosture, want)
+	if identity.DevicePosture["managed"] != "true" {
+		t.Fatalf("legacy posture lost: %+v", identity.DevicePosture)
 	}
 }
 
 func TestValidateRejectsRotatedAccessToken(t *testing.T) {
 	ctx := context.Background()
-	svc, store, kc, rdb := newTestService(t)
-	first := login(t, svc, kc)
+	svc, store, idp, rdb := newTestService(t)
+	first := login(t, svc, idp)
 	second, err := svc.Refresh(ctx, first.RefreshToken)
 	if err != nil {
 		t.Fatalf("Refresh: %v", err)
@@ -720,7 +959,6 @@ func TestValidateRejectsRotatedAccessToken(t *testing.T) {
 	if _, err := svc.Validate(ctx, second.AccessToken); err != nil {
 		t.Fatalf("current token Validate: %v", err)
 	}
-	// A stale token must not be able to resolve the caller's session either.
 	sessionID, err := rdb.Get(ctx, accessKey(hashToken(second.AccessToken))).Result()
 	if err != nil {
 		t.Fatal(err)
@@ -733,8 +971,8 @@ func TestValidateRejectsRotatedAccessToken(t *testing.T) {
 
 func TestConcurrentRefreshConsumesTokenOnce(t *testing.T) {
 	ctx := context.Background()
-	svc, store, kc, _ := newTestService(t)
-	first := login(t, svc, kc)
+	svc, store, idp, _ := newTestService(t)
+	first := login(t, svc, idp)
 
 	const callers = 8
 	start := make(chan struct{})
@@ -753,9 +991,6 @@ func TestConcurrentRefreshConsumesTokenOnce(t *testing.T) {
 
 	// The token is consumed exactly once. A concurrent presentation is
 	// indistinguishable from theft, so reuse detection revokes every session;
-	// the caller that consumed the token may still lose that race and fail with
-	// ErrInvalidToken (its session was revoked under it). That is fail-closed
-	// and the old flaky "exactly one winner" expectation is not a guarantee:
 	// at most one caller may ever receive tokens, and none may remain usable.
 	wins := 0
 	for _, err := range results {
@@ -768,7 +1003,7 @@ func TestConcurrentRefreshConsumesTokenOnce(t *testing.T) {
 		}
 	}
 	if wins > 1 {
-		t.Fatalf("successful refreshes = %d, want at most 1 (token consumed more than once)", wins)
+		t.Fatalf("successful refreshes = %d, want at most 1", wins)
 	}
 	if !store.allSessionsRevoked() {
 		t.Error("concurrent reuse did not revoke all sessions")
@@ -777,19 +1012,18 @@ func TestConcurrentRefreshConsumesTokenOnce(t *testing.T) {
 
 func TestErrorsDoNotLeakSecrets(t *testing.T) {
 	ctx := context.Background()
-	svc, _, kc, _ := newTestService(t)
-	if _, err := svc.StartDevice(ctx); err != nil {
-		t.Fatalf("StartDevice: %v", err)
-	}
-	kc.setMode(testDeviceCode, "denied")
-	_, deniedErr := svc.PollDevice(ctx, testDeviceCode)
-	if deniedErr == nil {
-		t.Fatal("expected denial error")
+	svc, _, idp, _ := newTestService(t)
+	idp.tokenStatus = http.StatusBadRequest
+	idp.tokenErrCode = "invalid_grant"
+	state, code := beginLogin(t, svc, idp, ContextCLI)
+	_, providerErr := svc.FinishLogin(ctx, state, code)
+	if providerErr == nil {
+		t.Fatal("expected an issuer error")
 	}
 	_, invalidErr := svc.Validate(ctx, "bogus-token")
 	_, reuseErr := svc.Refresh(ctx, "bogus-refresh")
-	for _, err := range []error{deniedErr, invalidErr, reuseErr, ErrPending, ErrExpired, ErrReuseDetected, ErrInvalidToken} {
-		for _, secret := range []string{testSecret, "kc-access-" + testDeviceCode, "kc-refresh-" + testDeviceCode} {
+	for _, err := range []error{providerErr, invalidErr, reuseErr, ErrInvalidLoginState, ErrInvalidLoginCode} {
+		for _, secret := range []string{testSecret, "code_verifier", "upstream-access-token"} {
 			if strings.Contains(err.Error(), secret) {
 				t.Errorf("error %q leaks secret %q", err, secret)
 			}

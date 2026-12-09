@@ -302,7 +302,6 @@ func main() {
 	}
 
 	c := client.New(controlURL)
-	c.SetDevice("linux", "0.2.0", false)
 	register := map[string]any{
 		"name": name, "region": env("BASTIO_GW_REGION", "default"),
 		"endpoint": endpoint, "public_key": key.PublicKey().String(),

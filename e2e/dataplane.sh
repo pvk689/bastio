@@ -69,6 +69,9 @@ pkill -f "$E2E_BIN/(bastiod|fakeidp|wgclient)" 2>/dev/null || true
 e2e_build
 (cd "$E2E_ROOT" && go build -o "$E2E_BIN/wgclient" ./e2e/dataplane/wgclient)
 e2e_services_up
+# The control plane runs inside a netns and reaches the IdP through the bridge
+# address; fakeidp must publish that address as its issuer.
+export BASTIO_FAKEIDP_PUBLIC_URL="$DP_IDP"
 e2e_start_fakeidp "$E2E_BIN/idp.log"
 DP_IDP_PID=${IDP_PID:-}
 
@@ -162,8 +165,10 @@ dp_start_bastiod() {
     BASTIO_SERVER_PUBLIC_URL=https://bastio.test \
     BASTIO_TLS_UPSTREAM=1 \
     BASTIO_ADMIN_JWT_SECRET="$DP_ADMIN_JWT_SECRET" \
-    BASTIO_ADMIN_GROUP=bastio-admins \
-    BASTIO_OIDC_ISSUER="$DP_IDP/realms/bastio" \
+    BASTIO_ADMIN_EMAILS=alice@example.com \
+    BASTIO_OIDC_ISSUER="$DP_IDP" \
+    BASTIO_OIDC_CLIENT_ID=bastio \
+    BASTIO_OIDC_CLIENT_SECRET=fake-client-secret \
     BASTIO_OIDC_ALLOW_INSECURE_ISSUER=1 \
     BASTIO_WG_INTERFACE=wg0 \
     BASTIO_WG_ENDPOINT="$DP_GW_IP:51820" \
@@ -182,6 +187,7 @@ e2e_assert "real WireGuard manager + nftables firewall selected" \
   e2e_contains "$(cat "$E2E_BIN/bastiod.log")" 'server public key'
 e2e_truncate
 e2e_admin_token_forget
+e2e_seed_engineering
 
 e2e_log "admin: allow TCP 44443 + UDP 40053 to 10.10.0.0/24"
 cat >"$E2E_BIN/rule.json" <<'JSON'
@@ -200,20 +206,23 @@ JSON
 curl -fsS -X POST -H "Authorization: Bearer $(e2e_admin_token "$DP_API")" -H 'Content-Type: application/json' \
   -d @"$E2E_BIN/rule-web.json" "$DP_API/admin/rules" >/dev/null
 
-e2e_log "SSO device flow from the client namespace"
+# dp_login <config-dir> <log>: run the real CLI in the client namespace. The
+# browser half runs on the host (where curl lives); the CLI only redeems the
+# one-time code, exactly like a headless user pasting it.
+dp_login() {
+  local cfg="$1" log="$2" code
+  code=$(e2e_login_code "$DP_API" alice cli)
+  [ -n "$code" ] || e2e_fail "no login code from the callback"
+  ip netns exec "$DP_NS_CLI" env \
+    XDG_CONFIG_HOME="$cfg" BASTIO_ALLOW_INSECURE_HTTP=1 BASTIO_API_URL="$DP_API" \
+    "$E2E_BIN/bastio" login --code "$code" >"$log" 2>&1 \
+    || e2e_fail "bastio login failed: $(cat "$log")"
+  e2e_assert "Google login from the client namespace" e2e_contains "$(cat "$log")" 'Logged in'
+}
+
+e2e_log "Google login from the client namespace"
 mkdir -p "$E2E_BIN/config-cli"
-ip netns exec "$DP_NS_CLI" env \
-  XDG_CONFIG_HOME="$E2E_BIN/config-cli" \
-  BASTIO_ALLOW_INSECURE_HTTP=1 BASTIO_API_URL="$DP_API" \
-  BASTIO_OIDC_ISSUER="$DP_IDP/realms/bastio" \
-  "$E2E_BIN/bastio" login >"$E2E_BIN/login.log" 2>&1 &
-DP_LOGIN_PID=$!
-sleep 2
-DP_CODE=$(grep -o 'code=[^ ]*' "$E2E_BIN/login.log" | head -1 | cut -d= -f2 || true)
-[ -n "$DP_CODE" ] || e2e_fail "no device code in login.log"
-curl -fsS "$DP_IDP/approve?code=$DP_CODE" >/dev/null
-wait "$DP_LOGIN_PID"
-e2e_assert "device-flow login" e2e_contains "$(cat "$E2E_BIN/login.log")" 'Logged in'
+dp_login "$E2E_BIN/config-cli" "$E2E_BIN/login.log"
 DP_TOKEN=$(XDG_CONFIG_HOME="$E2E_BIN/config-cli" e2e_access_token)
 
 e2e_log "real session + real WireGuard peer"
@@ -337,14 +346,7 @@ dp_expect_fail "out-of-policy destination still dropped after the restart" dp_pr
 e2e_assert "allowed destination still reachable after the restart" dp_probe "$DP_RES_OK:48080"
 # A second client connecting after the restart must not wipe the first one.
 mkdir -p "$E2E_BIN/config-cli2"
-ip netns exec "$DP_NS_CLI" env XDG_CONFIG_HOME="$E2E_BIN/config-cli2" BASTIO_ALLOW_INSECURE_HTTP=1 BASTIO_API_URL="$DP_API" \
-  BASTIO_OIDC_ISSUER="$DP_IDP/realms/bastio" "$E2E_BIN/bastio" login >"$E2E_BIN/login2.log" 2>&1 &
-DP_LOGIN_PID=$!
-sleep 2
-DP_CODE=$(grep -o 'code=[^ ]*' "$E2E_BIN/login2.log" | head -1 | cut -d= -f2 || true)
-[ -n "$DP_CODE" ] || e2e_fail "no device code in login2.log"
-curl -fsS "$DP_IDP/approve?code=$DP_CODE" >/dev/null
-wait "$DP_LOGIN_PID"
+dp_login "$E2E_BIN/config-cli2" "$E2E_BIN/login2.log"
 DP_TOKEN2=$(XDG_CONFIG_HOME="$E2E_BIN/config-cli2" e2e_access_token)
 DP_CLIENT2_PUB=$(wg genkey | wg pubkey)
 CODE=$(curl -sS -o "$E2E_BIN/session2.json" -w '%{http_code}' -X POST \
@@ -399,18 +401,8 @@ JSON
 curl -fsS -X POST -H "Authorization: Bearer $(e2e_admin_token "$DP_API")" -H 'Content-Type: application/json' \
   -d @"$E2E_BIN/rule-deny.json" "$DP_API/admin/rules" >/dev/null
 
-# Disconnect revoked the previous session, so start a fresh device flow.
-ip netns exec "$DP_NS_CLI" env \
-  XDG_CONFIG_HOME="$E2E_BIN/config-cli" \
-  BASTIO_ALLOW_INSECURE_HTTP=1 BASTIO_API_URL="$DP_API" \
-  BASTIO_OIDC_ISSUER="$DP_IDP/realms/bastio" \
-  "$E2E_BIN/bastio" login >"$E2E_BIN/login-full.log" 2>&1 &
-DP_LOGIN_PID=$!
-sleep 2
-DP_CODE=$(grep -o 'code=[^ ]*' "$E2E_BIN/login-full.log" | head -1 | cut -d= -f2 || true)
-[ -n "$DP_CODE" ] || e2e_fail "no device code in full-tunnel login.log"
-curl -fsS "$DP_IDP/approve?code=$DP_CODE" >/dev/null
-wait "$DP_LOGIN_PID"
+# Disconnect revoked the previous session, so sign in again.
+dp_login "$E2E_BIN/config-cli" "$E2E_BIN/login-full.log"
 DP_TOKEN=$(XDG_CONFIG_HOME="$E2E_BIN/config-cli" e2e_access_token)
 
 DP_CLIENT_KEY=$(wg genkey)

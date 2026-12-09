@@ -116,6 +116,14 @@ func ValidateRuleStrict(rule Rule) error {
 	if err := validateRule(rule); err != nil {
 		return err
 	}
+	// Device posture was dropped with the Keycloak migration: Google issues no
+	// posture claims, so a rule that gates on posture could never match and
+	// would silently deny traffic its author expected to allow. The evaluator
+	// still honours stored posture rules for users whose device_posture row
+	// predates the migration (validateRule above stays permissive).
+	if len(rule.DevicePosture) > 0 {
+		return fmt.Errorf("rule %s: device posture is not supported without an IdP that issues it", rule.ID)
+	}
 	for _, p := range rule.Protocols {
 		if !ValidProtocol(p) {
 			return fmt.Errorf("rule %s: invalid protocol %q", rule.ID, p)

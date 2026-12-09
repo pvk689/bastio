@@ -8,14 +8,14 @@ Build the Bastio system (a self-hosted VPN) with:
 
 - Data plane: WireGuard (kernel module) as the encryption/forwarding layer.
 - Client: a CLI running on Linux/macOS/Windows, with no need to hand-write `.conf` files.
-- Authentication: SSO via OIDC/SAML (Google, Azure AD, Okta, Keycloak, GitHub...). The CLI uses the OAuth 2.0 Device Authorization Grant (RFC 8628) so users can log in without opening a browser on the same machine.
-- Authorization: policies (rules) by **user** and **group**: allow/deny by destination (CIDR), port/protocol, time window, and device state. Default deny.
+- Authentication: Google via OIDC (standard authorization code + PKCE, one confidential web client owned by the control plane). The browser finishes the login and the server shows a one-time code; the CLI/UI paste it back, so headless hosts need no localhost listener and no device-flow grant.
+- Authorization: policies (rules) by **user** and **group** (local groups assigned by an admin): allow/deny by destination (CIDR), port/protocol and time window. Default deny.
 
 Core principle: WireGuard only identifies peers by key and has no concept of a user. A control plane is therefore needed between SSO and WireGuard: authenticate the user → issue a temporary key + IP → configure the peer → apply policy. The client only holds the private key it generated itself; the server never sees the private key.
 
 ### Design assumptions
 - Self-hosted deployment; supports one or several gateways (see `gateways.md`).
-- Decided: IdP = self-hosted Keycloak (realm `bastio`, client `bastio-cli`, Device authorization grant enabled). OIDC/OAuth 2.0; Device Flow (RFC 8628) preferred, with Authorization Code + PKCE (localhost callback) as the fallback.
+- Decided: **Google is the only IdP**; the control plane is a confidential OIDC web client (client id + secret in config, redirect URI `{public_url}/auth/google/callback`). Personal Gmail accounts are allowed. Keycloak, the RFC 8628 device flow, IdP-sourced groups and device posture were removed (see `device-flow.md`).
 - Short sessions (8h), long refresh token (30 days, rotating), key rotated on every `connect`.
 - Decided: split tunnel by default; full tunnel for groups with high security requirements.
 - The Linux client is the verified path; macOS/Windows are experimental (see `windows.md`).
@@ -49,11 +49,11 @@ Components:
 
 | Component | Responsibility |
 |---|---|
-| **Auth Service** | OIDC client, Device Flow (device code + polling), validates ID/access tokens, maps `sub`/claims → user, issues internal access/refresh tokens, rotates refresh tokens. |
-| **Policy Engine** | Manages users/groups/rules, collects groups from IdP claims + local groups, evaluates by priority, default deny, returns a "policy decision" (CIDR, ports, DNS, time window). |
+| **Auth Service** | OIDC client (authorization code + PKCE), state/nonce/JWKS/ID-token verification, maps `(issuer, sub)`/email → user, mints one-time login codes, issues internal access/refresh tokens and rotates refresh tokens. |
+| **Policy Engine** | Manages users/groups/rules; memberships are local (admin-assigned), evaluates by priority, default deny, returns a "policy decision" (CIDR, ports, DNS, time window). |
 | **Peer/IPAM Manager** | Allocates/releases /32 IPs from the pool, registers/removes peers on WireGuard (`wgctrl`), updates nftables sets, tracks expired sessions. |
 | **API Gateway** | HTTPS/gRPC for clients, REST for admins. Rate limiting, TLS, auth middleware. |
-| **Store** | PostgreSQL (durable data: users, groups, rules, peers, audit), Redis (device codes, sessions, IP leases, policy cache). |
+| **Store** | PostgreSQL (durable data: users, groups, rules, peers, sessions, audit), Redis (OIDC state, one-time login codes, sessions, IP leases, rate-limit counters). |
 | **Enforcer** | nftables/iptables on the gateway: blocks destinations outside policy, logs violations. Complements AllowedIPs (WireGuard AllowedIPs does not restrict the client's destinations; see §6). |
 | **Client CLI** | SSO login, generates the keypair, requests the configuration, brings up the wg interface, shows status, disconnects, revokes. |
 
@@ -63,10 +63,11 @@ Components:
 
 ```
 1. bastio login
-   CLI ──► Auth Service: POST /device/code
-   CLI displays: "Open https://idp/device and enter CODE-ABCD"
-   CLI polls POST /token (every 5s) ──► waits for the user to approve in the browser
-   IdP returns access+refresh token → Auth maps them to an internal session
+   CLI opens {public_url}/auth/google/start?context=cli (or prints it with --no-browser)
+   Auth Service stores state + PKCE (10 min) and redirects the browser to Google
+   Google returns to /auth/google/callback; Auth verifies the RS256 ID token
+   Auth maps (issuer, sub) + email to a user and shows a one-time code (5 min)
+   CLI posts the pasted code to /auth/login → internal access+refresh tokens
    CLI stores the refresh token in the OS keychain (keyring/Keychain/DPAPI)
 
 2. bastio connect
@@ -94,8 +95,10 @@ Components:
 ## 4. Data model (PostgreSQL)
 
 ```sql
-users(id, external_subject, email, display_name, status, created_at, last_login_at)
-groups(id, name, source['idp'|'local'], external_id, created_at)
+users(id, external_subject,        -- the OIDC sub (one issuer per deployment)
+      email, display_name, status, device_posture, -- legacy, no longer written
+      created_at, last_login_at)
+groups(id, name, source['local'], external_id, created_at)  -- 0012 converts idp → local
 user_groups(user_id, group_id)
 rules(id, name, priority, effect['allow'|'deny'],
       subjects_json,        -- list of user_id / group_id
@@ -109,13 +112,15 @@ sessions(id, user_id, token_hash, peer_id, policy_version,
 audit_events(id, actor_id, action, target, metadata_json, created_at)
 ```
 
-**Redis:** `device_code → state (TTL 10m)`, `session_id → TTL`, `ip lease → session`, `policy cache (TTL 60s)`, rate-limit counters.
+**Redis:** `oidc:state:<hash> → {context, verifier, nonce} (TTL 10m)`,
+`oidc:logincode:<hash> → {user_id, context} (TTL 5m)`, access/refresh token indexes
+(`access:`, `refresh:`, `refresh_used:`), `ip lease → session`, rate-limit counters.
 
 ---
 
 ## 5. Policy / Rules (users & groups)
 
-- Group source: taken from IdP claims (e.g. `groups`/`roles`) + mapped to local groups; the two can be merged.
+- Group source: **local only**. Google login creates users with no groups; an admin assigns a local group via `PUT /admin/groups/{id}/members`. The assignment survives every login. Rules reference the group **name**.
 - Evaluation: rules by `priority` (low → high), `default deny` if no allow matches.
 - Result: the set `allowed_destinations[]`, `allowed_ports/protocols`, `dns`, `bandwidth/time quota`, `full_tunnel?`, `policy_version`.
 - Two separate enforcement layers:
@@ -141,7 +146,7 @@ audit_events(id, actor_id, action, target, metadata_json, created_at)
 
 | Command | Behavior |
 |---|---|
-| `bastio login` | SSO Device Flow, stores the refresh token in the OS keychain |
+| `bastio login [--no-browser] [--code CODE]` | Opens the Google sign-in URL, reads the pasted one-time code, stores the refresh token in the OS keychain |
 | `bastio logout` | Deletes the token, revokes the session |
 | `bastio connect [--dry-run] [--gateway NAME[,NAME]]` | Auth → policy → gateway selection → set up peer + route + DNS (replaces an existing session) |
 | `bastio gateways [--json]` | Lists the gateways the user's policy reaches: `NAME REGION STATUS AUTO COVERS` |
@@ -151,7 +156,7 @@ audit_events(id, actor_id, action, target, metadata_json, created_at)
 | `bastio renew` | Proactively rotate the key/session |
 
 Administration of users/groups/rules/sessions/audit lives in the admin web UI (`/ui/`),
-which uses an admin JWT obtained via the SSO device flow; there is no admin CLI.
+which uses an admin JWT obtained from a `context=ui` Google login; there is no admin CLI.
 
 Configuration storage: `~/.config/bastio/config.yaml` (endpoint, idp hints); secrets: keychain. Never print the private key to the terminal/logs.
 
@@ -159,11 +164,11 @@ Configuration storage: `~/.config/bastio/config.yaml` (endpoint, idp hints); sec
 
 ## 8. Server API (summary)
 
-- `POST /device/code`, `POST /token` (device flow / refresh)
+- `GET /auth/google/start`, `GET /auth/google/callback`, `POST /auth/login` (one-time code → Bastio tokens), `POST /token` (refresh grant only)
 - `POST /sessions` (pubkey) → session config
 - `GET /sessions/current`, `DELETE /sessions/current`
 - `GET /policy` + `GET /policy/stream` (long-poll/WS)
-- `GET /ui/` (admin web UI, static) and `POST /admin/login` (exchanges a Bastio access token for an admin JWT; only users in the IdP group `bastio-admins`).
+- `GET /ui/` (admin web UI, static) and `POST /admin/login` (exchanges a `context=ui` login code for an admin JWT; only email addresses in `BASTIO_ADMIN_EMAILS`).
 - Admin (`Authorization: Bearer <admin JWT>`): CRUD `/users`, `/groups`, `/rules`, `/sessions`, `/audit`, `POST /policy/test`. Shared tokens are not supported.
 
 ---
@@ -171,9 +176,9 @@ Configuration storage: `~/.config/bastio/config.yaml` (endpoint, idp hints); sec
 ## 9. Security
 
 - TLS required; short-lived tokens, rotating refresh tokens (rotation + reuse detection).
-- Device code: short TTL, limited polling, bound to the user agent; brute-force protection.
+- OIDC: single-use state (10 min), PKCE S256, nonce, RS256-only ID-token verification against the issuer JWKS (iss/aud/azp/exp/iat), client secret kept server-side; one-time login codes (5 min, hashed, GETDEL).
 - The private key is generated on the client; only the public key is sent. A session is bound to the pubkey → blocks replay.
-- Check device posture (OS, client version, managed device) before granting access (optional rule).
+- Device posture was removed: no IdP issues posture claims any more and rules with a posture block are rejected. Legacy `users.device_posture` rows keep evaluating for old rules.
 - Revocation: remove the peer + invalidate the token + update nftables immediately; blacklist the pubkey.
 - Rate limiting, audit every sensitive action, structured logs, redacted tokens.
 - Least privilege for the service account running wg/nftables (capability `CAP_NET_ADMIN`).
@@ -194,7 +199,7 @@ bastio/
   cmd/bastiogw/        # gateway agent
   cmd/fakeidp/      # mock IdP for E2E
   web/admin/        # admin web UI (dist committed; make build-ui)
-  internal/auth/    # OIDC, device flow, token
+  internal/auth/    # OIDC authorization-code login, tokens
   internal/policy/  # engine, models
   internal/peer/    # wgctrl, IPAM, nftables
   internal/api/     # handlers, grpc/proto

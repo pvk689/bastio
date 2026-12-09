@@ -26,6 +26,8 @@ func TestControlPlaneOnlyStillValidatesProduction(t *testing.T) {
 	cfg.Database.URL = strongDSN
 	cfg.Server.TLSTerminatedUpstream = true
 	cfg.OIDC.Issuer = "https://sso.example.com/realms/bastio"
+	cfg.OIDC.ClientSecret = "test-client-secret"
+	cfg.Admin.Emails = []string{"admin@example.com"}
 	cfg.Admin.JWTSecret = DevAdminJWTSecret
 	if cfg.ValidateProduction() == nil {
 		t.Fatal("the dev admin JWT secret must be rejected without dev mode")
