@@ -46,8 +46,14 @@ go build -o bastio.exe ./cmd/bastio
 .\bastio.exe connect               # bring up the tunnel (requires admin)
 .\bastio.exe status
 .\bastio.exe policy --dest 10.10.1.5 --port 443 --proto tcp
+.\bastio.exe update                # replace this exe with the latest release
 .\bastio.exe disconnect            # tear down the adapter and revoke the session
 ```
+
+`bastio.exe update` verifies the release SHA-256 and replaces the binary in place.
+Windows cannot overwrite a running executable, so the command first renames the old
+file to `bastio.exe.old` and prints its path; delete it after the command exits. The
+directory containing `bastio.exe` must be writable by the current user.
 
 `state.json`, `wg.key` and `wg.conf` live in `%AppData%\bastio` (the per-user
 config directory) with owner-only ACLs.

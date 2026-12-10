@@ -255,14 +255,16 @@ func sessionProfiles(sc *client.SessionConfig) []client.SessionProfile {
 
 var jsonOutput bool
 
-func main() {
+// newRootCmd builds the CLI command tree. Tests execute it in-process to check
+// flags and the stdout/stderr split without spawning a binary.
+func newRootCmd() *cobra.Command {
 	root := &cobra.Command{
 		Use:   "bastio",
 		Short: "WireGuard Bastio client with Google sign-in",
 		Long: "Bastio client: sign in with Google (browser + one-time code), then connect WireGuard " +
 			"under user/group policy.\nConfig: BASTIO_API_URL or ~/.config/bastio/config.yaml (api_url).\n" +
 			"Secrets are stored in the OS keychain; state, key and config files are mode 0600.",
-		Example:       "  bastio login\n  bastio connect --dry-run\n  bastio status --json\n  bastio disconnect",
+		Example:       "  bastio login\n  bastio connect --dry-run\n  bastio status --json\n  bastio update --check\n  bastio disconnect",
 		Version:       clientVersion,
 		SilenceUsage:  true,
 		SilenceErrors: true,
@@ -270,8 +272,13 @@ func main() {
 	root.PersistentFlags().BoolVar(&jsonOutput, "json", false, "print JSON for scripts")
 	root.AddCommand(
 		loginCmd(), logoutCmd(), connectCmd(), disconnectCmd(),
-		statusCmd(), whoamiCmd(), renewCmd(), policyCmd(), gatewaysCmd(),
+		statusCmd(), whoamiCmd(), renewCmd(), policyCmd(), gatewaysCmd(), updateCmd(),
 	)
+	return root
+}
+
+func main() {
+	root := newRootCmd()
 	if err := root.Execute(); err != nil {
 		fmt.Fprintln(os.Stderr, "bastio:", err)
 		var apiErr *client.Error

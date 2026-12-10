@@ -422,6 +422,23 @@ Rules when making changes:
 - Hot paths already optimized: IPAM leases an IP with 1 Lua EVAL (not N `SETNX`),
   UUID cast on the parameter side to use the index, `/policy/stream` is still a hot spot
   (see the limits below).
+- `bastio update [--check] [--json]`: self-update of the CLI binary only. Resolve the
+  public GitHub "latest release" (no token), compare the tag with the ldflags
+  `clientVersion` printed by `bastio --version` using semver (strip a leading `v`; equal or
+  newer → up to date, exit 0; a non-semver `dev-*` build is treated as older and says so),
+  download `bastio-<os>-<arch>.tar.gz` and its `.sha256`, verify SHA-256 (mandatory; a
+  missing checksum asset aborts), extract only `bin/bastio` (`bin/bastio.exe` on Windows)
+  and atomically rename it over `os.Executable()` while preserving the mode. Archive
+  safety: reject absolute paths, `..`, symlinks, hardlinks and non-regular entries, cap
+  the download/extraction at 200 MiB, never execute anything from the archive. https only,
+  including redirects: the command has its own download client with an https-only
+  redirect policy (`pkg/client` keeps "never follow redirects"), and there is no env or
+  flag to change the update host — tests inject a fake `updater` via `newUpdater`. On
+  Windows the running exe is renamed to `<exe>.old` first (explained in the output).
+  `--check` downloads nothing; `--json` keeps stdout to one object and progress/hints on
+  stderr, like `login --json`. Never touch `state.json`, tokens, the keychain, the server,
+  a gateway or a package manager; the first install remains manual
+  (`scripts/install.sh` or a release tarball).
 
 ## 6. Deliberately uncovered scope
 

@@ -81,6 +81,7 @@ go run ./cmd/bastio connect --dry-run   # prints the `ip`/`wg` commands instead 
 go run ./cmd/bastio connect --gateway dev-gw   # explicit selection (repeatable or comma-separated)
 go run ./cmd/bastio status
 go run ./cmd/bastio policy --dest 10.10.1.5 --port 443 --proto tcp
+go run ./cmd/bastio update --check   # is a newer CLI release available?
 go run ./cmd/bastio disconnect
 ```
 
@@ -99,6 +100,26 @@ if that succeeded; a normal `disconnect` still revokes the session.
 Secrets are stored in the OS keychain (`security` on macOS, `secret-tool` or a 0600 file on Linux). The `state.json`, `wg.key` and `wg.conf` files all live in `~/.config/bastio` with `0600` permissions.
 
 `bastio logout`/`bastio disconnect` always tear down the local tunnel first (restoring the default route if it was a full tunnel), and only then revoke the session on the server; if the session has already expired/been revoked, only local cleanup is done, and if the control plane is temporarily unreachable, `state.json` is kept and you are told to rerun `bastio disconnect`. `bastio login` is rejected while connected (run `bastio disconnect` first; `connect` itself replaces an existing session). The client only accepts an `https://` API URL or loopback `http://` (set `BASTIO_ALLOW_INSECURE_HTTP=1` for labs) and does not follow redirects. Interface names sent by the server are validated (an existing device is never overwritten/deleted); macOS uses `utun200+`. A failed `connect` removes the tunnel interface it created (restoring a full tunnel's default route first), so a retry does not fail with `File exists`; if an older client left one behind, remove it with `sudo ip link del <iface>`.
+
+`bastio update` upgrades the CLI binary itself. It asks the public GitHub API for the
+latest release (`https://api.github.com/repos/pvk689/bastio/releases/latest`, no token),
+compares the tag with `bastio --version` as a semantic version (a leading `v` is stripped;
+a non-semver `dev-*` build counts as older and says so), downloads
+`bastio-<os>-<arch>.tar.gz` and its sibling `.sha256` from the release, verifies the
+SHA-256 (mandatory) and extracts only `bin/bastio` after rejecting absolute paths, `..`,
+symlinks, hardlinks and oversized archives. The new binary is written to a temporary file
+in the same directory as `os.Executable()`, fsynced and renamed over the old one, keeping
+its mode; a failure leaves the old binary intact. Only `https://` URLs are fetched,
+including asset redirects (a dedicated download client; the API client keeps its
+no-redirect policy). `--check` stops after the release metadata and downloads nothing;
+`--json` prints exactly one object on stdout (`current`, `latest`, `tag`, `up_to_date`,
+`update_available`, `updated`, `check`, plus `asset`/`path`/`note` when relevant) and
+all progress on stderr. The directory holding the binary must be writable
+(`~/.local/bin` normally is); otherwise the error suggests `sudo` or a manual reinstall.
+Windows cannot replace a running executable: the old file is renamed to
+`bastio.exe.old`, which can be deleted after the command exits. Nothing else is updated:
+no `bastiod`/gateway, no package manager, and `state.json`, tokens and keychain entries
+are never touched.
 
 Output: the default is human-readable text; add `--json` to `bastio status|whoami|login` (and every `bastio` command) to get a stable JSON object for scripts. `login` always prints the sign-in URL and the paste prompt to stderr, so stdout is either the human result or (with `--json`) exactly one JSON object; `--code`/`BASTIO_LOGIN_CODE` skip the prompt and `--no-browser`/`BASTIO_NO_BROWSER=1` skip opening a browser. `--json` also applies to `connect|disconnect|logout|renew`. The CLI uses Cobra output instead of adding a TUI dependency; see `AGENTS.md`. Administration is not in the CLI: use the admin web UI in §4.
 

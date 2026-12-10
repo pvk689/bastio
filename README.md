@@ -60,6 +60,31 @@ curl -fsSL https://github.com/pvk689/bastio/releases/latest/download/install.sh 
 curl -fsSL https://github.com/pvk689/bastio/releases/latest/download/install.sh | sudo -E sh -s -- --trial
 ```
 
+### Client install and update
+
+The CLI is a single binary. Install it once; the installer puts it in `~/.local/bin`
+(no root needed) or unpack `bastio-<os>-<arch>.tar.gz` and copy `bin/bastio` yourself:
+
+```bash
+curl -fsSL https://github.com/pvk689/bastio/releases/latest/download/install.sh | BASTIO_INSTALL_MODE=client BASTIO_API_URL=https://vpn.example.com sh
+```
+
+After that the binary updates itself:
+
+```bash
+bastio update           # download, verify SHA-256, atomically replace the running binary
+bastio update --check   # only report whether a newer release exists
+bastio update --json    # one JSON object on stdout; all progress on stderr
+```
+
+It reads the latest public GitHub release (no token), compares the tag with
+`bastio --version` using semver, downloads `bastio-<os>-<arch>.tar.gz` plus its
+`.sha256`, verifies the digest and replaces only the executable (`state.json`,
+tokens and keychain entries are not touched). It needs write permission on the
+directory that holds the binary. macOS/Windows use the same command; on Windows
+the running `bastio.exe` is moved to `bastio.exe.old`, which you can delete after
+the command exits.
+
 Compose files use the same images (`ghcr.io/pvk689/bastiod:${BASTIO_VERSION:-latest}`). To build from the working tree, add `-f deploy/docker-compose.build.yml`.
 
 Environment variables all have the `BASTIO_` prefix, for example:
