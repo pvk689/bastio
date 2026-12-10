@@ -535,6 +535,12 @@ Rules when making changes:
   unavailable instead of reading a possibly stale file. There is no setcap/rootless
   data plane yet, so `connect` and, while a tunnel is up, `disconnect`/`logout` require
   root; root teardown verifies the WireGuard link and uses `/run/bastio/<uid>/session.json`.
+  The record and the sudo-to-root ownership boundary are Linux-only: macOS/Windows run
+  per-user (experimental) and keep the previous teardown path.
+- The sudo path resolves the config path and checks it stays inside the user's home
+  before writing, but a user racing a parent symlink between that check and the open is
+  not fully closed with `openat`/`dirfd` yet (accepted residual; the root-only teardown
+  record is not affected).
 - Real Google in E2E (uses `fakeidp`, a mock OIDC provider implementing the same
   authorization-code + PKCE + RS256 ID-token flow, by design).
 - Complete production: admin access uses a Google login + a short-lived JWT; still needs

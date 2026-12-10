@@ -564,7 +564,9 @@ belongs to the user); sign in as yourself, then connect with sudo. A non-root
 the device only after verifying it is a WireGuard link with the session key and
 using the root-owned teardown record (`/run/bastio/<uid>/session.json`, Linux), never
 routing data from user-writable state. A session from an older client has no
-record: remove it once with `sudo ip link del <iface>`.
+record: remove it once with `sudo ip link del <iface>`. The record and the
+sudo-to-root boundary are Linux-only; the experimental macOS/Windows clients run
+per-user and keep the previous teardown path.
 
 Desktop-keyring limitation: root cannot open the user's session keyring, so a
 system install uses the 0600 file backend. `BASTIO_KEYCHAIN=file bastio login`

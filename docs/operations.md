@@ -131,6 +131,10 @@ older client has no record: remove its device once with
 `sudo bastio status` (or any command after the upgrade) repairs the directory
 and the state/key/token files to `SUDO_UID:SUDO_GID` before it runs.
 
+The root-owned teardown record and the sudo-to-root ownership boundary are
+Linux-only. The experimental macOS/Windows clients run per-user, have no
+`/run/bastio` record and keep the previous teardown path.
+
 A root shell started with `sudo -i` keeps `SUDO_USER`, so bastio still uses the
 invoking user's config; `env -u SUDO_USER bastio ...` addresses root's own config.
 
@@ -369,6 +373,7 @@ project's Postgres/Redis/ports; the script cleans up its workdir/processes itsel
 
 ## 7. Current limitations
 
-- The gateway data plane only supports the Linux kernel WireGuard + nftables; the macOS client uses `wireguard-go`.
+- The gateway data plane only supports the Linux kernel WireGuard + nftables; the macOS client uses `wireguard-go`. The root-owned `/run/bastio` teardown record and the sudo-to-root ownership boundary are Linux-only; macOS/Windows run per-user and keep the previous teardown path.
+- The sudo path checks that the config path resolves inside the user's home before writing, but a user racing a parent symlink between that check and an open is not fully closed with `openat`/`dirfd` yet (accepted residual; the privileged teardown record is root-only and unaffected).
 - Realtime revocation pushed down to the client is only via the `/policy/stream` long-poll (30s); there is no instant WebSocket push yet. See [gateways.md](gateways.md) and [ha.md](ha.md) for the multi-gateway/region and control plane HA.
 - Admin access uses a Google login (`context=ui`) + a short-lived JWT; before production you still need JWT secret management and appropriate UI hardening/TLS termination (see `docs/ha.md`).

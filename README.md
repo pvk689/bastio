@@ -105,7 +105,9 @@ On Linux, root keeps its own copy of the teardown data in `/run/bastio/<uid>/ses
 (0600 root:root): root disconnect/logout verify the interface is WireGuard and
 carries that session's key before deleting it, and never take routing
 information from your writable `state.json`. Tampered state naming `eth0` or a
-fake gateway is refused.
+fake gateway is refused. macOS and Windows clients run per-user (experimental)
+and have no sudo-to-root boundary; they have no `/run` record and keep the
+previous teardown path.
 
 Upgrading from the old `sudo --preserve-env=HOME ... bastio connect` flow may
 leave a root-owned `~/.config/bastio`. Run one `sudo bastio status` (or

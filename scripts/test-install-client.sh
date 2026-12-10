@@ -4,6 +4,11 @@
 # directory, so the host's real /usr/local is never touched.
 set -eu
 
+command -v python3 >/dev/null 2>&1 || {
+  printf 'FAIL: python3 is required for the archive traversal/hardlink tests\n' >&2
+  exit 1
+}
+
 REPO=$(CDPATH="" cd -- "$(dirname "$0")/.." && pwd)
 TMP=$(mktemp -d "${TMPDIR:-/tmp}/bastio-client-install-test.XXXXXX")
 trap 'rm -rf "$TMP"' EXIT HUP INT TERM

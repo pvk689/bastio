@@ -639,14 +639,19 @@ func newKeyPair() (wgtypes.Key, string, error) {
 func rollbackConnect(ctx context.Context, errOut io.Writer, c *client.Client,
 	access, publicKey, assignedIP string, created []stateProfile, dry bool, cause error) error {
 	var problems []string
-	if !dry && privStateEnabled {
-		_ = removePrivSession(privUID())
-	}
+	localTeardownOK := true
 	if !dry && len(created) > 0 {
 		// Teardown output belongs on stderr: stdout stays script-friendly.
 		if err := downState(ctx, errOut, state{Profiles: created}, false); err != nil {
 			problems = append(problems, fmt.Sprintf("local teardown: %v", err))
+			localTeardownOK = false
 		}
+	}
+	// Keep the root-owned record until the local teardown really succeeded: if
+	// the process is interrupted mid-teardown, root disconnect can still find
+	// and remove the leftovers.
+	if !dry && privStateEnabled && localTeardownOK {
+		_ = removePrivSession(privUID())
 	}
 	if err := c.Disconnect(ctx, access, publicKey, assignedIP); err != nil {
 		problems = append(problems, fmt.Sprintf("server rollback: %v", err))
@@ -768,10 +773,8 @@ func logoutCmd() *cobra.Command {
 			// session already expired, was revoked, or the user was disabled.
 			// Every profile has its own interface, so all of them come down.
 			if st.Connected || st.PublicKey != "" || st.AssignedIP != "" || st.Interface != "" || len(st.Profiles) > 0 {
-				if privStateEnabled && currentEUID() != 0 {
-					if st.Connected || len(liveRecordedInterfaces(st)) > 0 {
-						return fmt.Errorf("the tunnel is up; run 'sudo bastio logout' to remove it and revoke the session\nhint: deleting the WireGuard device needs root, and sudo reads the root-owned teardown record")
-					}
+				if privStateEnabled && currentEUID() != 0 && len(liveRecordedInterfaces(st)) > 0 {
+					return fmt.Errorf("the tunnel is up; run 'sudo bastio logout' to remove it and revoke the session\nhint: deleting the WireGuard device needs root, and sudo reads the root-owned teardown record")
 				}
 				switch {
 				case !privStateEnabled:
@@ -785,7 +788,7 @@ func logoutCmd() *cobra.Command {
 				case errors.Is(privErr, os.ErrNotExist):
 					if st.Connected {
 						if live := liveRecordedInterfaces(st); len(live) > 0 {
-							return fmt.Errorf("logout: refusing to tear down %s without the root-owned session record\nhint: remove it manually with 'sudo ip link del %s', then retry 'sudo bastio login'", strings.Join(live, ", "), live[0])
+							return fmt.Errorf("logout: refusing to tear down %s without the root-owned session record\nhint: remove it manually with 'sudo ip link del %s', then retry 'sudo bastio logout'", strings.Join(live, ", "), live[0])
 						}
 					} else {
 						// A dry-run/stale record never created a live device.
@@ -939,7 +942,7 @@ func connectCmd() *cobra.Command {
 			ctx := cmd.Context()
 			c := newClient()
 			st := loadState()
-			if privStateEnabled && st.Connected && currentEUID() != 0 {
+			if privStateEnabled && currentEUID() != 0 && len(liveRecordedInterfaces(st)) > 0 {
 				return fmt.Errorf("the tunnel is up; run 'sudo bastio connect' to replace it\nhint: the WireGuard device needs root and root keeps the trusted teardown record")
 			}
 			// A recorded peer (including one left by --dry-run) must be torn
@@ -1130,10 +1133,8 @@ func disconnectCmd() *cobra.Command {
 				st.AssignedIP = recovered[0].AssignedIP
 				st.Interface = recovered[0].Interface
 			}
-			if privStateEnabled && currentEUID() != 0 {
-				if st.Connected || len(liveRecordedInterfaces(st)) > 0 {
-					return fmt.Errorf("the tunnel is up; run 'sudo bastio disconnect' to remove it\nhint: deleting the WireGuard device needs root, and sudo reads the root-owned teardown record")
-				}
+			if privStateEnabled && currentEUID() != 0 && len(liveRecordedInterfaces(st)) > 0 {
+				return fmt.Errorf("the tunnel is up; run 'sudo bastio disconnect' to remove it\nhint: deleting the WireGuard device needs root, and sudo reads the root-owned teardown record")
 			}
 			// Local teardown comes first and never depends on the token: when
 			// the session expired, was revoked or the user was disabled the
