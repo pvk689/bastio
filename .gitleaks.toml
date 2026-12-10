@@ -10,10 +10,10 @@ useDefault = true
 # a path, or a global one, makes gitleaks skip the whole file in `detect
 # --no-git`, so a real secret added to that file would go unnoticed.
 [[allowlists]]
-description = "cmd/bastio/hardening_test.go: dummy refresh-token fixtures (rt-0123456789abcdef) used by keychain and HTTP tests"
+description = "cmd/bastio/hardening_test.go and cmd/bastio/sudo_unix_test.go: dummy refresh-token fixtures (rt-0123456789abcdef) used by keychain and HTTP tests"
 condition = "AND"
 targetRules = ["generic-api-key"]
-paths = ['''cmd/bastio/hardening_test\.go''']
+paths = ['''cmd/bastio/hardening_test\.go''', '''cmd/bastio/sudo_unix_test\.go''']
 regexTarget = "secret"
 regexes = ['''^rt-0123456789abcdef(XYZ)?$''']
 
