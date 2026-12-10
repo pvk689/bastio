@@ -179,6 +179,7 @@ jobs:
           go-version-file: go.mod
           cache: true
       - run: make test-install
+      - run: make test-install-client
 
   e2e:
     name: E2E (${{ matrix.suite }})

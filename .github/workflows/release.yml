@@ -79,10 +79,13 @@ jobs:
               --exclude='*.key' --exclude='*.token' -czf dist/bastio-source.tar.gz .
           (cd dist && sha256sum bastio-source.tar.gz > bastio-source.tar.gz.sha256)
           (cd dist && sha256sum -c bastio-source.tar.gz.sha256)
-          # The installer itself is a release asset, so
-          # .../releases/latest/download/install.sh always works.
+          # The installers themselves are release assets, so
+          # .../releases/latest/download/install.sh and install-client.sh
+          # always work.
           cp scripts/install.sh dist/install.sh
+          cp scripts/install-client.sh dist/install-client.sh
           (cd dist && sha256sum install.sh > install.sh.sha256 && sha256sum -c install.sh.sha256)
+          (cd dist && sha256sum install-client.sh > install-client.sh.sha256 && sha256sum -c install-client.sh.sha256)
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: source
@@ -91,6 +94,8 @@ jobs:
             dist/bastio-source.tar.gz.sha256
             dist/install.sh
             dist/install.sh.sha256
+            dist/install-client.sh
+            dist/install-client.sh.sha256
           if-no-files-found: error
 
   images:
@@ -159,7 +164,7 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          gh release create "$GITHUB_REF_NAME" dist/*.tar.gz dist/*.tar.gz.sha256 dist/install.sh dist/install.sh.sha256 \
+          gh release create "$GITHUB_REF_NAME" dist/*.tar.gz dist/*.tar.gz.sha256 dist/install.sh dist/install.sh.sha256 dist/install-client.sh dist/install-client.sh.sha256 \
             --repo "$GITHUB_REPOSITORY" \
             --title "$GITHUB_REF_NAME" \
             --generate-notes

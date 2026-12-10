@@ -1,6 +1,6 @@
 BIN := bin
 
-.PHONY: all build build-ui build-idp build-gw test test-install vet fmt check dev-up dev-down migrate run clean
+.PHONY: all build build-ui build-idp build-gw test test-install test-install-client vet fmt check dev-up dev-down migrate run clean
 
 all: fmt vet test build
 
@@ -28,6 +28,9 @@ test:
 
 test-install:
 	sh scripts/test-install.sh
+
+test-install-client:
+	sh scripts/test-install-client.sh
 
 vet:
 	go vet ./...

@@ -54,36 +54,62 @@ adds an agent to an existing cluster; see [`docs/deployment.md`](docs/deployment
 ```bash
 curl -fsSL https://github.com/pvk689/bastio/releases/latest/download/install.sh | sudo -E sh
 # pin a release instead of latest: BASTIO_VERSION=v0.1.0 (use sudo -E to keep it)
-# client only (CLI into ~/.local/bin, no Docker, no root):
-curl -fsSL https://github.com/pvk689/bastio/releases/latest/download/install.sh | BASTIO_INSTALL_MODE=client BASTIO_API_URL=https://vpn.example.com sh
+# client only, system-wide (CLI into /usr/local/bin, no Docker):
+curl -fsSL https://github.com/pvk689/bastio/releases/latest/download/install-client.sh | sudo sh
 # PoC without a Google client: --trial runs the mock IdP (never for real data)
 curl -fsSL https://github.com/pvk689/bastio/releases/latest/download/install.sh | sudo -E sh -s -- --trial
 ```
 
 ### Client install and update
 
-The CLI is a single binary. Install it once; the installer puts it in `~/.local/bin`
-(no root needed) or unpack `bastio-<os>-<arch>.tar.gz` and copy `bin/bastio` yourself:
+The CLI is a single binary, but `connect` needs `CAP_NET_ADMIN` to create the
+WireGuard interface. Install it once as root into `/usr/local/bin` and run
+`connect` with sudo. The installer never writes configuration, state or tokens:
 
 ```bash
-curl -fsSL https://github.com/pvk689/bastio/releases/latest/download/install.sh | BASTIO_INSTALL_MODE=client BASTIO_API_URL=https://vpn.example.com sh
+curl -fsSL https://github.com/pvk689/bastio/releases/latest/download/install-client.sh | sudo sh
+# pin a release: curl -fsSL .../install-client.sh | sudo BASTIO_VERSION=v0.2.1 sh
 ```
 
-After that the binary updates itself:
+Then use it as your own user:
 
 ```bash
-bastio update           # download, verify SHA-256, atomically replace the running binary
-bastio update --check   # only report whether a newer release exists
-bastio update --json    # one JSON object on stdout; all progress on stderr
+bastio login             # Google sign-in; the token stays with your user
+sudo bastio connect      # no --preserve-env needed
+bastio status            # works without sudo afterwards
+sudo bastio disconnect   # removing the WireGuard device needs root
+sudo bastio update       # replace the system binary, keeping root:root 0755
+bastio update --check    # read-only check, no root needed
 ```
 
-It reads the latest public GitHub release (no token), compares the tag with
-`bastio --version` using semver, downloads `bastio-<os>-<arch>.tar.gz` plus its
-`.sha256`, verifies the digest and replaces only the executable (`state.json`,
-tokens and keychain entries are not touched). It needs write permission on the
-directory that holds the binary. macOS/Windows use the same command; on Windows
-the running `bastio.exe` is moved to `bastio.exe.old`, which you can delete after
-the command exits.
+`sudo bastio connect` resolves `SUDO_USER` and uses that user's home and config
+directory (`~/.config/bastio`, or an absolute `XDG_CONFIG_HOME`) instead of
+root's. `state.json`, `wg.key`, `wg.conf` and the 0600 file-fallback refresh
+token are written inside the user's directory and handed to
+`SUDO_UID:SUDO_GID`, so the user can run `bastio status`, `bastio whoami` and
+`bastio update --check` without sudo afterwards. If the invoking user cannot be
+resolved, the client fails instead of writing into root's config. `bastio login`
+is refused under sudo: sign in as yourself, then connect with sudo.
+
+Root cannot open a desktop keyring that belongs to your session, so under sudo
+the client uses the 0600 file fallback in your config directory. If you signed
+in with the keyring, sign in once with `BASTIO_KEYCHAIN=file bastio login` so
+`sudo bastio connect` can read the token; the file is still 0600 and lives next
+to `state.json`.
+
+Upgrading from the old `sudo --preserve-env=HOME ... bastio connect` flow may
+leave a root-owned `~/.config/bastio`. Run one `sudo bastio status` (or
+`sudo bastio connect`) with the new binary: before the command runs it hands the
+config directory, `state.json`, `wg.key`, `wg.conf` and the 0600 token file back
+to `SUDO_UID:SUDO_GID`. `sudo chown -R "$USER": ~/.config/bastio` does the same.
+
+`bastio update` replaces only the executable. With the system install the
+binary belongs to root, so running it as your user fails immediately with
+`hint: run 'sudo bastio update'` (nothing is downloaded); with sudo the new
+binary keeps the owner and mode of the old one (`root:root 0755`). The
+`~/.local/bin` per-user install from `install.sh --mode=client` still works, but
+then root must find the binary in its `PATH` for `sudo bastio connect`; the
+system-wide install is the supported path for sudo.
 
 Compose files use the same images (`ghcr.io/pvk689/bastiod:${BASTIO_VERSION:-latest}`). To build from the working tree, add `-f deploy/docker-compose.build.yml`.
 

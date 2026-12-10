@@ -400,6 +400,43 @@ func (u *updater) targetPath() (string, error) {
 	return p, nil
 }
 
+// updateEUID is injectable so the root-owned-binary hint can be tested even
+// on a root build host.
+var updateEUID = os.Geteuid
+
+// checkUpdateTarget fails before any download when the running binary belongs
+// to another user (a system-wide install in /usr/local/bin). The hint names
+// the exact command that works; the error is not a permission error from the
+// middle of the install.
+func checkUpdateTarget(target string, euid int) error {
+	fi, err := os.Stat(target)
+	switch {
+	case err == nil:
+		if euid == 0 {
+			return nil
+		}
+		if uid, _, ok := fileOwner(fi); ok && uid != euid {
+			return fmt.Errorf("bastio is installed system-wide at %s (owned by uid %d); replacing it needs root\nhint: run 'sudo bastio update'", target, uid)
+		}
+	case os.IsNotExist(err):
+		// The binary is gone (or a test targets a new path). Only the parent
+		// directory can decide whether the replacement can be written.
+		if euid == 0 {
+			return nil
+		}
+	default:
+		return fmt.Errorf("locate the running bastio binary at %s: %w\nhint: reinstall it with the install-client.sh release asset or move it to a writable directory", target, err)
+	}
+	dir := filepath.Dir(target)
+	probe, err := os.CreateTemp(dir, ".bastio-write-*")
+	if err != nil {
+		return fmt.Errorf("cannot write to %s: %w\nhint: the install directory is not writable; rerun 'sudo bastio update' or reinstall manually from %s", dir, err, releasesPage)
+	}
+	_ = probe.Close()
+	_ = os.Remove(probe.Name())
+	return nil
+}
+
 // download streams rawURL to dest while hashing it, capped at limit bytes, and
 // returns the lowercase SHA-256 hex digest of what was written.
 func (u *updater) download(ctx context.Context, rawURL, dest string, limit int64) (string, error) {
@@ -562,12 +599,19 @@ func extractBinary(archivePath, wantPath, destPath string, limit int64) error {
 func installExecutable(newFile, target, goos string) (oldPath string, err error) {
 	dir := filepath.Dir(target)
 	mode := os.FileMode(0755)
+	var owner *fileOwnerID
 	if fi, statErr := os.Stat(target); statErr == nil {
 		mode = fi.Mode().Perm()
+		// Keep the owner as well as the mode: a system install stays
+		// root:root, and a user-owned copy stays with that user even when a
+		// root shell ran the update.
+		if uid, gid, ok := fileOwner(fi); ok {
+			owner = &fileOwnerID{uid: uid, gid: gid}
+		}
 	}
 	tmp, err := os.CreateTemp(dir, ".bastio-update-*")
 	if err != nil {
-		return "", fmt.Errorf("cannot write to %s: %w\nhint: the install directory is not writable; rerun with sudo or reinstall manually from %s", dir, err, releasesPage)
+		return "", fmt.Errorf("cannot write to %s: %w\nhint: the install directory is not writable; rerun 'sudo bastio update' or reinstall manually from %s", dir, err, releasesPage)
 	}
 	tmpName := tmp.Name()
 	cleanup := func() { _ = os.Remove(tmpName) }
@@ -601,6 +645,16 @@ func installExecutable(newFile, target, goos string) (oldPath string, err error)
 	if err := os.Chmod(tmpName, mode); err != nil {
 		cleanup()
 		return "", fmt.Errorf("set the binary mode: %w", err)
+	}
+	if owner != nil {
+		if fi, statErr := os.Stat(tmpName); statErr == nil {
+			if uid, gid, ok := fileOwner(fi); !ok || uid != owner.uid || gid != owner.gid {
+				if err := os.Chown(tmpName, owner.uid, owner.gid); err != nil {
+					cleanup()
+					return "", fmt.Errorf("keep the owner of %s: %w", target, err)
+				}
+			}
+		}
 	}
 
 	if goos == "windows" {
@@ -646,6 +700,19 @@ func (u *updater) run(ctx context.Context, check bool, progress io.Writer) (upda
 	res := updateResult{Current: u.version(), Check: check}
 	logf := func(format string, args ...any) {
 		fmt.Fprintf(progress, format+"\n", args...)
+	}
+
+	target, err := u.targetPath()
+	if err != nil {
+		return res, err
+	}
+	// Fail before touching the network when the binary belongs to root:
+	// `bastio update` as a normal user must say "sudo bastio update", not
+	// download a release and then fail on rename.
+	if !check {
+		if err := checkUpdateTarget(target, updateEUID()); err != nil {
+			return res, err
+		}
 	}
 
 	logf("Checking the latest Bastio release...")
@@ -725,10 +792,6 @@ func (u *updater) run(ctx context.Context, check bool, progress io.Writer) (upda
 	if err := extractBinary(archivePath, updateBinaryEntry(u.goos), extracted, u.extractLimit()); err != nil {
 		return res, fmt.Errorf("extract %s: %w", name, err)
 	}
-	target, err := u.targetPath()
-	if err != nil {
-		return res, err
-	}
 	logf("Installing %s...", target)
 	oldPath, err := installExecutable(extracted, target, u.goos)
 	if err != nil {
@@ -748,7 +811,9 @@ func updateCmd() *cobra.Command {
 		Long: "Download the GitHub release asset for this operating system and CPU, verify its\n" +
 			"published SHA-256, and atomically replace the running bastio binary. Only the CLI\n" +
 			"binary is updated; state.json, tokens and keychain entries are left untouched.\n" +
-			"The first install still comes from the installer or a release tarball.\n" +
+			"A system-wide install (/usr/local/bin/bastio) is owned by root: run\n" +
+			"'sudo bastio update' to replace it. 'bastio update --check' works as your user.\n" +
+			"The first install still comes from scripts/install-client.sh or a release tarball.\n" +
 			"--check reports whether a newer release exists without downloading anything.\n" +
 			"With --json stdout carries exactly one JSON object and all progress goes to stderr.",
 		Example: "  bastio update\n  bastio update --check\n  bastio update --json",

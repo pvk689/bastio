@@ -8,6 +8,8 @@ import (
 	"runtime"
 	"strings"
 	"testing"
+
+	"github.com/pvk689/bastio/internal/invoker"
 )
 
 // TestWindowsDPAPICommandUsesStdin verifies that the secret is handed to the
@@ -289,6 +291,104 @@ esac
 	}
 	if _, err := Get("bastio-test", "token"); err == nil {
 		t.Fatal("Get after Delete succeeded, want error")
+	}
+}
+
+// BASTIO_KEYCHAIN=file opts a user into the 0600 file even when a working
+// desktop keyring exists (needed when root later runs `sudo bastio connect`
+// and cannot open that keyring).
+func TestFileBackendOverride(t *testing.T) {
+	if runtime.GOOS != "linux" {
+		t.Skip("secret-tool is only used on Linux")
+	}
+	bin := t.TempDir()
+	marker := filepath.Join(t.TempDir(), "secret-tool.log")
+	script := "#!/bin/sh\nprintf '%s\\n' \"$*\" >> \"$KEYCHAIN_TEST_MARK\"\ncase \"$1\" in store) cat >/dev/null ;; esac\nexit 0\n"
+	if err := os.WriteFile(filepath.Join(bin, "secret-tool"), []byte(script), 0700); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", bin)
+	t.Setenv("KEYCHAIN_TEST_MARK", marker)
+	home := t.TempDir()
+	t.Setenv("XDG_CONFIG_HOME", home)
+	t.Setenv("BASTIO_KEYCHAIN", "file")
+
+	const secret = "file-only-token"
+	if err := Set("bastio-test", "token", secret); err != nil {
+		t.Fatal(err)
+	}
+	got, err := Get("bastio-test", "token")
+	if err != nil || got != secret {
+		t.Fatalf("Get = %q, %v", got, err)
+	}
+	// The keyring was never touched.
+	if b, err := os.ReadFile(marker); err == nil {
+		t.Fatalf("secret-tool was invoked with BASTIO_KEYCHAIN=file: %s", b)
+	}
+	path := filepath.Join(home, "bastio-test", "token")
+	fi, err := os.Stat(path)
+	if err != nil {
+		t.Fatalf("file fallback missing: %v", err)
+	}
+	if fi.Mode().Perm() != 0600 {
+		t.Errorf("mode = %04o, want 0600", fi.Mode().Perm())
+	}
+	if err := Delete("bastio-test", "token"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := Get("bastio-test", "token"); err == nil {
+		t.Fatal("Get after Delete succeeded")
+	}
+}
+
+func TestKeychainEnvRejectsUnknownValue(t *testing.T) {
+	t.Setenv("XDG_CONFIG_HOME", t.TempDir())
+	t.Setenv("PATH", t.TempDir())
+	t.Setenv("BASTIO_KEYCHAIN", "keyring")
+	if err := Set("bastio-test", "token", "x"); err == nil || !strings.Contains(err.Error(), "BASTIO_KEYCHAIN") {
+		t.Fatalf("Set with an invalid BASTIO_KEYCHAIN = %v", err)
+	}
+	if _, err := Get("bastio-test", "token"); err == nil {
+		t.Fatal("Get with an invalid BASTIO_KEYCHAIN succeeded")
+	}
+}
+
+// Under sudo the file fallback (and the config directory) belongs to the
+// invoking user, never to root.
+func TestSudoInvokerUsesUserConfigDir(t *testing.T) {
+	if runtime.GOOS == "darwin" {
+		t.Skip("the file fallback is not the macOS default")
+	}
+	base := t.TempDir()
+	uid, gid := 1000, 1000
+	if os.Geteuid() != 0 {
+		uid, gid = os.Getuid(), os.Getgid()
+	}
+	ident := &invoker.Identity{User: "alice", UID: uid, GID: gid, Home: t.TempDir(), ConfigDir: base}
+	invoker.SetActive(ident)
+	t.Cleanup(invoker.Reset)
+	// A working secret-tool must be ignored under sudo: it would be root's.
+	bin := t.TempDir()
+	marker := filepath.Join(t.TempDir(), "secret-tool.log")
+	if err := os.WriteFile(filepath.Join(bin, "secret-tool"),
+		[]byte("#!/bin/sh\nprintf '%s\\n' \"$*\" >> \"$KEYCHAIN_TEST_MARK\"\nexit 0\n"), 0700); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", bin)
+	t.Setenv("KEYCHAIN_TEST_MARK", marker)
+
+	if got := ConfigDir(); got != base {
+		t.Fatalf("ConfigDir() = %q, want %q", got, base)
+	}
+	if err := Set("bastio", "refresh-token", "sudo-token"); err != nil {
+		t.Fatal(err)
+	}
+	path := filepath.Join(base, "bastio", "refresh-token")
+	if _, err := os.Stat(path); err != nil {
+		t.Fatalf("secret not written to the user's config dir: %v", err)
+	}
+	if b, err := os.ReadFile(marker); err == nil {
+		t.Fatalf("secret-tool ran as root under sudo: %s", b)
 	}
 }
 

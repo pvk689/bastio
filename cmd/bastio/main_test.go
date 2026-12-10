@@ -18,6 +18,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/pvk689/bastio/internal/invoker"
 	"github.com/pvk689/bastio/internal/keychain"
 	"github.com/pvk689/bastio/internal/tunnel"
 	"golang.zx2c4.com/wireguard/wgctrl/wgtypes"
@@ -33,6 +34,14 @@ func cliEnv(t *testing.T) string {
 	dir := t.TempDir()
 	t.Setenv("XDG_CONFIG_HOME", dir)
 	t.Setenv("PATH", t.TempDir())
+	// The host running the tests may itself be a root shell started through
+	// sudo; tests exercise the normal user path unless they opt in.
+	t.Setenv("SUDO_USER", "")
+	t.Setenv("SUDO_UID", "")
+	t.Setenv("SUDO_GID", "")
+	t.Setenv("BASTIO_KEYCHAIN", "")
+	invoker.Reset()
+	t.Cleanup(invoker.Reset)
 	return filepath.Join(dir, "bastio")
 }
 

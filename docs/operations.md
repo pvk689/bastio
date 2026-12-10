@@ -73,6 +73,52 @@ When running **without** dev mode, `bastiod` fails closed if `server.public_url`
 
 ## 3. Client flow
 
+Production install is system-wide because `connect` needs `CAP_NET_ADMIN`:
+
+```bash
+curl -fsSL https://github.com/pvk689/bastio/releases/latest/download/install-client.sh | sudo sh
+```
+
+The installer requires root, downloads `bastio-<os>-<arch>.tar.gz` plus its
+`.sha256`, verifies the digest and installs `/usr/local/bin/bastio` (0755
+root:root). It writes no config, state or token. Then:
+
+```bash
+bastio login             # as your own user, never with sudo
+sudo bastio connect      # no --preserve-env=HOME needed
+bastio status
+sudo bastio disconnect   # the data-plane teardown needs root
+sudo bastio update       # replace /usr/local/bin/bastio
+bastio update --check    # no root needed
+```
+
+`sudo bastio connect` resolves `SUDO_USER` through the system account database
+and uses that user's home/config directory (`~/.config/bastio`, or an absolute
+`XDG_CONFIG_HOME` from the sudo environment), never root's `~/.config/bastio`.
+Every file it writes (`state.json`, `wg.key`, `wg.conf`, the lock files and the
+0600 keychain-file fallback) is chowned to `SUDO_UID:SUDO_GID`, and the config
+directory is repaired if an older client left it root-owned. If the invoking
+user cannot be resolved, the command fails instead of silently using root's
+config. `bastio login` under sudo is refused with the two-step hint (sign in as
+the user, connect with sudo), so a login can never write root-owned tokens into
+the user's config. `bastio status` and `bastio update --check` work as the user;
+`bastio disconnect` as the user still revokes the session and clears the
+connection record, but deleting a live WireGuard device needs root and it prints
+the `sudo ip link del <iface>` hint (prefer `sudo bastio disconnect` while the
+tunnel is up).
+
+A desktop keyring belongs to the user's session and root cannot open it. Under
+sudo the client therefore uses the 0600 file fallback in the user's config
+directory. If the token was stored in the keyring, sign in once with
+`BASTIO_KEYCHAIN=file bastio login`; the file stays 0600 and the user's own
+`bastio status` still reads it (the keyring is preferred when not under sudo).
+An upgrade from the `sudo --preserve-env=HOME` flow may find a root-owned
+`~/.config/bastio`; one `sudo bastio status` (or any command after the upgrade)
+repairs the directory and the state/key/token files to `SUDO_UID:SUDO_GID`
+before it runs.
+
+Development commands (from a checkout):
+
 ```bash
 go run ./cmd/bastio login      # opens the Google sign-in URL, then paste the code it shows
 go run ./cmd/bastio login --no-browser --code XXXX-XXXX   # headless/scripted
@@ -97,9 +143,9 @@ one profile. `bastio connect` replaces an existing session (including one left b
 `--dry-run`): it tears the old data plane and server peers down first and continues only
 if that succeeded; a normal `disconnect` still revokes the session.
 
-Secrets are stored in the OS keychain (`security` on macOS, `secret-tool` or a 0600 file on Linux). The `state.json`, `wg.key` and `wg.conf` files all live in `~/.config/bastio` with `0600` permissions.
+Secrets are stored in the OS keychain (`security` on macOS, `secret-tool` or a 0600 file on Linux). The `state.json`, `wg.key` and `wg.conf` files all live in `~/.config/bastio` with `0600` permissions. Set `BASTIO_KEYCHAIN=file` to force the 0600 file fallback (useful when `sudo bastio connect` must read the token but root cannot open the user's desktop keyring); `auto`/unset keeps the platform default, and under sudo the file backend is always used.
 
-`bastio logout`/`bastio disconnect` always tear down the local tunnel first (restoring the default route if it was a full tunnel), and only then revoke the session on the server; if the session has already expired/been revoked, only local cleanup is done, and if the control plane is temporarily unreachable, `state.json` is kept and you are told to rerun `bastio disconnect`. `bastio login` is rejected while connected (run `bastio disconnect` first; `connect` itself replaces an existing session). The client only accepts an `https://` API URL or loopback `http://` (set `BASTIO_ALLOW_INSECURE_HTTP=1` for labs) and does not follow redirects. Interface names sent by the server are validated (an existing device is never overwritten/deleted); macOS uses `utun200+`. A failed `connect` removes the tunnel interface it created (restoring a full tunnel's default route first), so a retry does not fail with `File exists`; if an older client left one behind, remove it with `sudo ip link del <iface>`.
+`bastio logout`/`bastio disconnect` always tear down the local tunnel first (restoring the default route if it was a full tunnel), and only then revoke the session on the server; if the session has already expired/been revoked, only local cleanup is done, and if the control plane is temporarily unreachable, `state.json` is kept and you are told to rerun `bastio disconnect`. With the system-wide install, run `sudo bastio disconnect` while the device is up: deleting the WireGuard interface needs root, while `bastio status` does not. `bastio login` is rejected while connected (run `bastio disconnect` first; `connect` itself replaces an existing session). The client only accepts an `https://` API URL or loopback `http://` (set `BASTIO_ALLOW_INSECURE_HTTP=1` for labs) and does not follow redirects. Interface names sent by the server are validated (an existing device is never overwritten/deleted); macOS uses `utun200+`. A failed `connect` removes the tunnel interface it created (restoring a full tunnel's default route first), so a retry does not fail with `File exists`; if an older client left one behind, remove it with `sudo ip link del <iface>`.
 
 `bastio update` upgrades the CLI binary itself. It asks the public GitHub API for the
 latest release (`https://api.github.com/repos/pvk689/bastio/releases/latest`, no token),
@@ -109,17 +155,19 @@ a non-semver `dev-*` build counts as older and says so), downloads
 SHA-256 (mandatory) and extracts only `bin/bastio` after rejecting absolute paths, `..`,
 symlinks, hardlinks and oversized archives. The new binary is written to a temporary file
 in the same directory as `os.Executable()`, fsynced and renamed over the old one, keeping
-its mode; a failure leaves the old binary intact. Only `https://` URLs are fetched,
+its owner and mode; a failure leaves the old binary intact. Only `https://` URLs are fetched,
 including asset redirects (a dedicated download client; the API client keeps its
 no-redirect policy). `--check` stops after the release metadata and downloads nothing;
 `--json` prints exactly one object on stdout (`current`, `latest`, `tag`, `up_to_date`,
 `update_available`, `updated`, `check`, plus `asset`/`path`/`note` when relevant) and
-all progress on stderr. The directory holding the binary must be writable
-(`~/.local/bin` normally is); otherwise the error suggests `sudo` or a manual reinstall.
-Windows cannot replace a running executable: the old file is renamed to
-`bastio.exe.old`, which can be deleted after the command exits. Nothing else is updated:
-no `bastiod`/gateway, no package manager, and `state.json`, tokens and keychain entries
-are never touched.
+all progress on stderr. A system-wide binary (`/usr/local/bin/bastio`, root:root) can only
+be replaced by root: as the user the command stops before downloading with
+`hint: run 'sudo bastio update'`; `bastio update --check` works without sudo. With sudo the
+replacement keeps `root:root 0755`. A per-user `~/.local/bin` install (from
+`install.sh --mode=client`) updates as that user. Windows cannot replace a running
+executable: the old file is renamed to `bastio.exe.old`, which can be deleted after the
+command exits. Nothing else is updated: no `bastiod`/gateway, no package manager, and
+`state.json`, tokens and keychain entries are never touched.
 
 Output: the default is human-readable text; add `--json` to `bastio status|whoami|login` (and every `bastio` command) to get a stable JSON object for scripts. `login` always prints the sign-in URL and the paste prompt to stderr, so stdout is either the human result or (with `--json`) exactly one JSON object; `--code`/`BASTIO_LOGIN_CODE` skip the prompt and `--no-browser`/`BASTIO_NO_BROWSER=1` skip opening a browser. `--json` also applies to `connect|disconnect|logout|renew`. The CLI uses Cobra output instead of adding a TUI dependency; see `AGENTS.md`. Administration is not in the CLI: use the admin web UI in §4.
 

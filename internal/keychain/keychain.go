@@ -11,6 +11,8 @@ import (
 	"path/filepath"
 	"runtime"
 	"strings"
+
+	"github.com/pvk689/bastio/internal/invoker"
 )
 
 // ErrNotFound is returned by Get when no secret is stored for the given
@@ -18,10 +20,37 @@ import (
 // errors.Is(err, os.ErrNotExist).
 var ErrNotFound = errors.New("keychain: secret not found")
 
+// fileBackend reports whether secrets must be stored in the 0600 file
+// fallback instead of the desktop keyring.
+//
+//   - Under sudo root cannot open the invoking user's login keyring. Using the
+//     file fallback in that user's config dir keeps the token with the user
+//     (and readable by their own later commands), never in root's keyring.
+//   - BASTIO_KEYCHAIN=file opts in explicitly, for users whose desktop keyring
+//     works for them but is unreachable from root. "auto" (or unset) keeps the
+//     platform default.
+func fileBackend() (bool, error) {
+	switch v := os.Getenv("BASTIO_KEYCHAIN"); v {
+	case "", "auto":
+	case "file":
+		return true, nil
+	default:
+		return false, fmt.Errorf(`keychain: BASTIO_KEYCHAIN must be "auto" or "file", not %q`, v)
+	}
+	return invoker.Active() != nil, nil
+}
+
 // Set stores value under service/key. Any existing value is replaced.
 func Set(service, key, value string) error {
 	if err := validate(service, key); err != nil {
 		return err
+	}
+	useFile, err := fileBackend()
+	if err != nil {
+		return err
+	}
+	if useFile {
+		return setFile(service, key, value)
 	}
 	switch runtime.GOOS {
 	case "darwin":
@@ -48,6 +77,13 @@ func Get(service, key string) (string, error) {
 	if err := validate(service, key); err != nil {
 		return "", err
 	}
+	useFile, err := fileBackend()
+	if err != nil {
+		return "", err
+	}
+	if useFile {
+		return getFile(service, key)
+	}
 	switch runtime.GOOS {
 	case "darwin":
 		return getKeychain(service, key)
@@ -73,6 +109,15 @@ func Get(service, key string) (string, error) {
 func Delete(service, key string) error {
 	if err := validate(service, key); err != nil {
 		return err
+	}
+	useFile, err := fileBackend()
+	if err != nil {
+		return err
+	}
+	if useFile {
+		// Do not run secret-tool as root: it would target root's keyring, not
+		// the invoking user's. The file backend is the only store we used.
+		return deleteFile(service, key)
 	}
 	switch runtime.GOOS {
 	case "darwin":
@@ -294,22 +339,52 @@ func getDPAPI(service, key string) (string, error) {
 }
 
 // Encrypted file fallback used when no system credential store is available.
-// The directory is 0700 and the file is 0600; no secret is ever logged.
+// The directory is 0700 and the file is 0600; no secret is ever logged. The
+// write is atomic (temp file in the same directory, fsync, rename) so a crash
+// cannot leave a truncated refresh token, and the result is handed to the sudo
+// invoker when root writes on a user's behalf.
 func setFile(service, key, value string) error {
 	path, err := filePath(service, key)
 	if err != nil {
 		return err
 	}
-	if err := os.MkdirAll(filepath.Dir(path), 0700); err != nil {
+	dir := filepath.Dir(path)
+	if err := invoker.Active().MkdirAll(dir, 0700); err != nil {
 		return fmt.Errorf("keychain: create directory: %w", err)
 	}
-	if err := os.WriteFile(path, []byte(value), 0600); err != nil {
+	tmp, err := os.CreateTemp(dir, ".secret-*")
+	if err != nil {
 		return fmt.Errorf("keychain: write secret: %w", err)
 	}
-	// WriteFile keeps the permissions of an existing file; enforce 0600.
-	if err := os.Chmod(path, 0600); err != nil {
-		return fmt.Errorf("keychain: chmod secret: %w", err)
+	name := tmp.Name()
+	fail := func(err error) error {
+		_ = tmp.Close()
+		_ = os.Remove(name)
+		return err
 	}
+	if err := tmp.Chmod(0600); err != nil {
+		return fail(fmt.Errorf("keychain: chmod secret: %w", err))
+	}
+	if _, err := tmp.WriteString(value); err != nil {
+		return fail(fmt.Errorf("keychain: write secret: %w", err))
+	}
+	if err := tmp.Sync(); err != nil {
+		return fail(fmt.Errorf("keychain: write secret: %w", err))
+	}
+	if err := tmp.Close(); err != nil {
+		_ = os.Remove(name)
+		return fmt.Errorf("keychain: write secret: %w", err)
+	}
+	if err := invoker.Adopt(name); err != nil {
+		_ = os.Remove(name)
+		return fmt.Errorf("keychain: %w", err)
+	}
+	if err := os.Rename(name, path); err != nil {
+		_ = os.Remove(name)
+		return fmt.Errorf("keychain: write secret: %w", err)
+	}
+	// WriteFile kept an existing loose mode; the temp file is always 0600 and
+	// the rename replaces the inode, so the mode is enforced on every write.
 	return nil
 }
 
@@ -345,7 +420,14 @@ func deleteFile(service, key string) error {
 // even when XDG_CONFIG_HOME is relative (os.UserConfigDir rejects it).
 // When XDG_CONFIG_HOME is unset, os.UserConfigDir's platform behaviour is
 // preserved.
+//
+// Under sudo the directory belongs to the invoking user, never to root:
+// `sudo bastio connect` must write the state the user's own `bastio status`
+// reads afterwards.
 func ConfigDir() string {
+	if inv := invoker.Active(); inv != nil {
+		return inv.ConfigDir
+	}
 	if base := os.Getenv("XDG_CONFIG_HOME"); base != "" {
 		if !filepath.IsAbs(base) {
 			if abs, err := filepath.Abs(base); err == nil {
@@ -359,6 +441,23 @@ func ConfigDir() string {
 		return filepath.Join(os.Getenv("HOME"), ".config")
 	}
 	return base
+}
+
+// AdoptInvokerFiles repairs ownership of the file-fallback secret and its
+// directory when they were written by an older root process. It is a no-op
+// outside sudo and for missing paths.
+func AdoptInvokerFiles(service, key string) {
+	inv := invoker.Active()
+	if inv == nil {
+		return
+	}
+	path, err := filePath(service, key)
+	if err != nil {
+		return
+	}
+	dir := filepath.Dir(path)
+	inv.AdoptIfExists(dir)
+	inv.AdoptIfExists(path)
 }
 
 func filePath(service, key string) (string, error) {

@@ -19,6 +19,8 @@ import (
 	"sync"
 	"testing"
 	"time"
+
+	"github.com/pvk689/bastio/internal/invoker"
 )
 
 func TestCompareSemver(t *testing.T) {
@@ -599,6 +601,90 @@ func TestUpdateUnwritableDirectory(t *testing.T) {
 	}
 }
 
+// A system-wide binary belongs to another user: `bastio update` must refuse
+// with the exact sudo command before it downloads anything.
+func TestUpdateSystemInstallHintBeforeDownload(t *testing.T) {
+	dir := t.TempDir()
+	target := filepath.Join(dir, "bastio")
+	writeFileMode(t, target, []byte("old-binary"), 0755)
+	fi, err := os.Stat(target)
+	if err != nil {
+		t.Fatal(err)
+	}
+	owner, _, ok := fileOwner(fi)
+	fakeEUID := 1
+	if ok && owner != fakeEUID {
+		fakeEUID = owner + 1
+	}
+	old := updateEUID
+	updateEUID = func() int { return fakeEUID }
+	t.Cleanup(func() { updateEUID = old })
+
+	f := newFakeRelease(t, "v0.2.1", platformAsset(t),
+		releaseArchive(t, runtime.GOOS, []byte("new-binary")))
+	u := newTestUpdater(f, target, "0.2.0")
+	res, err := u.run(context.Background(), false, io.Discard)
+	if err == nil {
+		t.Fatal("update of a root-owned binary succeeded as an unprivileged user")
+	}
+	for _, want := range []string{"system-wide", "sudo bastio update"} {
+		if !strings.Contains(err.Error(), want) {
+			t.Errorf("error %q does not contain %q", err, want)
+		}
+	}
+	if res.Updated {
+		t.Errorf("result claims an update: %+v", res)
+	}
+	if requests, _ := f.snapshot(); len(requests) != 0 {
+		t.Errorf("the preflight failure still reached the network: %v", requests)
+	}
+	if got, _ := os.ReadFile(target); string(got) != "old-binary" {
+		t.Fatalf("binary changed to %q", got)
+	}
+
+	// --check only reads release metadata: the ownership check must not block
+	// the user from asking whether an update exists.
+	if _, err := u.run(context.Background(), true, io.Discard); err != nil {
+		t.Fatalf("update --check was blocked: %v", err)
+	}
+}
+
+// `sudo bastio update` replaces a system binary in place and keeps its owner
+// and mode (root:root 0755). Skipped where chown is not available.
+func TestUpdatePreservesOwnerAndMode(t *testing.T) {
+	if os.Geteuid() != 0 {
+		t.Skip("chown needs root")
+	}
+	const wantUID, wantGID = 4242, 4242
+	dir := t.TempDir()
+	target := filepath.Join(dir, "bastio")
+	writeFileMode(t, target, []byte("old-binary"), 0750)
+	if err := os.Chown(target, wantUID, wantGID); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.Chown(dir, os.Getuid(), os.Getgid()) })
+
+	f := newFakeRelease(t, "v0.2.1", platformAsset(t),
+		releaseArchive(t, runtime.GOOS, []byte("new-binary")))
+	u := newTestUpdater(f, target, "0.2.0")
+	if _, err := u.run(context.Background(), false, io.Discard); err != nil {
+		t.Fatal(err)
+	}
+	fi, err := os.Stat(target)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got, _ := os.ReadFile(target); string(got) != "new-binary" {
+		t.Fatalf("binary = %q", got)
+	}
+	if mode := fi.Mode().Perm(); mode != 0750 {
+		t.Errorf("mode = %04o, want 0750", mode)
+	}
+	if uid, gid, ok := fileOwner(fi); !ok || uid != wantUID || gid != wantGID {
+		t.Errorf("owner = %d:%d (ok=%v), want %d:%d", uid, gid, ok, wantUID, wantGID)
+	}
+}
+
 func TestUpdateRequiresHTTPS(t *testing.T) {
 	// A plain-http API is refused before any request is made.
 	hit := false
@@ -645,6 +731,13 @@ func TestUpdateDownloadCap(t *testing.T) {
 // fake release, and returns stdout/stderr.
 func runUpdateCommand(t *testing.T, f *fakeRelease, target, current string, args ...string) (string, string, error) {
 	t.Helper()
+	// A root shell may itself have been started through sudo. The update tests
+	// exercise the caller's own user unless they inject an euid explicitly.
+	t.Setenv("SUDO_USER", "")
+	t.Setenv("SUDO_UID", "")
+	t.Setenv("SUDO_GID", "")
+	invoker.Reset()
+	t.Cleanup(invoker.Reset)
 	oldFactory := newUpdater
 	oldJSON := jsonOutput
 	newUpdater = func() *updater { return newTestUpdater(f, target, current) }

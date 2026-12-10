@@ -32,6 +32,7 @@ DP_API="http://$DP_GW_IP:18081"
 DP_IDP="http://$DP_BR_IP:8089"
 DP_ADMIN_JWT_SECRET="$(openssl rand -hex 32)"
 DP_SRV_PIDS=()
+DP_SUDO_USER=""
 
 dp_teardown() {
   local rc=$?
@@ -49,6 +50,7 @@ dp_teardown() {
   ip link del "$DP_DUMMY" 2>/dev/null
   ip route del 10.42.0.0/24 2>/dev/null
   ip -6 route del "$DP_TUNNEL6" via "$DP_GW6" dev "$DP_BR" 2>/dev/null || true
+  if [ -n "${DP_SUDO_USER:-}" ]; then userdel "$DP_SUDO_USER" 2>/dev/null || true; fi
   [ -n "${DP_OLD_FORWARD:-}" ] && sysctl -w net.ipv4.ip_forward="$DP_OLD_FORWARD" >/dev/null 2>&1
   [ -n "${DP_OLD_RPF:-}" ] && sysctl -w net.ipv4.conf.all.rp_filter="$DP_OLD_RPF" >/dev/null 2>&1
   e2e_services_down
@@ -496,5 +498,119 @@ e2e_assert "full-tunnel peer removed" dp_no_peer
 e2e_assert "full-tunnel firewall rules removed" dp_no_firewall
 e2e_assert "no peer or lease left after full tunnel" test "$(e2e_sql 'SELECT count(*) FROM peers;')" = 0
 ip netns exec "$DP_NS_CLI" "$E2E_BIN/wgclient" down --iface "$DP_IFACE"
+
+e2e_log "sudo semantics: a root connect uses the invoking user's files"
+# Back to split tunnel so the CLI connect below does not rewrite routes in the
+# client namespace.
+for rule in dp-full dp-deny-bad; do
+  RULE_ID=$(curl -fsS -H "Authorization: Bearer $(e2e_admin_token "$DP_API")" "$DP_API/admin/rules" |
+    python3 -c 'import json,sys; name=sys.argv[1]; print(next((r["id"] for r in json.load(sys.stdin) if r.get("name")==name), ""))' "$rule")
+  [ -z "$RULE_ID" ] || curl -fsS -X DELETE -H "Authorization: Bearer $(e2e_admin_token "$DP_API")" \
+    "$DP_API/admin/rules/$RULE_ID" >/dev/null
+done
+cat >"$E2E_BIN/rule-sudo.json" <<'JSON'
+{"name":"dp-sudo-allow","priority":10,"effect":"allow","subjects":{"groups":["engineering"]},"destinations":["10.10.0.0/24"],"ports":[44443],"protocols":["tcp"],"full_tunnel":false}
+JSON
+curl -fsS -X POST -H "Authorization: Bearer $(e2e_admin_token "$DP_API")" -H 'Content-Type: application/json' \
+  -d @"$E2E_BIN/rule-sudo.json" "$DP_API/admin/rules" >/dev/null
+
+# A throwaway local account (removed below and in dp_teardown) stands in for
+# the desktop user who runs `sudo bastio connect`.
+DP_SUDO_USER="bastio-dp-$$"
+DP_SUDO_HOME="$E2E_BIN/sudo-home"
+chmod 0755 "$E2E_BIN"
+mkdir -p "$DP_SUDO_HOME" "$E2E_BIN/root-home"
+useradd -M -d "$DP_SUDO_HOME" -s /bin/sh "$DP_SUDO_USER" \
+  || e2e_fail "cannot create the throwaway test user"
+DP_SUDO_UID=$(id -u "$DP_SUDO_USER")
+DP_SUDO_GID=$(id -g "$DP_SUDO_USER")
+chown "$DP_SUDO_UID:$DP_SUDO_GID" "$DP_SUDO_HOME"
+DP_CFG="$DP_SUDO_HOME/.config/bastio"
+
+dp_as_user() {
+  local home="$1"; shift
+  ip netns exec "$DP_NS_CLI" setpriv --reuid="$DP_SUDO_UID" --regid="$DP_SUDO_GID" --clear-groups \
+    env HOME="$home" XDG_CONFIG_HOME= BASTIO_ALLOW_INSECURE_HTTP=1 BASTIO_API_URL="$DP_API" "$@"
+}
+
+# Sign in as the user, with the file fallback so the root connect below can
+# read the token (root cannot open the user's desktop keyring).
+DP_CODE=$(e2e_login_code "$DP_API" alice cli)
+dp_as_user "$DP_SUDO_HOME" env BASTIO_KEYCHAIN=file "$E2E_BIN/bastio" login --code "$DP_CODE" \
+  >"$E2E_BIN/sudo-login.log" 2>&1 \
+  || e2e_fail "user login failed: $(cat "$E2E_BIN/sudo-login.log")"
+e2e_assert "the test user signs in without sudo" e2e_contains "$(cat "$E2E_BIN/sudo-login.log")" 'Logged in'
+
+# Root connect with SUDO_USER/SUDO_UID/SUDO_GID and root's own HOME: the CLI
+# must resolve the invoking user and never write /root/.config/bastio.
+ip netns exec "$DP_NS_CLI" env \
+  SUDO_USER="$DP_SUDO_USER" SUDO_UID="$DP_SUDO_UID" SUDO_GID="$DP_SUDO_GID" \
+  HOME="$E2E_BIN/root-home" XDG_CONFIG_HOME= \
+  BASTIO_ALLOW_INSECURE_HTTP=1 BASTIO_API_URL="$DP_API" \
+  "$E2E_BIN/bastio" connect >"$E2E_BIN/sudo-connect.log" 2>&1 \
+  || e2e_fail "sudo connect failed: $(cat "$E2E_BIN/sudo-connect.log")"
+e2e_assert "sudo connect establishes the tunnel" e2e_contains "$(cat "$E2E_BIN/sudo-connect.log")" 'Connected'
+e2e_assert "sudo connect never writes root's config directory" \
+  test ! -e "$E2E_BIN/root-home/.config/bastio"
+for f in state.json wg.key wg.conf refresh-token; do
+  e2e_assert "$f exists in the invoking user's config" test -f "$DP_CFG/$f"
+  e2e_assert "$f is owned by the invoking user" \
+    test "$(stat -c '%u:%g' "$DP_CFG/$f")" = "$DP_SUDO_UID:$DP_SUDO_GID"
+  e2e_assert "$f is 0600" test "$(stat -c '%a' "$DP_CFG/$f")" = 600
+done
+e2e_assert "the config directory is owned by the invoking user" \
+  test "$(stat -c '%u:%g' "$DP_CFG")" = "$DP_SUDO_UID:$DP_SUDO_GID"
+DP_SUDO_PUB=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["public_key"])' "$DP_CFG/state.json")
+e2e_assert "no root-owned file was left behind" \
+  test -z "$(find "$DP_CFG" -user 0 -print -quit)"
+
+# `sudo bastio login` must refuse (it would write root-owned tokens).
+SUDO_LOGIN=$(ip netns exec "$DP_NS_CLI" env \
+  SUDO_USER="$DP_SUDO_USER" SUDO_UID="$DP_SUDO_UID" SUDO_GID="$DP_SUDO_GID" \
+  HOME="$E2E_BIN/root-home" BASTIO_ALLOW_INSECURE_HTTP=1 BASTIO_API_URL="$DP_API" \
+  "$E2E_BIN/bastio" login --no-browser --code irrelevant 2>&1 || true)
+printf '%s\n' "$SUDO_LOGIN"
+e2e_assert "sudo login is refused" e2e_contains "$SUDO_LOGIN" 'must run as'
+e2e_assert "the refusal keeps the user's token owner" \
+  test "$(stat -c '%u:%g' "$DP_CFG/refresh-token")" = "$DP_SUDO_UID:$DP_SUDO_GID"
+
+# Force an expired access token as the user: the following status must rotate
+# the refresh token through the user's own 0600 files, not fail on permissions.
+dp_as_user "$DP_SUDO_HOME" python3 - "$DP_CFG/state.json" <<'PY'
+import json, sys
+path = sys.argv[1]
+state = json.load(open(path))
+state["expires_at"] = "2000-01-01T00:00:00Z"
+json.dump(state, open(path, "w"))
+PY
+DP_STATUS_JSON=$(dp_as_user "$DP_SUDO_HOME" "$E2E_BIN/bastio" status --json 2>"$E2E_BIN/sudo-status.err") \
+  || e2e_fail "non-root status failed: $(cat "$E2E_BIN/sudo-status.err")"
+e2e_assert "non-root status reads and refreshes the user's state" \
+  python3 -c 'import json,sys; d=json.load(sys.stdin); assert d["connected"] is True' <<<"$DP_STATUS_JSON"
+e2e_assert "the rotated refresh token is still owned by the user" \
+  test "$(stat -c '%u:%g' "$DP_CFG/refresh-token")" = "$DP_SUDO_UID:$DP_SUDO_GID"
+e2e_assert "the rotated state is still owned by the user" \
+  test "$(stat -c '%u:%g' "$DP_CFG/state.json")" = "$DP_SUDO_UID:$DP_SUDO_GID"
+
+# Non-root disconnect: state files are writable, the session and peer are
+# revoked, and the local files are cleared. Removing the WireGuard device
+# itself still needs root, so the leftover interface is deleted below.
+DP_DISC=$(dp_as_user "$DP_SUDO_HOME" "$E2E_BIN/bastio" disconnect 2>&1) \
+  || e2e_fail "non-root disconnect failed: $DP_DISC"
+printf '%s\n' "$DP_DISC"
+e2e_assert "non-root disconnect revokes the session" e2e_contains "$DP_DISC" 'Disconnected'
+e2e_assert "non-root disconnect explains that the device needs root" \
+  e2e_contains "$DP_DISC" "sudo ip link del wg0"
+e2e_assert "non-root disconnect cleared the connection record" python3 -c \
+  'import json,sys; d=json.load(open(sys.argv[1])); assert d.get("public_key","")=="" and d.get("connected") is False' \
+  "$DP_CFG/state.json"
+e2e_assert "non-root disconnect removed the peer" \
+  test "$(e2e_sql "SELECT count(*) FROM peers WHERE public_key='$DP_SUDO_PUB';")" = 0
+e2e_assert "non-root disconnect released the lease" \
+  test -z "$(e2e_redis --scan --pattern 'iplease:*')"
+ip netns exec "$DP_NS_CLI" ip link del wg0 2>/dev/null || true
+
+userdel "$DP_SUDO_USER" || e2e_fail "cannot remove the throwaway test user"
+DP_SUDO_USER=""
 
 printf '\n=== ALL DATA-PLANE E2E CHECKS PASSED ===\n'

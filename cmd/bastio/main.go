@@ -16,6 +16,7 @@ import (
 	"text/tabwriter"
 	"time"
 
+	"github.com/pvk689/bastio/internal/invoker"
 	"github.com/pvk689/bastio/internal/keychain"
 	"github.com/pvk689/bastio/internal/tunnel"
 	"github.com/pvk689/bastio/pkg/client"
@@ -268,6 +269,11 @@ func newRootCmd() *cobra.Command {
 		Version:       clientVersion,
 		SilenceUsage:  true,
 		SilenceErrors: true,
+		// Resolve a sudo invoker before any command touches config/state.
+		// `bastio --version` and `--help` do not need it and still work.
+		PersistentPreRunE: func(cmd *cobra.Command, args []string) error {
+			return prepareInvoker()
+		},
 	}
 	root.PersistentFlags().BoolVar(&jsonOutput, "json", false, "print JSON for scripts")
 	root.AddCommand(
@@ -307,6 +313,41 @@ func configDir() string {
 	// Use the keychain helper so a relative XDG_CONFIG_HOME resolves the
 	// same way for state/config files and for stored secrets.
 	return filepath.Join(keychain.ConfigDir(), "bastio")
+}
+
+// prepareInvoker resolves the user behind sudo and hands their config
+// directory back to them. It runs before any command reads or writes state, so
+// `sudo bastio status` also repairs a directory left root-owned by an older
+// client. A user that cannot be resolved fails the command instead of silently
+// falling back to root's own ~/.config/bastio.
+func prepareInvoker() error {
+	if err := invoker.Activate(); err != nil {
+		return err
+	}
+	inv := invoker.Active()
+	if inv == nil {
+		return nil
+	}
+	dir := configDir()
+	if _, err := os.Lstat(dir); err != nil {
+		if os.IsNotExist(err) {
+			return nil
+		}
+		return fmt.Errorf("inspect %s: %w", dir, err)
+	}
+	if err := inv.Adopt(dir); err != nil {
+		return err
+	}
+	for _, name := range []string{"state.json", "state.json.corrupt", "config.yaml", "wg.key", "state.lock", "refresh.lock"} {
+		inv.AdoptIfExists(filepath.Join(dir, name))
+	}
+	if matches, err := filepath.Glob(filepath.Join(dir, "wg*.conf")); err == nil {
+		for _, path := range matches {
+			inv.AdoptIfExists(path)
+		}
+	}
+	keychain.AdoptInvokerFiles(serviceName, refreshKey)
+	return nil
 }
 
 func apiURL() string {
@@ -359,6 +400,7 @@ func loadState() state {
 	if err != nil {
 		fmt.Fprintln(os.Stderr, "warning:", err, "- moved to state.json.corrupt")
 		_ = os.Rename(statePath(), statePath()+".corrupt")
+		invoker.AdoptIfExists(statePath() + ".corrupt")
 		return state{}
 	}
 	return st
@@ -369,7 +411,7 @@ func loadState() state {
 // loose pre-existing mode is never inherited.
 func saveState(st state) error {
 	dir := configDir()
-	if err := os.MkdirAll(dir, 0700); err != nil {
+	if err := invoker.Active().MkdirAll(dir, 0700); err != nil {
 		return err
 	}
 	b, err := json.MarshalIndent(st, "", "  ")
@@ -399,6 +441,12 @@ func saveState(st state) error {
 		_ = os.Remove(name)
 		return err
 	}
+	// Give the replacement to the invoking user before it becomes state.json:
+	// root-owned state would break the user's own `bastio status`.
+	if err := invoker.Adopt(name); err != nil {
+		_ = os.Remove(name)
+		return err
+	}
 	if err := os.Rename(name, statePath()); err != nil {
 		_ = os.Remove(name)
 		return err
@@ -418,6 +466,7 @@ func updateState(fn func(*state)) error {
 	st, err := loadStateErr()
 	if err != nil {
 		_ = os.Rename(statePath(), statePath()+".corrupt")
+		invoker.AdoptIfExists(statePath() + ".corrupt")
 		st = state{}
 	}
 	fn(&st)
@@ -487,7 +536,7 @@ func isCode(err error, code string) bool {
 // server already registered for that public key.
 func newKeyPair() (wgtypes.Key, string, error) {
 	dir := configDir()
-	if err := os.MkdirAll(dir, 0700); err != nil {
+	if err := invoker.Active().MkdirAll(dir, 0700); err != nil {
 		return wgtypes.Key{}, "", err
 	}
 	k, err := wgtypes.GeneratePrivateKey()
@@ -499,6 +548,9 @@ func newKeyPair() (wgtypes.Key, string, error) {
 		return wgtypes.Key{}, "", err
 	}
 	if err := os.Chmod(path, 0600); err != nil {
+		return wgtypes.Key{}, "", err
+	}
+	if err := invoker.Adopt(path); err != nil {
 		return wgtypes.Key{}, "", err
 	}
 	return k, path, nil
@@ -544,6 +596,13 @@ func loginCmd() *cobra.Command {
 			"code supplied with --code or BASTIO_LOGIN_CODE for scripts.",
 		RunE: func(cmd *cobra.Command, args []string) error {
 			ctx := cmd.Context()
+			// Login writes a fresh credential. Doing that as root for another
+			// user would either write into root's keyring or leave root-owned
+			// files in the user's config; the user signs in themselves, then
+			// `sudo bastio connect` uses the token they stored.
+			if inv := invoker.Active(); inv != nil {
+				return fmt.Errorf("bastio login must run as %s, not under sudo\nhint: run 'bastio login' as %s (without sudo), then 'sudo bastio connect'; if your session uses a desktop keyring, run the login with BASTIO_KEYCHAIN=file so the root connect can read the 0600 fallback", inv.User, inv.User)
+			}
 			if cur := loadState(); cur.Connected || cur.PublicKey != "" || len(cur.Profiles) > 0 {
 				// A new login would not tear the tunnel down, and replacing the
 				// token files while a peer is registered orphans it.
@@ -801,6 +860,9 @@ func connectCmd() *cobra.Command {
 				if err := os.Chmod(confPath, 0600); err != nil {
 					return rollback(err)
 				}
+				if err := invoker.Adopt(confPath); err != nil {
+					return rollback(err)
+				}
 				sp := stateProfile{
 					Index: i, GatewayID: p.GatewayID, GatewayName: p.GatewayName,
 					Interface: cfg.Interface, PublicKey: publicKey,
@@ -899,6 +961,14 @@ func disconnectCmd() *cobra.Command {
 			// Progress goes to stderr so stdout stays unchanged.
 			if err := downState(ctx, cmd.ErrOrStderr(), st, dry); err != nil {
 				fmt.Fprintln(cmd.ErrOrStderr(), "warning: teardown:", err)
+				if !dry && os.Geteuid() != 0 {
+					// The session is still revoked below and the user's state
+					// is writable, but deleting a live device needs root. Say
+					// so instead of leaving a silent stale interface behind.
+					for _, iface := range stateInterfaces(st) {
+						fmt.Fprintf(cmd.ErrOrStderr(), "hint: removing %s needs root: run 'sudo ip link del %s'\n", iface, iface)
+					}
+				}
 			}
 			c := newClient()
 			access, err := ensureAccess(ctx, c, &st)

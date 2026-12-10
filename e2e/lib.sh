@@ -5,6 +5,11 @@ set -euo pipefail
 
 E2E_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 E2E_BIN="${BASTIO_E2E_BIN:-/tmp/opencode/bastio-e2e-${E2E_NAME:-main}}"
+# The suite runs the client as root (CI starts it with sudo). That is a normal
+# root process, not "sudo for another user": unset the sudo identity so the CLI
+# does not try to use the invoking runner user's home. dataplane.sh sets
+# SUDO_USER/SUDO_UID/SUDO_GID explicitly for the sudo-semantics case.
+unset SUDO_USER SUDO_UID SUDO_GID
 COMPOSE="$E2E_ROOT/deploy/docker-compose.yml"
 # E2E owns a separate database and Redis DB index so TRUNCATE/token cleanup
 # never touches a control plane someone is running for manual testing.

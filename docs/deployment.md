@@ -118,7 +118,8 @@ set `BASTIO_INSTALL_NO_TTY=1` to force non-interactive mode.
 ```
 bastio-<os>-<arch>.tar.gz          # bin/{bastiod,bastio,bastiogw} + install.sh (+ .sha256), 5 targets
 bastio-source.tar.gz               # the repository snapshot (+ .sha256)
-install.sh                         # the installer itself (+ .sha256)
+install.sh                         # the server/gateway installer (+ .sha256)
+install-client.sh                  # the system-wide CLI installer (+ .sha256)
 ghcr.io/pvk689/bastiod:<version>   # control plane image, linux/amd64 + linux/arm64, also :latest
 ghcr.io/pvk689/bastiogw:<version>  # gateway agent image, linux/amd64 + linux/arm64, also :latest
 ```
@@ -210,13 +211,20 @@ postgres/redis, because the gateway only joins an existing cluster. The host sti
 ### 4.4 Client and binary layout
 
 ```bash
-# client: CLI only, no root/Docker needed
+# client: system-wide CLI (root, no Docker; recommended for `sudo bastio connect`)
+curl -fsSL https://github.com/pvk689/bastio/releases/latest/download/install-client.sh | sudo sh
+# client: per-user CLI in ~/.local/bin (no root; root must find it in PATH to connect)
 curl -fsSL .../latest/install.sh | sh -s -- --mode=client
 # keep the old install method: binary + systemd instead of Docker
 curl -fsSL .../latest/install.sh | sudo -E sh -s -- --layout=binary
 ```
 
-The client installs `bastio` into `$HOME/.local/bin` and writes `~/.config/bastio/config.yaml`.
+`install-client.sh` requires root, verifies the release tarball's SHA-256 and installs
+`/usr/local/bin/bastio` (0755 root:root); it writes no config, state or tokens. Users then
+run `bastio login` as themselves and `sudo bastio connect` (see §9). The per-user client
+install still installs `bastio` into `$HOME/.local/bin` and writes
+`~/.config/bastio/config.yaml`; sudo usually does not search that directory, so the
+system-wide install is the supported path for `sudo bastio connect`.
 The binary layout still asks interactively, installs binaries into `/usr/local/bin`, writes
 `/etc/bastio/{config.yaml,bastiod.env}` (0600), runs `bastiod -migrate` **with the service's exact env**
 (reading `.env` line by line, not `source`), enables the `bastio.service` unit and then polls `/healthz`. This
@@ -238,7 +246,8 @@ or `journalctl -u bastio`). The installer tests run in a sandbox, never touching
 `/etc`/`/opt`, and include the prompt path via a pseudo-terminal:
 
 ```bash
-make test-install    # 117 assertions: binary, Docker server, gateway join, trial IdP, checksum, prompt, fail-closed, self-TLS, re-run keeps secrets, dev opt-in, symlink
+make test-install         # 117 assertions: server/gateway installer (binary, Docker, gateway join, trial IdP, checksum, prompt, fail-closed, self-TLS, re-run keeps secrets, dev opt-in, symlink)
+make test-install-client  # 28 assertions: system-wide CLI installer (root check, latest/pinned URL, SHA-256, symlink, sandbox prefix, release assets)
 ```
 
 ### 4.6 PoC/trial with the mock IdP
@@ -515,24 +524,49 @@ register themselves, so there is no Add button.
 
 ## 9. Deploying clients
 
+Install the CLI system-wide on each client machine (one time; root needed for the
+WireGuard device):
+
 ```bash
-go build -o /usr/local/bin/bastio ./cmd/bastio
-mkdir -p ~/.config/bastio && chmod 0700 ~/.config/bastio
-cat > ~/.config/bastio/config.yaml <<'EOF'
-api_url: "https://bastio.example.com"
-EOF
-# can be overridden with: export BASTIO_API_URL='https://bastio.example.com'
-bastio login                    # shows code + URL; approve in the Google window
-bastio connect                 # sets up wg0 + routes per policy
+curl -fsSL https://github.com/pvk689/bastio/releases/latest/download/install-client.sh | sudo sh
+# pin a release: ... | sudo BASTIO_VERSION=v0.2.1 sh
+```
+
+Then, as the user:
+
+```bash
+bastio login                    # Google sign-in; token stays in the user's keychain/file
+sudo bastio connect             # creates wg0 + routes per policy
 bastio status
 bastio status --json            # stdout is JSON only, progress goes to stderr
-bastio disconnect
+sudo bastio disconnect          # removing the interface needs root
 bastio logout                   # revokes the token, no need to disconnect first
+sudo bastio update              # replace /usr/local/bin/bastio (keeps root:root 0755)
+bastio update --check           # read-only, works as the user
 ```
+
+`sudo bastio connect` uses the invoking user's home/config directory, not root's:
+it resolves `SUDO_USER` (and checks `SUDO_UID`/`SUDO_GID`), then writes
+`state.json`, `wg.key`, `wg.conf` and the 0600 file-fallback refresh token there
+and chowns them to that user. No `--preserve-env=HOME` is needed. The user can
+therefore run `bastio status`, `bastio whoami`, `bastio logout` and
+`bastio update --check` without sudo afterwards. If the invoking user cannot be
+resolved, the command fails clearly rather than writing into root's config.
+`bastio login` is refused under sudo (the browser/token belongs to the user);
+sign in as yourself, then connect with sudo. A non-root `bastio disconnect`
+revokes the session and clears the record but cannot delete the live device; it
+prints `sudo ip link del <iface>` (or use `sudo bastio disconnect` while up).
+
+Desktop-keyring limitation: root cannot open the user's session keyring, so the
+sudo path always uses the 0600 file fallback. If `bastio login` stored the token
+only in the keyring, run `BASTIO_KEYCHAIN=file bastio login` once as the user;
+the file is 0600 and the user's own `bastio status` still reads it. Never run the
+login under sudo.
 
 - `XDG_CONFIG_HOME` must be an absolute path. The refresh token lives in the OS
   keychain (`secret-tool`/a 0600 file on Linux, Keychain on macOS); `state.json`,
-  `wg.key`, `wg.conf` live in the config dir with 0600 permissions.
+  `wg.key`, `wg.conf` live in the config dir with 0600 permissions. Under sudo the
+  keychain file fallback is used and every written file is owned by `SUDO_UID:SUDO_GID`.
 - Split tunnel by default. A `full_tunnel: true` rule replaces the default route and keeps the host
   route to the endpoint. The client gets one profile/interface (`wg0`, `wg1`, …) for
   each gateway serving the destination; the CLI prints the result of profile 0, and scripts that need all

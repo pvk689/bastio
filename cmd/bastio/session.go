@@ -9,6 +9,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/pvk689/bastio/internal/invoker"
 	"github.com/pvk689/bastio/internal/keychain"
 	"golang.zx2c4.com/wireguard/wgctrl/wgtypes"
 )
@@ -38,7 +39,7 @@ func acquireSessionLock() (*sessionLock, error) { return acquireLock(refreshLock
 // refresh-token rotation (and is held across a network round trip).
 func acquireLock(name string) (*sessionLock, error) {
 	dir := configDir()
-	if err := os.MkdirAll(dir, 0700); err != nil {
+	if err := invoker.Active().MkdirAll(dir, 0700); err != nil {
 		return nil, fmt.Errorf("create config directory: %w", err)
 	}
 	path := filepath.Join(dir, name)
@@ -48,6 +49,10 @@ func acquireLock(name string) (*sessionLock, error) {
 		if err == nil {
 			_, _ = fmt.Fprintf(f, "%d\n", os.Getpid())
 			_ = f.Close()
+			if err := invoker.Adopt(path); err != nil {
+				_ = os.Remove(path)
+				return nil, err
+			}
 			return &sessionLock{path: path}, nil
 		}
 		if !os.IsExist(err) {
@@ -87,6 +92,9 @@ func validRefreshToken(token string) bool {
 func loadRefreshToken() (string, error) {
 	token, err := keychain.Get(serviceName, refreshKey)
 	if err != nil {
+		if inv := invoker.Active(); inv != nil {
+			return "", fmt.Errorf("%w: no refresh token in %s's config directory (%v)\nhint: sign in as %s (without sudo); if your session lives in the desktop keyring, run 'BASTIO_KEYCHAIN=file bastio login' as %s so 'sudo bastio connect' can read the 0600 fallback", errNoSession, inv.User, err, inv.User, inv.User)
+		}
 		return "", fmt.Errorf("%w: run 'bastio login' first (%v)", errNoSession, err)
 	}
 	token = strings.TrimSpace(token)
