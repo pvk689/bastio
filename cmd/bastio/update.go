@@ -594,24 +594,29 @@ func extractBinary(archivePath, wantPath, destPath string, limit int64) error {
 // installExecutable copies newFile over target via a temporary file in the
 // same directory, fsyncing it and then renaming it into place. The old binary
 // stays intact if anything fails. The mode of the existing binary is kept.
+// When root replaces a binary that was owned by a normal user, the result is
+// forced to root:root 0755 and a note is returned: a user-writable system
+// binary would let that user replace code root later executes through sudo.
 // On Windows a running executable cannot be replaced, so the old file is
 // renamed to <target>.old first and returned to the caller for a note.
-func installExecutable(newFile, target, goos string) (oldPath string, err error) {
+func installExecutable(newFile, target, goos string) (oldPath, note string, err error) {
 	dir := filepath.Dir(target)
 	mode := os.FileMode(0755)
 	var owner *fileOwnerID
 	if fi, statErr := os.Stat(target); statErr == nil {
 		mode = fi.Mode().Perm()
-		// Keep the owner as well as the mode: a system install stays
-		// root:root, and a user-owned copy stays with that user even when a
-		// root shell ran the update.
 		if uid, gid, ok := fileOwner(fi); ok {
 			owner = &fileOwnerID{uid: uid, gid: gid}
+			if os.Geteuid() == 0 && uid != 0 {
+				note = fmt.Sprintf("the previous binary was owned by uid %d; installed the system binary root:root 0755", uid)
+				mode = 0755
+				owner = &fileOwnerID{uid: 0, gid: 0}
+			}
 		}
 	}
 	tmp, err := os.CreateTemp(dir, ".bastio-update-*")
 	if err != nil {
-		return "", fmt.Errorf("cannot write to %s: %w\nhint: the install directory is not writable; rerun 'sudo bastio update' or reinstall manually from %s", dir, err, releasesPage)
+		return "", "", fmt.Errorf("cannot write to %s: %w\nhint: the install directory is not writable; rerun 'sudo bastio update' or reinstall manually from %s", dir, err, releasesPage)
 	}
 	tmpName := tmp.Name()
 	cleanup := func() { _ = os.Remove(tmpName) }
@@ -620,38 +625,38 @@ func installExecutable(newFile, target, goos string) (oldPath string, err error)
 	if err != nil {
 		_ = tmp.Close()
 		cleanup()
-		return "", fmt.Errorf("open the new binary: %w", err)
+		return "", "", fmt.Errorf("open the new binary: %w", err)
 	}
 	if _, err := io.Copy(tmp, src); err != nil {
 		_ = src.Close()
 		_ = tmp.Close()
 		cleanup()
-		return "", fmt.Errorf("write the new binary: %w", err)
+		return "", "", fmt.Errorf("write the new binary: %w", err)
 	}
 	if err := src.Close(); err != nil {
 		_ = tmp.Close()
 		cleanup()
-		return "", fmt.Errorf("read the new binary: %w", err)
+		return "", "", fmt.Errorf("read the new binary: %w", err)
 	}
 	if err := tmp.Sync(); err != nil {
 		_ = tmp.Close()
 		cleanup()
-		return "", fmt.Errorf("write the new binary: %w", err)
+		return "", "", fmt.Errorf("write the new binary: %w", err)
 	}
 	if err := tmp.Close(); err != nil {
 		cleanup()
-		return "", fmt.Errorf("write the new binary: %w", err)
+		return "", "", fmt.Errorf("write the new binary: %w", err)
 	}
 	if err := os.Chmod(tmpName, mode); err != nil {
 		cleanup()
-		return "", fmt.Errorf("set the binary mode: %w", err)
+		return "", "", fmt.Errorf("set the binary mode: %w", err)
 	}
 	if owner != nil {
 		if fi, statErr := os.Stat(tmpName); statErr == nil {
 			if uid, gid, ok := fileOwner(fi); !ok || uid != owner.uid || gid != owner.gid {
 				if err := os.Chown(tmpName, owner.uid, owner.gid); err != nil {
 					cleanup()
-					return "", fmt.Errorf("keep the owner of %s: %w", target, err)
+					return "", "", fmt.Errorf("keep the owner of %s: %w", target, err)
 				}
 			}
 		}
@@ -664,17 +669,17 @@ func installExecutable(newFile, target, goos string) (oldPath string, err error)
 			if err := os.Rename(tmpName, target); err != nil {
 				_ = os.Rename(old, target)
 				cleanup()
-				return "", fmt.Errorf("install %s: %w\nhint: close other bastio processes and retry", target, err)
+				return "", "", fmt.Errorf("install %s: %w\nhint: close other bastio processes and retry", target, err)
 			}
-			return old, nil
+			return old, note, nil
 		} else if !os.IsNotExist(renameErr) {
 			cleanup()
-			return "", fmt.Errorf("move the old binary aside: %w\nhint: close other bastio processes and retry", renameErr)
+			return "", "", fmt.Errorf("move the old binary aside: %w\nhint: close other bastio processes and retry", renameErr)
 		}
 	}
 	if err := os.Rename(tmpName, target); err != nil {
 		cleanup()
-		return "", fmt.Errorf("install %s: %w\nhint: close other bastio processes and retry, or reinstall manually from %s", target, err, releasesPage)
+		return "", "", fmt.Errorf("install %s: %w\nhint: close other bastio processes and retry, or reinstall manually from %s", target, err, releasesPage)
 	}
 	// Persist the rename itself. Best effort: not every platform/filesystem
 	// supports fsync on a directory.
@@ -682,7 +687,7 @@ func installExecutable(newFile, target, goos string) (oldPath string, err error)
 		_ = d.Sync()
 		_ = d.Close()
 	}
-	return "", nil
+	return "", note, nil
 }
 
 func findReleaseAsset(rel releaseInfo, name string) (releaseAsset, bool) {
@@ -793,9 +798,17 @@ func (u *updater) run(ctx context.Context, check bool, progress io.Writer) (upda
 		return res, fmt.Errorf("extract %s: %w", name, err)
 	}
 	logf("Installing %s...", target)
-	oldPath, err := installExecutable(extracted, target, u.goos)
+	oldPath, note, err := installExecutable(extracted, target, u.goos)
 	if err != nil {
 		return res, err
+	}
+	if note != "" {
+		if res.Note != "" {
+			res.Note += "; " + note
+		} else {
+			res.Note = note
+		}
+		logf("Note: %s", note)
 	}
 	res.Updated = true
 	res.Path = target

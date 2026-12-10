@@ -38,7 +38,7 @@ if [ "$(id -u)" -ne 0 ]; then
 fi
 
 case "$VERSION" in
-  ""|*[!A-Za-z0-9._-]*) die "invalid BASTIO_VERSION '$VERSION' (letters, digits, dot, dash, underscore)" ;;
+  ""|.|..|*..*|*[!A-Za-z0-9._-]*) die "invalid BASTIO_VERSION '$VERSION' (letters, digits, dot, dash, underscore; no path components)" ;;
 esac
 
 # ---------------------------------------------------------------- os/arch ---
@@ -98,17 +98,28 @@ EXPECTED=$(awk 'NR==1 {print tolower($1)}' "$TMP/$NAME.sha256")
 ACTUAL=$(sha256_file "$TMP/$NAME")
 [ "$ACTUAL" = "$EXPECTED" ] || die "SHA-256 mismatch for $NAME: refusing to install an unverified binary"
 
-# Reject absolute paths, ".." and link entries before extracting anything.
-tar -tzf "$TMP/$NAME" | while IFS= read -r entry; do
+# Reject absolute paths, ".." and link entries before extracting anything. The
+# listings are captured first so a failing tar is an error, not a silent empty
+# loop (a pipeline's exit status belongs to the last command).
+tar -tzf "$TMP/$NAME" >"$TMP/$NAME.list" || die "cannot list archive $NAME"
+BAD=""
+while IFS= read -r entry; do
   case "$entry" in
-    /*|../*|*/../*|*/..) exit 1 ;;
+    /*|../*|*/../*|*/..) BAD=$entry; break ;;
   esac
-done || die "archive $NAME contains an unsafe path"
-tar -tvzf "$TMP/$NAME" | while IFS= read -r entry; do
+done <"$TMP/$NAME.list"
+[ -z "$BAD" ] || die "archive $NAME contains an unsafe path '$BAD'"
+tar -tvzf "$TMP/$NAME" >"$TMP/$NAME.verbose" || die "cannot list archive $NAME"
+BAD=""
+while IFS= read -r entry; do
   case "$entry" in
-    l*|h*) exit 1 ;;
+    -*) ;;
+    d*) ;;
+    l*|h*) BAD="link entry '$entry'"; break ;;
+    *) BAD="unsupported entry '$entry'"; break ;;
   esac
-done || die "archive $NAME contains a link entry"
+done <"$TMP/$NAME.verbose"
+[ -z "$BAD" ] || die "archive $NAME contains a $BAD"
 mkdir -p "$TMP/release"
 tar -xzf "$TMP/$NAME" -C "$TMP/release" || die "cannot extract $NAME"
 SRC="$TMP/release/bin/bastio"
@@ -131,12 +142,14 @@ INSTALLED_VERSION=$(head -n 1 "$TMP/release/VERSION" 2>/dev/null || true)
 say ""
 say "Installed $DEST ($INSTALLED_VERSION)."
 say ""
-say "Next steps (no root for login/status; connect needs root for WireGuard):"
-say "  1. Sign in as yourself:   bastio login"
+say "Next steps (root runs the data plane; your own files hold the session):"
+say "  1. Sign in as yourself:   BASTIO_KEYCHAIN=file bastio login"
 say "  2. Open the tunnel:       sudo bastio connect"
 say "  3. Status / update:       bastio status"
 say "                            sudo bastio update"
 say ""
-say "State and tokens stay in your own config directory (~/.config/bastio or"
-say "XDG_CONFIG_HOME); 'sudo bastio connect' reads and writes that user's files,"
-say "never root's. If 'bastio' is not found, add $PREFIX/bin to your PATH."
+say "State and tokens stay in your own config directory (~/.config/bastio);"
+say "'sudo bastio connect' reads and writes that user's files, never root's."
+say "The BASTIO_KEYCHAIN=file choice is remembered so a later sudo connect"
+say "uses the same 0600 token file. If 'bastio' is not found, add $PREFIX/bin"
+say "to your PATH."

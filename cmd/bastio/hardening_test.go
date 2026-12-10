@@ -75,9 +75,11 @@ func TestLogoutTearsDownWhenRefreshFails(t *testing.T) {
 	ts := refusingServer(t, &calls)
 	t.Setenv("BASTIO_API_URL", ts.URL)
 	_ = keychain.Set(serviceName, refreshKey, "rt-0123456789abcdef")
-	_ = saveState(state{AccessToken: "old", ExpiresAt: time.Now().Add(-time.Hour), Connected: true,
+	connected := state{AccessToken: "old", ExpiresAt: time.Now().Add(-time.Hour), Connected: true,
 		PublicKey: "peer", AssignedIP: "10.42.0.4/32", Interface: "wg0",
-		Profiles: []stateProfile{{Index: 0, Interface: "wg0", Endpoint: "203.0.113.7:51820", AllowedIPs: []string{"0.0.0.0/0", "::/0"}}}})
+		Profiles: []stateProfile{{Index: 0, Interface: "wg0", Endpoint: "203.0.113.7:51820", AllowedIPs: []string{"0.0.0.0/0", "::/0"}}}}
+	_ = saveState(connected)
+	testPrivState(t, connected)
 	_ = os.WriteFile(profileConfigPath(0), []byte("[Interface]\nAddress = 10.42.0.4/32\n"), 0600)
 	cmd := logoutCmd()
 	cmd.SetArgs(nil)
@@ -104,9 +106,11 @@ func TestDisconnectTearsDownWhenRefreshFails(t *testing.T) {
 	ts := refusingServer(t, &calls)
 	t.Setenv("BASTIO_API_URL", ts.URL)
 	_ = keychain.Set(serviceName, refreshKey, "rt-0123456789abcdef")
-	_ = saveState(state{AccessToken: "old", ExpiresAt: time.Now().Add(-time.Hour), Connected: true,
+	connected := state{AccessToken: "old", ExpiresAt: time.Now().Add(-time.Hour), Connected: true,
 		PublicKey: "peer", AssignedIP: "10.42.0.4/32", Interface: "wg0",
-		Profiles: []stateProfile{{Index: 0, Interface: "wg0"}}})
+		Profiles: []stateProfile{{Index: 0, Interface: "wg0"}}}
+	_ = saveState(connected)
+	testPrivState(t, connected)
 	cmd := disconnectCmd()
 	cmd.SetArgs(nil)
 	cmd.SetOut(io.Discard)
@@ -343,9 +347,11 @@ func TestDisconnectKeepsStateOnTransientFailure(t *testing.T) {
 	ts.Close() // connection refused
 	t.Setenv("BASTIO_API_URL", url)
 	_ = keychain.Set(serviceName, refreshKey, "rt-0123456789abcdef")
-	_ = saveState(state{AccessToken: "old", ExpiresAt: time.Now().Add(-time.Hour), Connected: true,
+	connected := state{AccessToken: "old", ExpiresAt: time.Now().Add(-time.Hour), Connected: true,
 		PublicKey: "peer", AssignedIP: "10.42.0.4/32", Interface: "wg0",
-		Profiles: []stateProfile{{Index: 0, Interface: "wg0"}}})
+		Profiles: []stateProfile{{Index: 0, Interface: "wg0"}}}
+	_ = saveState(connected)
+	testPrivState(t, connected)
 	cmd := disconnectCmd()
 	cmd.SetArgs(nil)
 	cmd.SetOut(io.Discard)
@@ -511,9 +517,11 @@ func TestDisconnectWithRevokedCachedToken(t *testing.T) {
 	defer ts.Close()
 	t.Setenv("BASTIO_API_URL", ts.URL)
 	_ = keychain.Set(serviceName, refreshKey, "rt-0123456789abcdef")
-	_ = saveState(state{AccessToken: "cached", ExpiresAt: time.Now().Add(time.Hour), Connected: true,
+	connected := state{AccessToken: "cached", ExpiresAt: time.Now().Add(time.Hour), Connected: true,
 		PublicKey: "peer", AssignedIP: "10.42.0.4/32", Interface: "wg0",
-		Profiles: []stateProfile{{Index: 0, Interface: "wg0"}}})
+		Profiles: []stateProfile{{Index: 0, Interface: "wg0"}}}
+	_ = saveState(connected)
+	testPrivState(t, connected)
 	cmd := disconnectCmd()
 	cmd.SetArgs(nil)
 	cmd.SetOut(io.Discard)

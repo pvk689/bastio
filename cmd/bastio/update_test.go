@@ -651,23 +651,26 @@ func TestUpdateSystemInstallHintBeforeDownload(t *testing.T) {
 
 // `sudo bastio update` replaces a system binary in place and keeps its owner
 // and mode (root:root 0755). Skipped where chown is not available.
-func TestUpdatePreservesOwnerAndMode(t *testing.T) {
+// Root replacing a binary owned by a normal user must not keep that ownership:
+// the user would be able to swap the code root later runs through sudo. The
+// replacement is forced to root:root 0755 and the change is reported.
+func TestUpdateForcesRootOwnerForUserOwnedBinary(t *testing.T) {
 	if os.Geteuid() != 0 {
 		t.Skip("chown needs root")
 	}
-	const wantUID, wantGID = 4242, 4242
+	const userUID, userGID = 4242, 4242
 	dir := t.TempDir()
 	target := filepath.Join(dir, "bastio")
 	writeFileMode(t, target, []byte("old-binary"), 0750)
-	if err := os.Chown(target, wantUID, wantGID); err != nil {
+	if err := os.Chown(target, userUID, userGID); err != nil {
 		t.Fatal(err)
 	}
-	t.Cleanup(func() { _ = os.Chown(dir, os.Getuid(), os.Getgid()) })
 
 	f := newFakeRelease(t, "v0.2.1", platformAsset(t),
 		releaseArchive(t, runtime.GOOS, []byte("new-binary")))
 	u := newTestUpdater(f, target, "0.2.0")
-	if _, err := u.run(context.Background(), false, io.Discard); err != nil {
+	res, err := u.run(context.Background(), false, io.Discard)
+	if err != nil {
 		t.Fatal(err)
 	}
 	fi, err := os.Stat(target)
@@ -677,11 +680,47 @@ func TestUpdatePreservesOwnerAndMode(t *testing.T) {
 	if got, _ := os.ReadFile(target); string(got) != "new-binary" {
 		t.Fatalf("binary = %q", got)
 	}
+	if mode := fi.Mode().Perm(); mode != 0755 {
+		t.Errorf("mode = %04o, want 0755", mode)
+	}
+	if uid, gid, ok := fileOwner(fi); !ok || uid != 0 || gid != 0 {
+		t.Errorf("owner = %d:%d (ok=%v), want 0:0", uid, gid, ok)
+	}
+	for _, want := range []string{"owned by uid 4242", "root:root 0755"} {
+		if !strings.Contains(res.Note, want) {
+			t.Errorf("note %q does not contain %q", res.Note, want)
+		}
+	}
+}
+
+// A genuine system binary keeps its owner and mode across `sudo bastio update`.
+func TestUpdatePreservesRootOwnerAndMode(t *testing.T) {
+	if os.Geteuid() != 0 {
+		t.Skip("chown needs root")
+	}
+	dir := t.TempDir()
+	target := filepath.Join(dir, "bastio")
+	writeFileMode(t, target, []byte("old-binary"), 0750)
+
+	f := newFakeRelease(t, "v0.2.1", platformAsset(t),
+		releaseArchive(t, runtime.GOOS, []byte("new-binary")))
+	u := newTestUpdater(f, target, "0.2.0")
+	res, err := u.run(context.Background(), false, io.Discard)
+	if err != nil {
+		t.Fatal(err)
+	}
+	fi, err := os.Stat(target)
+	if err != nil {
+		t.Fatal(err)
+	}
 	if mode := fi.Mode().Perm(); mode != 0750 {
 		t.Errorf("mode = %04o, want 0750", mode)
 	}
-	if uid, gid, ok := fileOwner(fi); !ok || uid != wantUID || gid != wantGID {
-		t.Errorf("owner = %d:%d (ok=%v), want %d:%d", uid, gid, ok, wantUID, wantGID)
+	if uid, gid, ok := fileOwner(fi); !ok || uid != 0 || gid != 0 {
+		t.Errorf("owner = %d:%d (ok=%v), want 0:0", uid, gid, ok)
+	}
+	if res.Note != "" {
+		t.Errorf("unexpected note for a root-owned binary: %q", res.Note)
 	}
 }
 

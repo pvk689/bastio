@@ -321,9 +321,15 @@ func TestFileBackendOverride(t *testing.T) {
 	if err != nil || got != secret {
 		t.Fatalf("Get = %q, %v", got, err)
 	}
-	// The keyring was never touched.
+	// The keyring was never used to store the secret; a best-effort clear of
+	// an older copy is allowed and expected.
 	if b, err := os.ReadFile(marker); err == nil {
-		t.Fatalf("secret-tool was invoked with BASTIO_KEYCHAIN=file: %s", b)
+		if strings.Contains(string(b), "store") {
+			t.Fatalf("secret-tool store was invoked with BASTIO_KEYCHAIN=file: %s", b)
+		}
+	}
+	if got, err := os.ReadFile(filepath.Join(home, "bastio", backendMarkerName)); err != nil || strings.TrimSpace(string(got)) != "file" {
+		t.Fatalf("file backend marker not persisted: %q %v", got, err)
 	}
 	path := filepath.Join(home, "bastio-test", "token")
 	fi, err := os.Stat(path)
@@ -344,7 +350,7 @@ func TestFileBackendOverride(t *testing.T) {
 func TestKeychainEnvRejectsUnknownValue(t *testing.T) {
 	t.Setenv("XDG_CONFIG_HOME", t.TempDir())
 	t.Setenv("PATH", t.TempDir())
-	t.Setenv("BASTIO_KEYCHAIN", "keyring")
+	t.Setenv("BASTIO_KEYCHAIN", "bogus")
 	if err := Set("bastio-test", "token", "x"); err == nil || !strings.Contains(err.Error(), "BASTIO_KEYCHAIN") {
 		t.Fatalf("Set with an invalid BASTIO_KEYCHAIN = %v", err)
 	}
@@ -359,14 +365,23 @@ func TestSudoInvokerUsesUserConfigDir(t *testing.T) {
 	if runtime.GOOS == "darwin" {
 		t.Skip("the file fallback is not the macOS default")
 	}
-	base := t.TempDir()
+	home := t.TempDir()
+	base := filepath.Join(home, ".config")
 	uid, gid := 1000, 1000
 	if os.Geteuid() != 0 {
 		uid, gid = os.Getuid(), os.Getgid()
 	}
-	ident := &invoker.Identity{User: "alice", UID: uid, GID: gid, Home: t.TempDir(), ConfigDir: base}
+	ident := &invoker.Identity{User: "alice", UID: uid, GID: gid, Home: home, ConfigDir: base}
 	invoker.SetActive(ident)
 	t.Cleanup(invoker.Reset)
+	// Simulate the user's earlier `BASTIO_KEYCHAIN=file bastio login`: the
+	// persistent marker makes every later process use the same store.
+	if err := os.MkdirAll(filepath.Join(base, "bastio"), 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(base, "bastio", backendMarkerName), []byte("file\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
 	// A working secret-tool must be ignored under sudo: it would be root's.
 	bin := t.TempDir()
 	marker := filepath.Join(t.TempDir(), "secret-tool.log")
@@ -389,6 +404,141 @@ func TestSudoInvokerUsesUserConfigDir(t *testing.T) {
 	}
 	if b, err := os.ReadFile(marker); err == nil {
 		t.Fatalf("secret-tool ran as root under sudo: %s", b)
+	}
+}
+
+// A user's explicit file login and a later root refresh must share one token;
+// a stale keyring or file copy must never win. This is the reuse-detection
+// trap: user login T0 in file, sudo connect rotates to T1, user status must
+// see T1 (not a keyring T0).
+func TestFileBackendDoesNotDivergeAcrossSudo(t *testing.T) {
+	if runtime.GOOS == "darwin" {
+		t.Skip("the file backend override is exercised on Linux")
+	}
+	home := t.TempDir()
+	base := filepath.Join(home, ".config")
+	t.Setenv("XDG_CONFIG_HOME", base)
+	t.Setenv("PATH", t.TempDir())
+	t.Setenv("BASTIO_KEYCHAIN", "file")
+	invoker.Reset()
+	t.Cleanup(invoker.Reset)
+
+	if err := Set("bastio", "refresh-token", "token-T0"); err != nil {
+		t.Fatal(err)
+	}
+	uid, gid := os.Geteuid(), os.Getegid()
+	if uid == 0 {
+		uid, gid = 1000, 1000
+	}
+	invoker.SetActive(&invoker.Identity{User: "alice", UID: uid, GID: gid, Home: home, ConfigDir: base})
+	t.Setenv("BASTIO_KEYCHAIN", "")
+	if err := Set("bastio", "refresh-token", "token-T1"); err != nil {
+		t.Fatalf("root refresh: %v", err)
+	}
+	if got, err := Get("bastio", "refresh-token"); err != nil || got != "token-T1" {
+		t.Fatalf("root Get = %q, %v; want token-T1", got, err)
+	}
+	invoker.Reset()
+	if got, err := Get("bastio", "refresh-token"); err != nil || got != "token-T1" {
+		t.Fatalf("user Get after root refresh = %q, %v; want token-T1", got, err)
+	}
+	if got, err := os.ReadFile(filepath.Join(base, "bastio", backendMarkerName)); err != nil || strings.TrimSpace(string(got)) != "file" {
+		t.Fatalf("marker = %q, %v", got, err)
+	}
+}
+
+// Root without the persistent file marker must not read a possibly stale file
+// copy: it reports that the keyring is unreachable so the CLI can give the
+// exact login command.
+func TestSudoWithoutFileMarkerRefuses(t *testing.T) {
+	home := t.TempDir()
+	base := filepath.Join(home, ".config")
+	t.Setenv("XDG_CONFIG_HOME", base)
+	t.Setenv("PATH", t.TempDir())
+	t.Setenv("BASTIO_KEYCHAIN", "")
+	invoker.SetActive(&invoker.Identity{User: "alice", UID: os.Geteuid(), GID: os.Getegid(), Home: home, ConfigDir: base})
+	t.Cleanup(invoker.Reset)
+	if err := os.MkdirAll(filepath.Join(base, "bastio"), 0700); err != nil {
+		t.Fatal(err)
+	}
+	// A leftover file token is not trusted without the marker.
+	if err := os.WriteFile(filepath.Join(base, "bastio", "refresh-token"), []byte("stale"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := Get("bastio", "refresh-token"); !errors.Is(err, ErrSudoKeyring) {
+		t.Fatalf("Get under sudo without marker = %v, want ErrSudoKeyring", err)
+	}
+	// Delete still clears the file so a failed session can be cleaned up.
+	if err := Delete("bastio", "refresh-token"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(filepath.Join(base, "bastio", "refresh-token")); !os.IsNotExist(err) {
+		t.Fatalf("file token not deleted: %v", err)
+	}
+}
+
+// The persistent marker is the only bridge between the user's keyring login
+// and root's file-only access. Root never reads the keyring and never reads a
+// stale file without the marker.
+func TestSudoNeverUsesKeyringOrStaleFile(t *testing.T) {
+	if runtime.GOOS != "linux" {
+		t.Skip("secret-tool stub is Linux-only")
+	}
+	bin := t.TempDir()
+	store := t.TempDir()
+	script := `#!/bin/sh
+set -eu
+DB="$KEYCHAIN_TEST_DIR"
+mkdir -p "$DB"
+op="$1"; shift
+svc=""; key=""
+while [ "$#" -gt 0 ]; do
+  case "$1" in
+    --label=*) shift ;;
+    service) svc="$2"; shift 2 ;;
+    key) key="$2"; shift 2 ;;
+    *) shift ;;
+  esac
+done
+f="$DB/$(printf '%s' "$svc" | tr -c 'A-Za-z0-9' '_')_$(printf '%s' "$key" | tr -c 'A-Za-z0-9' '_')"
+case "$op" in
+  store) cat > "$f" ;;
+  lookup) test -f "$f" && cat "$f" ;;
+  clear) rm -f "$f" ;;
+  *) exit 1 ;;
+esac
+`
+	if err := os.WriteFile(filepath.Join(bin, "secret-tool"), []byte(script), 0700); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("KEYCHAIN_TEST_DIR", store)
+	t.Setenv("PATH", bin+string(os.PathListSeparator)+os.Getenv("PATH"))
+	home := t.TempDir()
+	base := filepath.Join(home, ".config")
+	t.Setenv("XDG_CONFIG_HOME", base)
+	t.Setenv("BASTIO_KEYCHAIN", "")
+	invoker.Reset()
+	t.Cleanup(invoker.Reset)
+
+	if err := Set("bastio", "refresh-token", "keyring-T0"); err != nil {
+		t.Fatal(err)
+	}
+	if entries, _ := os.ReadDir(store); len(entries) == 0 {
+		t.Fatal("stub keyring did not receive the user login")
+	}
+	uid, gid := os.Geteuid(), os.Getegid()
+	invoker.SetActive(&invoker.Identity{User: "alice", UID: uid, GID: gid, Home: home, ConfigDir: base})
+	if _, err := Get("bastio", "refresh-token"); !errors.Is(err, ErrSudoKeyring) {
+		t.Fatalf("root read the keyring or a stale file: %v", err)
+	}
+	invoker.Reset()
+	t.Setenv("BASTIO_KEYCHAIN", "file")
+	if err := Set("bastio", "refresh-token", "file-T1"); err != nil {
+		t.Fatal(err)
+	}
+	invoker.SetActive(&invoker.Identity{User: "alice", UID: uid, GID: gid, Home: home, ConfigDir: base})
+	if got, err := Get("bastio", "refresh-token"); err != nil || got != "file-T1" {
+		t.Fatalf("root Get after file login = %q, %v; want file-T1", got, err)
 	}
 }
 

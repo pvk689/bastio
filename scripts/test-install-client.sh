@@ -15,7 +15,8 @@ check() { if "$@"; then ok "$*"; else fail "$*"; fi; }
 file_mode() { if stat -c '%a' "$1" >/dev/null 2>&1; then stat -c '%a' "$1"; else stat -f '%Lp' "$1"; fi; }
 file_owner() { if stat -c '%u:%g' "$1" >/dev/null 2>&1; then stat -c '%u:%g' "$1"; else stat -f '%u:%g' "$1"; fi; }
 
-mkdir -p "$TMP/stub" "$TMP/pack/bin" "$TMP/gh-latest" "$TMP/gh-pinned" "$TMP/gh-bad" "$TMP/gh-link"
+mkdir -p "$TMP/stub" "$TMP/pack/bin" "$TMP/gh-latest" "$TMP/gh-pinned" "$TMP/gh-bad" "$TMP/gh-link" \
+  "$TMP/gh-traversal" "$TMP/gh-hardlink"
 chmod 0755 "$TMP"
 
 # A stand-in binary: the installer only copies the file.
@@ -47,6 +48,37 @@ make_release "$TMP/gh-latest"
 make_release "$TMP/gh-pinned"
 make_release "$TMP/gh-link" symlink
 make_release "$TMP/gh-bad"
+
+# Archive with "../" and an absolute member, plus a valid binary so only the
+# path check can reject it.
+python3 - "$TMP/gh-traversal/$ASSET" "$TMP/pack/bin/bastio" <<'PY'
+import io, sys, tarfile
+with tarfile.open(sys.argv[1], "w:gz") as t:
+    for name in ("../evil", "/abs/evil"):
+        info = tarfile.TarInfo(name)
+        info.size = 1
+        t.addfile(info, io.BytesIO(b"x"))
+    data = open(sys.argv[2], "rb").read()
+    info = tarfile.TarInfo("./bin/bastio")
+    info.size = len(data)
+    t.addfile(info, io.BytesIO(data))
+PY
+(cd "$TMP/gh-traversal" && sha256sum "$ASSET" > "$ASSET.sha256")
+
+# Archive with a hardlink member.
+python3 - "$TMP/gh-hardlink/$ASSET" "$TMP/pack/bin/bastio" <<'PY'
+import io, sys, tarfile
+with tarfile.open(sys.argv[1], "w:gz") as t:
+    data = open(sys.argv[2], "rb").read()
+    info = tarfile.TarInfo("./bin/bastio")
+    info.size = len(data)
+    t.addfile(info, io.BytesIO(data))
+    link = tarfile.TarInfo("./bin/hard")
+    link.type = tarfile.LNKTYPE
+    link.linkname = "./bin/bastio"
+    t.addfile(link)
+PY
+(cd "$TMP/gh-hardlink" && sha256sum "$ASSET" > "$ASSET.sha256")
 printf '0000000000000000000000000000000000000000000000000000000000000000  %s\n' "$ASSET" \
   > "$TMP/gh-bad/$ASSET.sha256"
 
@@ -147,13 +179,31 @@ else
 fi
 [ ! -e "$PREFIX4/bin/bastio" ] && ok 'nothing installed from the unsafe archive' || fail 'nothing installed from the unsafe archive'
 
+printf '\n=== archive traversal and hardlink are rejected ===\n'
+PREFIX_T="$TMP/prefix-traversal"
+if run_install "$TMP/gh-traversal" "$PREFIX_T" >"$TMP/out-traversal" 2>&1; then
+  fail 'traversal archive rejected'
+else
+  grep -q 'unsafe path' "$TMP/out-traversal" && ok 'traversal archive rejected' || fail 'traversal archive rejected'
+fi
+[ ! -e "$PREFIX_T/bin/bastio" ] && ok 'nothing installed from the traversal archive' || fail 'nothing installed from the traversal archive'
+PREFIX_H="$TMP/prefix-hardlink"
+if run_install "$TMP/gh-hardlink" "$PREFIX_H" >"$TMP/out-hardlink" 2>&1; then
+  fail 'hardlink archive rejected'
+else
+  grep -q 'link entry' "$TMP/out-hardlink" && ok 'hardlink archive rejected' || fail 'hardlink archive rejected'
+fi
+[ ! -e "$PREFIX_H/bin/bastio" ] && ok 'nothing installed from the hardlink archive' || fail 'nothing installed from the hardlink archive'
+
 printf '\n=== unsafe version is rejected before downloading ===\n'
 : > "$BASTIO_TEST_LOG"
-if run_install "$TMP/gh-latest" "$TMP/prefix5" '../latest' >"$TMP/out5" 2>&1; then
-  fail 'unsafe version rejected'
-else
-  grep -q 'invalid BASTIO_VERSION' "$TMP/out5" && ok 'unsafe version rejected' || fail 'unsafe version rejected'
-fi
+for bad_version in '../latest' '..' '.'; do
+  if run_install "$TMP/gh-latest" "$TMP/prefix5" "$bad_version" >"$TMP/out5" 2>&1; then
+    fail "unsafe version rejected: $bad_version"
+  else
+    grep -q 'invalid BASTIO_VERSION' "$TMP/out5" && ok "unsafe version rejected: $bad_version" || fail "unsafe version rejected: $bad_version"
+  fi
+done
 [ ! -s "$BASTIO_TEST_LOG" ] && ok 'invalid version caused no download' || fail 'invalid version caused no download'
 
 printf '\n=== non-root refuses and points at sudo ===\n'

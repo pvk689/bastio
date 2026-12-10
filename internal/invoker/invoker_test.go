@@ -66,25 +66,18 @@ func TestDetectSudoUsesInvokingUser(t *testing.T) {
 		t.Fatalf("home/config = %q/%q", got.Home, got.ConfigDir)
 	}
 
-	// An absolute XDG_CONFIG_HOME in the sudo environment is honoured; a
-	// relative one is ignored (os.UserConfigDir rejects it too).
-	got, err = Detect(envFrom(map[string]string{
-		"SUDO_USER": "alice", "XDG_CONFIG_HOME": "/srv/alice-config",
-	}), 0, lookup, "linux")
-	if err != nil {
-		t.Fatal(err)
-	}
-	if got.ConfigDir != "/srv/alice-config" {
-		t.Fatalf("XDG config dir = %q", got.ConfigDir)
-	}
-	got, err = Detect(envFrom(map[string]string{
-		"SUDO_USER": "alice", "XDG_CONFIG_HOME": "relative/dir",
-	}), 0, lookup, "linux")
-	if err != nil {
-		t.Fatal(err)
-	}
-	if got.ConfigDir != "/home/alice/.config" {
-		t.Fatalf("relative XDG leaked into the config dir: %q", got.ConfigDir)
+	// XDG_CONFIG_HOME is never trusted under sudo: it comes from the caller's
+	// environment and could point at /etc or another user's home.
+	for _, xdg := range []string{"/srv/alice-config", "/etc", "relative/dir"} {
+		got, err = Detect(envFrom(map[string]string{
+			"SUDO_USER": "alice", "XDG_CONFIG_HOME": xdg,
+		}), 0, lookup, "linux")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got.ConfigDir != "/home/alice/.config" {
+			t.Fatalf("XDG_CONFIG_HOME=%q leaked into the sudo config dir: %q", xdg, got.ConfigDir)
+		}
 	}
 
 	// macOS keeps os.UserConfigDir's layout.
@@ -161,6 +154,27 @@ func TestActivateCaches(t *testing.T) {
 	}
 }
 
+// A symlinked ~/.config pointing outside the home must never become a root
+// write target (XDG is ignored, but the home layout itself can be tampered).
+func TestCheckPathRejectsSymlinkOutsideHome(t *testing.T) {
+	home := t.TempDir()
+	outside := t.TempDir()
+	if err := os.Symlink(outside, filepath.Join(home, ".config")); err != nil {
+		t.Fatal(err)
+	}
+	ident := &Identity{User: "alice", UID: 1000, GID: 1000, Home: home}
+	path := filepath.Join(home, ".config", "bastio")
+	if err := ident.CheckPath(path); err == nil {
+		t.Fatal("CheckPath accepted a symlink outside home")
+	}
+	if err := ident.MkdirAll(path, 0700); err == nil {
+		t.Fatal("MkdirAll accepted a symlink outside home")
+	}
+	if _, err := os.Stat(filepath.Join(outside, "bastio")); !os.IsNotExist(err) {
+		t.Fatalf("root created a directory outside the user's home: %v", err)
+	}
+}
+
 // Adopt gives new files to SUDO_UID:SUDO_GID. The test is skipped when the
 // process cannot chown (GitHub's unit-test runner is not root).
 func TestAdoptAndMkdirAll(t *testing.T) {
@@ -169,6 +183,7 @@ func TestAdoptAndMkdirAll(t *testing.T) {
 	}
 	ident := &Identity{User: "alice", UID: 1000, GID: 1000}
 	base := t.TempDir()
+	ident.Home = base
 	dir := filepath.Join(base, "a", "b")
 	if err := ident.MkdirAll(dir, 0700); err != nil {
 		t.Fatal(err)

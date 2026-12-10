@@ -42,7 +42,40 @@ func cliEnv(t *testing.T) string {
 	t.Setenv("BASTIO_KEYCHAIN", "")
 	invoker.Reset()
 	t.Cleanup(invoker.Reset)
+	// Teardown tests simulate root and an empty privileged-state directory;
+	// the new security model never trusts user state for a privileged action.
+	oldEUID := currentEUID
+	currentEUID = func() int { return 0 }
+	t.Cleanup(func() { currentEUID = oldEUID })
+	oldRoot := privStateRoot
+	privStateRoot = t.TempDir()
+	t.Cleanup(func() { privStateRoot = oldRoot })
+	oldExists := interfaceExists
+	interfaceExists = func(string) bool { return false }
+	t.Cleanup(func() { interfaceExists = oldExists })
+	oldVerify := verifyWireGuardDevice
+	verifyWireGuardDevice = func(string, string) error { return nil }
+	t.Cleanup(func() { verifyWireGuardDevice = oldVerify })
 	return filepath.Join(dir, "bastio")
+}
+
+// testPrivState writes the root-owned record for st and pretends its
+// interfaces exist, so tests exercise the verified teardown commands.
+func testPrivState(t *testing.T, st state) {
+	t.Helper()
+	pub := st.PublicKey
+	if _, err := wgtypes.ParseKey(pub); err != nil {
+		key, err := wgtypes.GeneratePrivateKey()
+		if err != nil {
+			t.Fatal(err)
+		}
+		pub = key.PublicKey().String()
+	}
+	ps := privSession{PublicKey: pub, AssignedIP: st.AssignedIP, Profiles: stateProfiles(st)}
+	if err := savePrivSession(privUID(), ps); err != nil {
+		t.Fatal(err)
+	}
+	interfaceExists = func(string) bool { return true }
 }
 
 func TestSessionLockExclusiveAndStale(t *testing.T) {
@@ -893,6 +926,7 @@ func TestDisconnectTearsDownEveryProfile(t *testing.T) {
 
 func TestLogoutTearsDownEveryProfile(t *testing.T) {
 	cliEnv(t)
+	fakeNet(t)
 	var mu sync.Mutex
 	var paths []string
 	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -904,15 +938,17 @@ func TestLogoutTearsDownEveryProfile(t *testing.T) {
 	}))
 	defer ts.Close()
 	t.Setenv("BASTIO_API_URL", ts.URL)
-	if err := saveState(state{
+	connected := state{
 		AccessToken: "valid", ExpiresAt: time.Now().Add(time.Hour),
 		Connected: true, PublicKey: "peer", AssignedIP: "10.43.0.4/32", Interface: "wg0",
 		Profiles: []stateProfile{
 			{Index: 0, Interface: "wg0"}, {Index: 1, Interface: "wg1"},
 		},
-	}); err != nil {
+	}
+	if err := saveState(connected); err != nil {
 		t.Fatal(err)
 	}
+	testPrivState(t, connected)
 
 	var stderr strings.Builder
 	cmd := logoutCmd()

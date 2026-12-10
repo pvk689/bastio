@@ -33,6 +33,7 @@ DP_IDP="http://$DP_BR_IP:8089"
 DP_ADMIN_JWT_SECRET="$(openssl rand -hex 32)"
 DP_SRV_PIDS=()
 DP_SUDO_USER=""
+DP_SUDO_UID=""
 
 dp_teardown() {
   local rc=$?
@@ -51,6 +52,8 @@ dp_teardown() {
   ip route del 10.42.0.0/24 2>/dev/null
   ip -6 route del "$DP_TUNNEL6" via "$DP_GW6" dev "$DP_BR" 2>/dev/null || true
   if [ -n "${DP_SUDO_USER:-}" ]; then userdel "$DP_SUDO_USER" 2>/dev/null || true; fi
+  if [ -n "${DP_SUDO_UID:-}" ]; then rm -rf "/run/bastio/$DP_SUDO_UID" 2>/dev/null || true; fi
+  rmdir /run/bastio 2>/dev/null || true
   [ -n "${DP_OLD_FORWARD:-}" ] && sysctl -w net.ipv4.ip_forward="$DP_OLD_FORWARD" >/dev/null 2>&1
   [ -n "${DP_OLD_RPF:-}" ] && sysctl -w net.ipv4.conf.all.rp_filter="$DP_OLD_RPF" >/dev/null 2>&1
   e2e_services_down
@@ -541,17 +544,39 @@ dp_as_user "$DP_SUDO_HOME" env BASTIO_KEYCHAIN=file "$E2E_BIN/bastio" login --co
   || e2e_fail "user login failed: $(cat "$E2E_BIN/sudo-login.log")"
 e2e_assert "the test user signs in without sudo" e2e_contains "$(cat "$E2E_BIN/sudo-login.log")" 'Logged in'
 
-# Root connect with SUDO_USER/SUDO_UID/SUDO_GID and root's own HOME: the CLI
-# must resolve the invoking user and never write /root/.config/bastio.
+# The persistent file backend is what makes `sudo connect` read the same
+# token the user's login wrote, instead of a separate keyring copy (C3).
+DP_MARKER="$DP_CFG/keychain-backend"
+e2e_assert "the file keychain backend is persisted" test -f "$DP_MARKER"
+e2e_assert "the backend marker says file" test "$(cat "$DP_MARKER")" = file
+e2e_assert "the backend marker is owned by the user"   test "$(stat -c '%u:%g' "$DP_MARKER")" = "$DP_SUDO_UID:$DP_SUDO_GID"
+
+# Root connect with SUDO_USER/SUDO_UID/SUDO_GID, root's own HOME and an
+# XDG_CONFIG_HOME pointing outside the user's home. Root must ignore XDG and
+# use the invoking user's config (C1); an evil XDG must stay untouched.
+EVIL_XDG="$E2E_BIN/evil-xdg"
+mkdir -p "$EVIL_XDG"
+chmod 0700 "$EVIL_XDG"
 ip netns exec "$DP_NS_CLI" env \
   SUDO_USER="$DP_SUDO_USER" SUDO_UID="$DP_SUDO_UID" SUDO_GID="$DP_SUDO_GID" \
-  HOME="$E2E_BIN/root-home" XDG_CONFIG_HOME= \
+  HOME="$E2E_BIN/root-home" XDG_CONFIG_HOME="$EVIL_XDG" \
   BASTIO_ALLOW_INSECURE_HTTP=1 BASTIO_API_URL="$DP_API" \
   "$E2E_BIN/bastio" connect >"$E2E_BIN/sudo-connect.log" 2>&1 \
   || e2e_fail "sudo connect failed: $(cat "$E2E_BIN/sudo-connect.log")"
 e2e_assert "sudo connect establishes the tunnel" e2e_contains "$(cat "$E2E_BIN/sudo-connect.log")" 'Connected'
 e2e_assert "sudo connect never writes root's config directory" \
   test ! -e "$E2E_BIN/root-home/.config/bastio"
+e2e_assert "sudo connect ignores an XDG_CONFIG_HOME outside the user's home" \
+  test ! -e "$EVIL_XDG/bastio"
+
+# The root-only teardown record must exist, be 0600 root:root, and never be in
+# the user's writable config directory.
+DP_PRIV="/run/bastio/$DP_SUDO_UID/session.json"
+e2e_assert "root connect writes the privileged teardown record" test -f "$DP_PRIV"
+e2e_assert "the privileged record is owned by root" \
+  test "$(stat -c '%u:%g' "$DP_PRIV")" = 0:0
+e2e_assert "the privileged record is 0600" test "$(stat -c '%a' "$DP_PRIV")" = 600
+
 for f in state.json wg.key wg.conf refresh-token; do
   e2e_assert "$f exists in the invoking user's config" test -f "$DP_CFG/$f"
   e2e_assert "$f is owned by the invoking user" \
@@ -592,23 +617,79 @@ e2e_assert "the rotated refresh token is still owned by the user" \
 e2e_assert "the rotated state is still owned by the user" \
   test "$(stat -c '%u:%g' "$DP_CFG/state.json")" = "$DP_SUDO_UID:$DP_SUDO_GID"
 
-# Non-root disconnect: state files are writable, the session and peer are
-# revoked, and the local files are cleared. Removing the WireGuard device
-# itself still needs root, so the leftover interface is deleted below.
-DP_DISC=$(dp_as_user "$DP_SUDO_HOME" "$E2E_BIN/bastio" disconnect 2>&1) \
-  || e2e_fail "non-root disconnect failed: $DP_DISC"
+# A non-root disconnect must fail before revoking or clearing anything while
+# the device is up (M4); root owns the teardown.
+if DP_DISC=$(dp_as_user "$DP_SUDO_HOME" "$E2E_BIN/bastio" disconnect 2>&1); then
+  e2e_fail "non-root disconnect succeeded while the tunnel was up"
+fi
 printf '%s\n' "$DP_DISC"
-e2e_assert "non-root disconnect revokes the session" e2e_contains "$DP_DISC" 'Disconnected'
-e2e_assert "non-root disconnect explains that the device needs root" \
-  e2e_contains "$DP_DISC" "sudo ip link del wg0"
-e2e_assert "non-root disconnect cleared the connection record" python3 -c \
+e2e_assert "non-root disconnect requires sudo" e2e_contains "$DP_DISC" 'sudo bastio disconnect'
+e2e_assert "non-root disconnect keeps the connection record" python3 -c \
+  'import json,sys; d=json.load(open(sys.argv[1])); assert d.get("connected") is True and d.get("public_key")' \
+  "$DP_CFG/state.json"
+e2e_assert "non-root disconnect leaves the device for root" \
+  bash -c "ip netns exec \"$DP_NS_CLI\" ip link show wg0 >/dev/null"
+
+# Tampered user state (eth0 + fake original gateway) without the root-owned
+# record must be refused: root deletes no link and rewrites no default route.
+cp -p "$DP_PRIV" "$E2E_BIN/priv.backup"
+cp -p "$DP_CFG/state.json" "$E2E_BIN/state.backup"
+rm -f "$DP_PRIV"
+python3 - "$DP_CFG/state.json" <<'PY'
+import json, sys
+path = sys.argv[1]
+state = json.load(open(path))
+state["interface"] = "eth0"
+state["profiles"] = [{
+    "index": 0, "interface": "eth0", "public_key": state.get("public_key", ""),
+    "assigned_ip": state.get("assigned_ip", ""), "orig_gateway4": "10.99.0.1",
+    "orig_dev4": "dp-cli-veth",
+}]
+json.dump(state, open(path, "w"))
+PY
+ip netns exec "$DP_NS_CLI" ip link add eth0 type dummy
+ip netns exec "$DP_NS_CLI" ip link set eth0 up
+ip netns exec "$DP_NS_CLI" ip route replace default dev eth0
+ROUTE_BEFORE=$(ip netns exec "$DP_NS_CLI" ip route show default)
+if TAMPER=$(ip netns exec "$DP_NS_CLI" env \
+    SUDO_USER="$DP_SUDO_USER" SUDO_UID="$DP_SUDO_UID" SUDO_GID="$DP_SUDO_GID" \
+    HOME="$E2E_BIN/root-home" BASTIO_ALLOW_INSECURE_HTTP=1 BASTIO_API_URL="$DP_API" \
+    "$E2E_BIN/bastio" disconnect 2>&1); then
+  e2e_fail "root disconnect acted on tampered state"
+fi
+printf '%s\n' "$TAMPER"
+e2e_assert "root disconnect refuses tampered state without the privileged record" \
+  e2e_contains "$TAMPER" 'root-owned session record'
+e2e_assert "the refusal names the sudo cleanup" e2e_contains "$TAMPER" 'sudo ip link del eth0'
+e2e_assert "root did not delete the tampered interface" \
+  bash -c "ip netns exec \"$DP_NS_CLI\" ip link show eth0 >/dev/null"
+e2e_assert "root did not rewrite the default route" \
+  test "$(ip netns exec "$DP_NS_CLI" ip route show default)" = "$ROUTE_BEFORE"
+ip netns exec "$DP_NS_CLI" ip route del default dev eth0 2>/dev/null || true
+ip netns exec "$DP_NS_CLI" ip link del eth0 2>/dev/null || true
+
+# Restore the real records; the verified root teardown uses only the root-owned
+# record, never the user state, and finishes the job.
+cp -p "$E2E_BIN/state.backup" "$DP_CFG/state.json"
+mkdir -p "$(dirname "$DP_PRIV")"
+cp -p "$E2E_BIN/priv.backup" "$DP_PRIV"
+ROOT_DISC=$(ip netns exec "$DP_NS_CLI" env \
+  SUDO_USER="$DP_SUDO_USER" SUDO_UID="$DP_SUDO_UID" SUDO_GID="$DP_SUDO_GID" \
+  HOME="$E2E_BIN/root-home" BASTIO_ALLOW_INSECURE_HTTP=1 BASTIO_API_URL="$DP_API" \
+  "$E2E_BIN/bastio" disconnect 2>&1) \
+  || e2e_fail "root disconnect failed: $ROOT_DISC"
+printf '%s\n' "$ROOT_DISC"
+e2e_assert "root disconnect revokes the session" e2e_contains "$ROOT_DISC" 'Disconnected'
+e2e_assert "root disconnect removes the device" \
+  test -z "$(ip netns exec "$DP_NS_CLI" ip link show wg0 2>/dev/null)"
+e2e_assert "root disconnect clears the connection record" python3 -c \
   'import json,sys; d=json.load(open(sys.argv[1])); assert d.get("public_key","")=="" and d.get("connected") is False' \
   "$DP_CFG/state.json"
-e2e_assert "non-root disconnect removed the peer" \
+e2e_assert "root disconnect removes the privileged record" test ! -e "$DP_PRIV"
+e2e_assert "root disconnect removed the peer" \
   test "$(e2e_sql "SELECT count(*) FROM peers WHERE public_key='$DP_SUDO_PUB';")" = 0
-e2e_assert "non-root disconnect released the lease" \
+e2e_assert "root disconnect released the lease" \
   test -z "$(e2e_redis --scan --pattern 'iplease:*')"
-ip netns exec "$DP_NS_CLI" ip link del wg0 2>/dev/null || true
 
 userdel "$DP_SUDO_USER" || e2e_fail "cannot remove the throwaway test user"
 DP_SUDO_USER=""

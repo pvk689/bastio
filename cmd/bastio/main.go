@@ -75,6 +75,39 @@ var (
 	errNoSession = errors.New("no active session")
 )
 
+// currentEUID is injectable so unit tests can exercise the root-only teardown
+// guard on a non-root CI runner.
+var currentEUID = os.Geteuid
+
+// privStateEnabled gates the root-owned teardown record to the verified Linux
+// data plane. The macOS/Windows userland clients keep their previous teardown
+// path and have no /run/bastio.
+var privStateEnabled = runtime.GOOS == "linux"
+
+// writeFileNoFollow writes path without following a final symlink, tightens the
+// mode and fsyncs. A user-controlled wg.key/wg.conf symlink must never make root
+// truncate an arbitrary file.
+func writeFileNoFollow(path string, data []byte, perm os.FileMode) error {
+	f, err := openNoFollow(path, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, perm)
+	if err != nil {
+		return err
+	}
+	fail := func(err error) error {
+		_ = f.Close()
+		return err
+	}
+	if err := f.Chmod(perm); err != nil {
+		return fail(err)
+	}
+	if _, err := f.Write(data); err != nil {
+		return fail(err)
+	}
+	if err := f.Sync(); err != nil {
+		return fail(err)
+	}
+	return f.Close()
+}
+
 // sessionGoneError reports that the server-side session can no longer be
 // used (revoked, expired, reuse detected).
 type sessionGoneError struct{ msg string }
@@ -272,7 +305,7 @@ func newRootCmd() *cobra.Command {
 		// Resolve a sudo invoker before any command touches config/state.
 		// `bastio --version` and `--help` do not need it and still work.
 		PersistentPreRunE: func(cmd *cobra.Command, args []string) error {
-			return prepareInvoker()
+			return prepareInvoker(cmd.ErrOrStderr())
 		},
 	}
 	root.PersistentFlags().BoolVar(&jsonOutput, "json", false, "print JSON for scripts")
@@ -318,9 +351,11 @@ func configDir() string {
 // prepareInvoker resolves the user behind sudo and hands their config
 // directory back to them. It runs before any command reads or writes state, so
 // `sudo bastio status` also repairs a directory left root-owned by an older
-// client. A user that cannot be resolved fails the command instead of silently
-// falling back to root's own ~/.config/bastio.
-func prepareInvoker() error {
+// client. It only adopts real files under the invoking user's home that are
+// still owned by root: a symlink or another user's file is never followed.
+// Ownership repairs are best-effort (a warning) because a read-only command
+// may still work; an unsafe (symlinked) config directory is a hard error.
+func prepareInvoker(warn io.Writer) error {
 	if err := invoker.Activate(); err != nil {
 		return err
 	}
@@ -329,25 +364,67 @@ func prepareInvoker() error {
 		return nil
 	}
 	dir := configDir()
-	if _, err := os.Lstat(dir); err != nil {
+	fi, err := os.Lstat(dir)
+	if err != nil {
 		if os.IsNotExist(err) {
-			return nil
+			// The leaf does not exist yet; still refuse a parent symlink
+			// that points outside the user's home before any command reads
+			// or writes through it.
+			return inv.CheckPath(dir)
 		}
 		return fmt.Errorf("inspect %s: %w", dir, err)
 	}
-	if err := inv.Adopt(dir); err != nil {
+	if fi.Mode()&os.ModeSymlink != 0 || !fi.IsDir() {
+		return fmt.Errorf("refusing to use %s: it is not a real directory (symlinks are not followed when root writes for a user)", dir)
+	}
+	if err := inv.CheckPath(dir); err != nil {
 		return err
 	}
-	for _, name := range []string{"state.json", "state.json.corrupt", "config.yaml", "wg.key", "state.lock", "refresh.lock"} {
-		inv.AdoptIfExists(filepath.Join(dir, name))
+	if uid, _, ok := fileOwner(fi); ok {
+		if uid != 0 && uid != inv.UID {
+			return fmt.Errorf("refusing to use %s: it belongs to uid %d, not root or user %s", dir, uid, inv.User)
+		}
+		if uid == 0 {
+			if err := inv.Adopt(dir); err != nil {
+				fmt.Fprintln(warn, "warning:", err)
+			}
+		}
+	}
+	// The parent (~/.config or ~/Library/Application Support) must be
+	// traversable by the user too; a root-created one is repaired as well.
+	base := filepath.Dir(dir)
+	if bfi, err := os.Lstat(base); err == nil && bfi.IsDir() && bfi.Mode()&os.ModeSymlink == 0 {
+		if uid, _, ok := fileOwner(bfi); ok && uid == 0 {
+			if err := inv.Adopt(base); err != nil {
+				fmt.Fprintln(warn, "warning:", err)
+			}
+		}
+	}
+	for _, name := range []string{"state.json", "state.json.corrupt", "config.yaml", "wg.key", "state.lock", "refresh.lock", "keychain-backend"} {
+		adoptRootOwnedFile(inv, warn, filepath.Join(dir, name))
 	}
 	if matches, err := filepath.Glob(filepath.Join(dir, "wg*.conf")); err == nil {
 		for _, path := range matches {
-			inv.AdoptIfExists(path)
+			adoptRootOwnedFile(inv, warn, path)
 		}
 	}
 	keychain.AdoptInvokerFiles(serviceName, refreshKey)
 	return nil
+}
+
+// adoptRootOwnedFile hands a regular file still owned by root to the invoking
+// user. Symlinks, devices and user-owned files are left untouched.
+func adoptRootOwnedFile(inv *invoker.Identity, warn io.Writer, path string) {
+	fi, err := os.Lstat(path)
+	if err != nil || !fi.Mode().IsRegular() {
+		return
+	}
+	if uid, _, ok := fileOwner(fi); !ok || uid != 0 {
+		return
+	}
+	if err := inv.Adopt(path); err != nil {
+		fmt.Fprintln(warn, "warning:", err)
+	}
 }
 
 func apiURL() string {
@@ -428,6 +505,11 @@ func saveState(st state) error {
 		_ = os.Remove(name)
 		return err
 	}
+	// Hand the temp file to the invoking user before writing any token into
+	// it: a crash must not leave a root-owned state file behind.
+	if err := invoker.Adopt(name); err != nil {
+		return fail(err)
+	}
 	if err := tmp.Chmod(0600); err != nil {
 		return fail(err)
 	}
@@ -438,12 +520,6 @@ func saveState(st state) error {
 		return fail(err)
 	}
 	if err := tmp.Close(); err != nil {
-		_ = os.Remove(name)
-		return err
-	}
-	// Give the replacement to the invoking user before it becomes state.json:
-	// root-owned state would break the user's own `bastio status`.
-	if err := invoker.Adopt(name); err != nil {
 		_ = os.Remove(name)
 		return err
 	}
@@ -544,10 +620,7 @@ func newKeyPair() (wgtypes.Key, string, error) {
 		return wgtypes.Key{}, "", err
 	}
 	path := filepath.Join(dir, "wg.key")
-	if err := os.WriteFile(path, []byte(k.String()+"\n"), 0600); err != nil {
-		return wgtypes.Key{}, "", err
-	}
-	if err := os.Chmod(path, 0600); err != nil {
+	if err := writeFileNoFollow(path, []byte(k.String()+"\n"), 0600); err != nil {
 		return wgtypes.Key{}, "", err
 	}
 	if err := invoker.Adopt(path); err != nil {
@@ -566,6 +639,9 @@ func newKeyPair() (wgtypes.Key, string, error) {
 func rollbackConnect(ctx context.Context, errOut io.Writer, c *client.Client,
 	access, publicKey, assignedIP string, created []stateProfile, dry bool, cause error) error {
 	var problems []string
+	if !dry && privStateEnabled {
+		_ = removePrivSession(privUID())
+	}
 	if !dry && len(created) > 0 {
 		// Teardown output belongs on stderr: stdout stays script-friendly.
 		if err := downState(ctx, errOut, state{Profiles: created}, false); err != nil {
@@ -667,7 +743,21 @@ func logoutCmd() *cobra.Command {
 		Short: "Revoke tokens and clear local session",
 		RunE: func(cmd *cobra.Command, args []string) error {
 			ctx := cmd.Context()
+			uid := privUID()
+			var ps privSession
+			privErr := error(os.ErrNotExist)
+			if privStateEnabled && currentEUID() == 0 {
+				ps, privErr = loadPrivSession(uid)
+			}
 			st := loadState()
+			if privErr == nil {
+				// The root-owned record is authoritative for the peer identity;
+				// user state may have been edited.
+				st.PublicKey, st.AssignedIP = ps.PublicKey, ps.AssignedIP
+				st.Profiles = ps.Profiles
+				st.Interface = ps.Profiles[0].Interface
+				st.Connected = true
+			}
 			refresh, refreshErr := loadRefreshToken()
 			shouldRevoke := st.AccessToken != "" || refreshErr == nil
 			warn := cmd.ErrOrStderr()
@@ -678,8 +768,31 @@ func logoutCmd() *cobra.Command {
 			// session already expired, was revoked, or the user was disabled.
 			// Every profile has its own interface, so all of them come down.
 			if st.Connected || st.PublicKey != "" || st.AssignedIP != "" || st.Interface != "" || len(st.Profiles) > 0 {
-				if err := downState(ctx, cmd.ErrOrStderr(), st, false); err != nil {
-					fmt.Fprintln(warn, "warning: teardown:", err)
+				if privStateEnabled && currentEUID() != 0 {
+					if st.Connected || len(liveRecordedInterfaces(st)) > 0 {
+						return fmt.Errorf("the tunnel is up; run 'sudo bastio logout' to remove it and revoke the session\nhint: deleting the WireGuard device needs root, and sudo reads the root-owned teardown record")
+					}
+				}
+				switch {
+				case !privStateEnabled:
+					if err := downState(ctx, cmd.ErrOrStderr(), st, false); err != nil {
+						fmt.Fprintln(warn, "warning: teardown:", err)
+					}
+				case privErr == nil:
+					if err := verifiedTeardown(ctx, cmd.ErrOrStderr(), ps, false); err != nil {
+						return fmt.Errorf("logout: local teardown: %w\nhint: fix the interface or remove it manually with 'sudo ip link del <iface>', then retry; the session is kept", err)
+					}
+				case errors.Is(privErr, os.ErrNotExist):
+					if st.Connected {
+						if live := liveRecordedInterfaces(st); len(live) > 0 {
+							return fmt.Errorf("logout: refusing to tear down %s without the root-owned session record\nhint: remove it manually with 'sudo ip link del %s', then retry 'sudo bastio login'", strings.Join(live, ", "), live[0])
+						}
+					} else {
+						// A dry-run/stale record never created a live device.
+						_ = downState(ctx, cmd.ErrOrStderr(), st, true)
+					}
+				default:
+					return fmt.Errorf("read the privileged session record: %w", privErr)
 				}
 				if st.PublicKey != "" || st.AssignedIP != "" {
 					c := newClient()
@@ -710,6 +823,11 @@ func logoutCmd() *cobra.Command {
 			}
 			_ = keychain.Delete(serviceName, refreshKey)
 			clearState()
+			if privStateEnabled && currentEUID() == 0 {
+				if err := removePrivSession(uid); err != nil {
+					fmt.Fprintln(warn, "warning: could not remove the privileged session record:", err)
+				}
+			}
 			if jsonOutput {
 				return printJSON(cmd, map[string]any{"logged_out": true})
 			}
@@ -734,15 +852,45 @@ func connectionStatePresent(st state) bool {
 // replacement and keeps state.json so the user can retry.
 func replaceExistingSession(ctx context.Context, cmd *cobra.Command, c *client.Client, st state) error {
 	fmt.Fprintln(cmd.ErrOrStderr(), "Replacing the existing tunnel...")
-	// A dry-run state never created an interface: render the teardown commands
-	// instead of deleting a device that may belong to something else. The
-	// server-side peer is removed either way.
-	if err := downState(ctx, cmd.ErrOrStderr(), st, !st.Connected); err != nil {
-		return fmt.Errorf("replace existing tunnel: local teardown: %w", err)
+	var ps privSession
+	privErr := error(os.ErrNotExist)
+	if privStateEnabled && currentEUID() == 0 {
+		ps, privErr = loadPrivSession(privUID())
+	}
+	switch {
+	case !privStateEnabled:
+		if err := downState(ctx, cmd.ErrOrStderr(), st, !st.Connected); err != nil {
+			return fmt.Errorf("replace existing tunnel: local teardown: %w", err)
+		}
+	case privErr == nil:
+		// Root-owned teardown data: verify each interface is WireGuard with
+		// this session's key before deleting it or touching routes.
+		if err := verifiedTeardown(ctx, cmd.ErrOrStderr(), ps, false); err != nil {
+			return fmt.Errorf("replace existing tunnel: local teardown: %w", err)
+		}
+	case errors.Is(privErr, os.ErrNotExist):
+		if st.Connected {
+			if live := liveRecordedInterfaces(st); len(live) > 0 {
+				return fmt.Errorf("replace existing tunnel: refusing to tear down %s without the root-owned session record\nhint: remove it manually with 'sudo ip link del %s' and retry 'sudo bastio connect'", strings.Join(live, ", "), live[0])
+			}
+			// The interface is already gone; only the server session and the
+			// user's records remain.
+		} else {
+			// A dry-run state never created an interface: render the
+			// teardown commands instead of deleting an unrelated device.
+			if err := downState(ctx, cmd.ErrOrStderr(), st, true); err != nil {
+				return fmt.Errorf("replace existing tunnel: local teardown: %w", err)
+			}
+		}
+	default:
+		return fmt.Errorf("replace existing tunnel: %w", privErr)
 	}
 	publicKey, assignedIP := st.PublicKey, st.AssignedIP
 	if publicKey == "" && len(st.Profiles) > 0 {
 		publicKey, assignedIP = st.Profiles[0].PublicKey, st.Profiles[0].AssignedIP
+	}
+	if privErr == nil && ps.PublicKey != "" {
+		publicKey, assignedIP = ps.PublicKey, ps.AssignedIP
 	}
 	if publicKey != "" || assignedIP != "" {
 		access, err := ensureAccess(ctx, c, &st)
@@ -771,6 +919,11 @@ func replaceExistingSession(ctx context.Context, cmd *cobra.Command, c *client.C
 	}); err != nil {
 		return err
 	}
+	if privStateEnabled && currentEUID() == 0 {
+		if err := removePrivSession(privUID()); err != nil {
+			fmt.Fprintln(cmd.ErrOrStderr(), "warning: could not remove the privileged session record:", err)
+		}
+	}
 	removeProfileConfigs()
 	fmt.Fprintln(cmd.ErrOrStderr(), "Previous tunnel replaced.")
 	return nil
@@ -786,6 +939,9 @@ func connectCmd() *cobra.Command {
 			ctx := cmd.Context()
 			c := newClient()
 			st := loadState()
+			if privStateEnabled && st.Connected && currentEUID() != 0 {
+				return fmt.Errorf("the tunnel is up; run 'sudo bastio connect' to replace it\nhint: the WireGuard device needs root and root keeps the trusted teardown record")
+			}
 			// A recorded peer (including one left by --dry-run) must be torn
 			// down before a new session can be opened: POST /sessions keeps
 			// returning 409 while any peer of this session exists. Continue
@@ -849,15 +1005,11 @@ func connectCmd() *cobra.Command {
 			}
 			mgr := newTunnelManager(cmd.OutOrStdout())
 			mgr.Warn = cmd.ErrOrStderr() // warnings never pollute stdout/--json
+			mgr.AdoptFile = invoker.Adopt
 			for i, p := range profiles {
 				cfg := cfgFor(i, p)
 				confPath := profileConfigPath(i)
-				if err := os.WriteFile(confPath, []byte(tunnel.Render(cfg)), 0600); err != nil {
-					return rollback(err)
-				}
-				// WriteFile only applies the mode on creation; tighten a
-				// config left behind by an older/looser version too.
-				if err := os.Chmod(confPath, 0600); err != nil {
+				if err := writeFileNoFollow(confPath, []byte(tunnel.Render(cfg)), 0600); err != nil {
 					return rollback(err)
 				}
 				if err := invoker.Adopt(confPath); err != nil {
@@ -891,6 +1043,16 @@ func connectCmd() *cobra.Command {
 				created = append(created, sp)
 			}
 
+			if !dry && privStateEnabled && currentEUID() == 0 {
+				// Root-only teardown data. Without this record a later
+				// `sudo bastio disconnect` refuses to touch user-named
+				// interfaces, so a tampered state.json cannot delete eth0 or
+				// rewrite the default route.
+				ps := privSession{PublicKey: publicKey, AssignedIP: profiles[0].AssignedIP, Profiles: created}
+				if err := savePrivSession(privUID(), ps); err != nil {
+					return rollback(err)
+				}
+			}
 			if err := updateState(func(d *state) {
 				d.Connected = !dry
 				d.PublicKey = publicKey
@@ -933,7 +1095,21 @@ func disconnectCmd() *cobra.Command {
 		Short: "Tear down the tunnel and revoke the session",
 		RunE: func(cmd *cobra.Command, args []string) error {
 			ctx := cmd.Context()
+			uid := privUID()
+			var ps privSession
+			privErr := error(os.ErrNotExist)
+			if privStateEnabled && currentEUID() == 0 {
+				ps, privErr = loadPrivSession(uid)
+			}
 			st := loadState()
+			if privErr == nil {
+				// state.json may be lost or edited; root has the trusted
+				// record of the live tunnel.
+				st.PublicKey, st.AssignedIP = ps.PublicKey, ps.AssignedIP
+				st.Profiles = ps.Profiles
+				st.Interface = ps.Profiles[0].Interface
+				st.Connected = true
+			}
 			if st.PublicKey == "" && st.AssignedIP == "" {
 				// state.json may have been deleted after a failed connect.
 				// Recover every profile from the local WireGuard files so all
@@ -954,21 +1130,42 @@ func disconnectCmd() *cobra.Command {
 				st.AssignedIP = recovered[0].AssignedIP
 				st.Interface = recovered[0].Interface
 			}
+			if privStateEnabled && currentEUID() != 0 {
+				if st.Connected || len(liveRecordedInterfaces(st)) > 0 {
+					return fmt.Errorf("the tunnel is up; run 'sudo bastio disconnect' to remove it\nhint: deleting the WireGuard device needs root, and sudo reads the root-owned teardown record")
+				}
+			}
 			// Local teardown comes first and never depends on the token: when
 			// the session expired, was revoked or the user was disabled the
 			// refresh fails, yet wg and (for a full tunnel) the default route
 			// must still be undone. Every profile has its own interface.
 			// Progress goes to stderr so stdout stays unchanged.
-			if err := downState(ctx, cmd.ErrOrStderr(), st, dry); err != nil {
-				fmt.Fprintln(cmd.ErrOrStderr(), "warning: teardown:", err)
-				if !dry && os.Geteuid() != 0 {
-					// The session is still revoked below and the user's state
-					// is writable, but deleting a live device needs root. Say
-					// so instead of leaving a silent stale interface behind.
-					for _, iface := range stateInterfaces(st) {
-						fmt.Fprintf(cmd.ErrOrStderr(), "hint: removing %s needs root: run 'sudo ip link del %s'\n", iface, iface)
-					}
+			switch {
+			case !privStateEnabled:
+				if err := downState(ctx, cmd.ErrOrStderr(), st, dry); err != nil {
+					fmt.Fprintln(cmd.ErrOrStderr(), "warning: teardown:", err)
 				}
+			case dry:
+				if err := downState(ctx, cmd.ErrOrStderr(), st, true); err != nil {
+					fmt.Fprintln(cmd.ErrOrStderr(), "warning: teardown:", err)
+				}
+			case privErr == nil:
+				if err := verifiedTeardown(ctx, cmd.ErrOrStderr(), ps, false); err != nil {
+					return fmt.Errorf("local teardown: %w\nhint: fix the interface or remove it manually with 'sudo ip link del <iface>', then retry; the session is kept", err)
+				}
+			case errors.Is(privErr, os.ErrNotExist):
+				if st.Connected {
+					if live := liveRecordedInterfaces(st); len(live) > 0 {
+						return fmt.Errorf("refusing to tear down %s without the root-owned session record\nhint: remove it manually with 'sudo ip link del %s', then retry 'sudo bastio disconnect'", strings.Join(live, ", "), live[0])
+					}
+					// The interface is already gone; finish the server side.
+				} else {
+					// A dry-run/stale record never created a live device:
+					// render the teardown instead of deleting something else.
+					_ = downState(ctx, cmd.ErrOrStderr(), st, true)
+				}
+			default:
+				return fmt.Errorf("read the privileged session record: %w", privErr)
 			}
 			c := newClient()
 			access, err := ensureAccess(ctx, c, &st)
@@ -1000,6 +1197,11 @@ func disconnectCmd() *cobra.Command {
 				d.ExpiresAt = time.Time{}
 			}); err != nil {
 				return err
+			}
+			if privStateEnabled && currentEUID() == 0 {
+				if err := removePrivSession(uid); err != nil {
+					fmt.Fprintln(cmd.ErrOrStderr(), "warning: could not remove the privileged session record:", err)
+				}
 			}
 			// The session is gone; a leftover refresh token would only
 			// produce invalid_grant on the next command.

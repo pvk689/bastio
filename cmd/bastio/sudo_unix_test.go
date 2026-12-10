@@ -23,10 +23,11 @@ func sudoIdentity(t *testing.T) (*invoker.Identity, string) {
 	if os.Geteuid() != 0 {
 		uid, gid = os.Getuid(), os.Getgid()
 	}
-	base := t.TempDir()
+	home := t.TempDir()
+	base := filepath.Join(home, ".config")
 	ident := &invoker.Identity{
 		User: "alice", UID: uid, GID: gid,
-		Home: t.TempDir(), ConfigDir: base,
+		Home: home, ConfigDir: base,
 	}
 	invoker.SetActive(ident)
 	t.Cleanup(invoker.Reset)
@@ -101,6 +102,7 @@ func TestSudoWritesFilesOwnedByInvokingUser(t *testing.T) {
 	}
 	cliEnv(t)
 	ident, _ := sudoIdentity(t)
+	t.Setenv("BASTIO_KEYCHAIN", "file")
 
 	if err := saveState(state{AccessToken: "token"}); err != nil {
 		t.Fatal(err)
@@ -163,7 +165,7 @@ func TestSudoRepairsRootOwnedConfigDir(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	if err := prepareInvoker(); err != nil {
+	if err := prepareInvoker(io.Discard); err != nil {
 		t.Fatal(err)
 	}
 	for _, name := range []string{"state.json", refreshKey, "wg.conf", "wg.key"} {
@@ -174,6 +176,9 @@ func TestSudoRepairsRootOwnedConfigDir(t *testing.T) {
 	}
 	if uid, gid, _ := statOwnership(t, dir); uid != ident.UID || gid != ident.GID {
 		t.Errorf("config dir owner = %d:%d, want %d:%d", uid, gid, ident.UID, ident.GID)
+	}
+	if uid, gid, _ := statOwnership(t, filepath.Dir(dir)); uid != ident.UID || gid != ident.GID {
+		t.Errorf("platform config dir owner = %d:%d, want %d:%d", uid, gid, ident.UID, ident.GID)
 	}
 }
 

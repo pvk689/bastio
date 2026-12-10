@@ -11,6 +11,7 @@ import (
 	"net/netip"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"regexp"
 	"runtime"
 	"strconv"
@@ -250,6 +251,11 @@ type Manager struct {
 	Warn io.Writer
 	// Configure is used instead of the netlink client when set (unit tests).
 	Configure func(iface string, cfg wgtypes.Config) error
+	// AdoptFile, when set, is called on temporary files that contain secrets
+	// before wg reads them. The CLI sets it to hand the file (for its short
+	// life) to SUDO_UID, so a crash cannot leave a root-owned private key in
+	// the user's config directory.
+	AdoptFile func(string) error
 	// Info is filled by Up for full-tunnel interfaces, keyed by interface.
 	Info map[string]UpInfo
 }
@@ -506,16 +512,38 @@ func resolvedSharesNetns() (bool, string) {
 
 // setconf applies the peer configuration with `wg setconf`. wg rejects the
 // wg-quick keys of the stored wg.conf, so a wg-format file is written beside it
-// for the duration of the call. Dry-run prints the documented command only.
+// for the duration of the call. A random CreateTemp name (O_EXCL) prevents a
+// pre-created symlink from redirecting root's write; AdoptFile hands it to the
+// invoking user for its short life. Dry-run prints the documented command only.
 func (m *Manager) setconf(ctx context.Context, cfg Config, path string, dry bool) error {
 	if dry {
 		return m.run(ctx, true, "wg", "setconf", cfg.Interface, path)
 	}
-	tmp := path + ".setconf"
-	if err := os.WriteFile(tmp, []byte(RenderWG(cfg)), 0600); err != nil {
+	f, err := os.CreateTemp(filepath.Dir(path), "wg-*.setconf")
+	if err != nil {
 		return err
 	}
-	if err := os.Chmod(tmp, 0600); err != nil {
+	tmp := f.Name()
+	fail := func(err error) error {
+		_ = f.Close()
+		_ = os.Remove(tmp)
+		return err
+	}
+	if err := f.Chmod(0600); err != nil {
+		return fail(err)
+	}
+	if m.AdoptFile != nil {
+		if err := m.AdoptFile(tmp); err != nil {
+			return fail(err)
+		}
+	}
+	if _, err := f.WriteString(RenderWG(cfg)); err != nil {
+		return fail(err)
+	}
+	if err := f.Sync(); err != nil {
+		return fail(err)
+	}
+	if err := f.Close(); err != nil {
 		_ = os.Remove(tmp)
 		return err
 	}

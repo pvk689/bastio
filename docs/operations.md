@@ -84,38 +84,55 @@ The installer requires root, downloads `bastio-<os>-<arch>.tar.gz` plus its
 root:root). It writes no config, state or token. Then:
 
 ```bash
-bastio login             # as your own user, never with sudo
-sudo bastio connect      # no --preserve-env=HOME needed
-bastio status
-sudo bastio disconnect   # the data-plane teardown needs root
-sudo bastio update       # replace /usr/local/bin/bastio
-bastio update --check    # no root needed
+BASTIO_KEYCHAIN=file bastio login   # remembered for the root connect
+sudo bastio connect                 # no --preserve-env=HOME needed
+bastio status                       # no root needed
+sudo bastio disconnect              # the data-plane teardown needs root
+sudo bastio update                  # replace /usr/local/bin/bastio
+bastio update --check               # no root needed
 ```
 
 `sudo bastio connect` resolves `SUDO_USER` through the system account database
-and uses that user's home/config directory (`~/.config/bastio`, or an absolute
-`XDG_CONFIG_HOME` from the sudo environment), never root's `~/.config/bastio`.
-Every file it writes (`state.json`, `wg.key`, `wg.conf`, the lock files and the
-0600 keychain-file fallback) is chowned to `SUDO_UID:SUDO_GID`, and the config
-directory is repaired if an older client left it root-owned. If the invoking
-user cannot be resolved, the command fails instead of silently using root's
-config. `bastio login` under sudo is refused with the two-step hint (sign in as
-the user, connect with sudo), so a login can never write root-owned tokens into
-the user's config. `bastio status` and `bastio update --check` work as the user;
-`bastio disconnect` as the user still revokes the session and clears the
-connection record, but deleting a live WireGuard device needs root and it prints
-the `sudo ip link del <iface>` hint (prefer `sudo bastio disconnect` while the
-tunnel is up).
+and uses that user's home/config directory (`~/.config/bastio`), never root's.
+`XDG_CONFIG_HOME` is ignored under sudo because it comes from the caller's
+environment and could point at `/etc` or another user's home. Every file it
+writes (`state.json`, `wg.key`, `wg.conf`, the lock files and the 0600
+keychain-file fallback) is chowned to `SUDO_UID:SUDO_GID`, and the config
+directory is repaired if an older client left it root-owned. The directory must
+be a real directory: a symlink is refused, and `wg.key`/`wg.conf` are opened
+without following a symlink. If the invoking user cannot be resolved, the
+command fails instead of silently using root's config. `bastio login` under sudo
+is refused with the two-step hint (sign in as the user, connect with sudo), so a
+login can never write root-owned tokens into the user's config. `bastio status`,
+`bastio whoami` and `bastio update --check` work as the user. While a tunnel is
+up, `disconnect` and `logout` need root: a non-root run fails with
+`sudo bastio disconnect` / `sudo bastio logout` before revoking the session or
+clearing state.
 
-A desktop keyring belongs to the user's session and root cannot open it. Under
-sudo the client therefore uses the 0600 file fallback in the user's config
-directory. If the token was stored in the keyring, sign in once with
-`BASTIO_KEYCHAIN=file bastio login`; the file stays 0600 and the user's own
-`bastio status` still reads it (the keyring is preferred when not under sudo).
-An upgrade from the `sudo --preserve-env=HOME` flow may find a root-owned
-`~/.config/bastio`; one `sudo bastio status` (or any command after the upgrade)
-repairs the directory and the state/key/token files to `SUDO_UID:SUDO_GID`
-before it runs.
+A desktop keyring belongs to the user's session and root cannot open it. A
+system install therefore uses the 0600 file backend:
+`BASTIO_KEYCHAIN=file bastio login` records that choice in a small
+`keychain-backend` marker in the config directory, and every later process
+(including sudo) uses the same file; without the marker root reports the keyring
+as unavailable and the hint names the login command. A headless login whose
+keyring is missing/fails falls back to the file and records it automatically.
+`BASTIO_KEYCHAIN=keyring` switches back to the platform keyring (non-sudo). A
+keyring and a file copy are never kept as two active tokens: a keyring write
+removes the file, and a file write clears the old keyring entry.
+
+On the Linux data plane, root keeps its own teardown record in `/run/bastio/<uid>/session.json`
+(0700 directory, 0600 file, root:root). Root `disconnect`/`logout` delete an
+interface only after verifying via wgctrl that it is a WireGuard device carrying
+that session's public key, and restore routes only from this record; a tampered
+`state.json` naming `eth0` or a fake gateway is refused. A session created by an
+older client has no record: remove its device once with
+`sudo ip link del <iface>` and retry. An upgrade from the
+`sudo --preserve-env=HOME` flow may find a root-owned `~/.config/bastio`; one
+`sudo bastio status` (or any command after the upgrade) repairs the directory
+and the state/key/token files to `SUDO_UID:SUDO_GID` before it runs.
+
+A root shell started with `sudo -i` keeps `SUDO_USER`, so bastio still uses the
+invoking user's config; `env -u SUDO_USER bastio ...` addresses root's own config.
 
 Development commands (from a checkout):
 
@@ -143,9 +160,9 @@ one profile. `bastio connect` replaces an existing session (including one left b
 `--dry-run`): it tears the old data plane and server peers down first and continues only
 if that succeeded; a normal `disconnect` still revokes the session.
 
-Secrets are stored in the OS keychain (`security` on macOS, `secret-tool` or a 0600 file on Linux). The `state.json`, `wg.key` and `wg.conf` files all live in `~/.config/bastio` with `0600` permissions. Set `BASTIO_KEYCHAIN=file` to force the 0600 file fallback (useful when `sudo bastio connect` must read the token but root cannot open the user's desktop keyring); `auto`/unset keeps the platform default, and under sudo the file backend is always used.
+Secrets are stored in the OS keychain (`security` on macOS, `secret-tool` or a 0600 file on Linux). The `state.json`, `wg.key` and `wg.conf` files all live in `~/.config/bastio` with `0600` permissions. `BASTIO_KEYCHAIN=file` selects the 0600 file backend and remembers it for later processes; `BASTIO_KEYCHAIN=keyring` goes back to the platform keyring; `auto`/unset follows the remembered choice (or the platform default). Under sudo the keyring is never used: without the remembered file choice root reports the keyring as unavailable instead of reading a possibly stale file copy. A Keychain miss on macOS also falls back to the file, and `Delete` clears both stores so a later mode switch cannot resurrect an old token.
 
-`bastio logout`/`bastio disconnect` always tear down the local tunnel first (restoring the default route if it was a full tunnel), and only then revoke the session on the server; if the session has already expired/been revoked, only local cleanup is done, and if the control plane is temporarily unreachable, `state.json` is kept and you are told to rerun `bastio disconnect`. With the system-wide install, run `sudo bastio disconnect` while the device is up: deleting the WireGuard interface needs root, while `bastio status` does not. `bastio login` is rejected while connected (run `bastio disconnect` first; `connect` itself replaces an existing session). The client only accepts an `https://` API URL or loopback `http://` (set `BASTIO_ALLOW_INSECURE_HTTP=1` for labs) and does not follow redirects. Interface names sent by the server are validated (an existing device is never overwritten/deleted); macOS uses `utun200+`. A failed `connect` removes the tunnel interface it created (restoring a full tunnel's default route first), so a retry does not fail with `File exists`; if an older client left one behind, remove it with `sudo ip link del <iface>`.
+`bastio logout`/`bastio disconnect` always tear down the local tunnel first (restoring the default route if it was a full tunnel), and only then revoke the session on the server; if the session has already expired/been revoked, only local cleanup is done, and if the control plane is temporarily unreachable, `state.json` is kept and you are told to rerun `bastio disconnect`. With the system-wide install, run `sudo bastio disconnect` (or `sudo bastio logout`) while the device is up: deleting the WireGuard interface needs root, while `bastio status` does not. A non-root `disconnect`/`logout` while the tunnel is up fails and keeps the state instead of revoking the session and leaving the device. Root reads the `/run/bastio` record and verifies that each interface is a WireGuard link with the session key before deleting it; a missing record (session from an older client) requires one manual `sudo ip link del <iface>`. `bastio login` is rejected while connected (run `bastio disconnect` first; `connect` itself replaces an existing session). The client only accepts an `https://` API URL or loopback `http://` (set `BASTIO_ALLOW_INSECURE_HTTP=1` for labs) and does not follow redirects. Interface names sent by the server are validated (an existing device is never overwritten/deleted); macOS uses `utun200+`. A failed `connect` removes the tunnel interface it created (restoring a full tunnel's default route first), so a retry does not fail with `File exists`; if an older client left one behind, remove it with `sudo ip link del <iface>`.
 
 `bastio update` upgrades the CLI binary itself. It asks the public GitHub API for the
 latest release (`https://api.github.com/repos/pvk689/bastio/releases/latest`, no token),
@@ -163,7 +180,9 @@ no-redirect policy). `--check` stops after the release metadata and downloads no
 all progress on stderr. A system-wide binary (`/usr/local/bin/bastio`, root:root) can only
 be replaced by root: as the user the command stops before downloading with
 `hint: run 'sudo bastio update'`; `bastio update --check` works without sudo. With sudo the
-replacement keeps `root:root 0755`. A per-user `~/.local/bin` install (from
+installed binary is `root:root 0755`: a root-owned copy keeps its mode, while a copy that
+was owned by a normal user is forced back to root:root (with a note) so that user cannot
+replace code root later runs. A per-user `~/.local/bin` install (from
 `install.sh --mode=client`) updates as that user. Windows cannot replace a running
 executable: the old file is renamed to `bastio.exe.old`, which can be deleted after the
 command exits. Nothing else is updated: no `bastiod`/gateway, no package manager, and

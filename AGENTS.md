@@ -192,18 +192,30 @@ Each item has a regression assertion in `e2e/` (except where a unit test is note
    follow redirects and rejects non-loopback `http://` (`BASTIO_ALLOW_INSECURE_HTTP=1` for labs).
    **System install + sudo** (`scripts/install-client.sh`, `internal/invoker`): the CLI is
    installed at `/usr/local/bin/bastio` (0755 root:root), `bastio login` is refused when
-   euid==0 and `SUDO_USER` is set, and every command resolves the invoking user's home/config
-   dir (`~/.config/bastio` or an absolute `XDG_CONFIG_HOME`) instead of root's. Files written
-   on the user's behalf (`state.json`, `wg.key`, `wg.conf`, locks, the 0600 keychain file
-   fallback) are chowned to `SUDO_UID:SUDO_GID`, and an existing root-owned config dir is
-   repaired; the user can run `bastio status`/`logout`/`update --check` without sudo, while
-   `connect`/`disconnect` still need root for the network device. Under sudo the keychain
-   file backend is used (root cannot open the user's keyring); `BASTIO_KEYCHAIN=file` opts a
-   user into it explicitly. An unresolvable `SUDO_USER` fails instead of using root's config.
-   `bastio update` refuses a root-owned binary as a normal user with `hint: run 'sudo bastio update'`
-   before downloading, and preserves the old binary's owner+mode when root replaces it.
-   (`cmd/bastio/sudo_unix_test.go`, `internal/invoker`, `internal/keychain/keychain_test.go`,
-   `cmd/bastio/update_test.go`, `e2e/dataplane.sh`, `scripts/test-install-client.sh`)
+   euid==0 and `SUDO_USER` is set, and every command resolves the invoking user's
+   `~/.config/bastio` instead of root's. `XDG_CONFIG_HOME` is **ignored under sudo** (it is
+   caller-controlled and could point at `/etc`); the config directory must be a real
+   directory (symlink refused) and `wg.key`/`wg.conf` are opened with `O_NOFOLLOW`. Files
+   written on the user's behalf (`state.json`, `wg.key`, `wg.conf`, locks, the 0600 keychain
+   file fallback) are chowned to `SUDO_UID:SUDO_GID`, and existing root-owned regular files
+   are repaired (chown failures warn, they do not fail a read-only command). The user can run
+   `bastio status`/`whoami`/`update --check` without sudo; `connect` needs root, and
+   `disconnect`/`logout` while a tunnel is up **must** run under sudo: a non-root run fails
+   before revoking or clearing state. Root teardown uses only the root-owned record
+   `/run/bastio/<uid>/session.json` (0700 dir, 0600 file), verifies each interface is a
+   WireGuard link via wgctrl with the session public key, and takes restore routes from that
+   record; tampered `state.json` (eth0, fake gateway) is refused. The privileged record is
+   required for a session; an old-client session needs one manual `sudo ip link del`.
+   Keychain: a persistent `keychain-backend` marker selects the 0600 file backend after
+   `BASTIO_KEYCHAIN=file` (or an automatic fallback), so user and root processes never read
+   divergent tokens; without the marker root reports the keyring as unavailable instead of
+   using a stale file. An unresolvable `SUDO_USER` fails instead of using root's config.
+   `bastio update` refuses a root-owned binary as a normal user with
+   `hint: run 'sudo bastio update'` before downloading, and as root forces the system binary
+   back to `root:root 0755` if it was user-owned (with a note).
+   (`cmd/bastio/sudo_unix_test.go`, `cmd/bastio/privstate_test.go`, `internal/invoker`,
+   `internal/keychain/keychain_test.go`, `cmd/bastio/update_test.go`, `e2e/dataplane.sh`,
+   `scripts/test-install-client.sh`)
    (`cmd/bastio/hardening_test.go`, `internal/tunnel/hardening_test.go`, `e2e/main.sh`)
 7. **`DELETE /sessions/current`**: the peer is resolved from the caller's own access token;
    a mismatch → 403. Never trust `public_key` in the body.
@@ -296,7 +308,7 @@ make build-ui   # optional: npm ci && npm run build for web/admin (dist is commi
 make check      # validate config, no DB needed (BASTIO_DEV_MODE=1 for local; production needs TLS + a strong JWT secret)
 make migrate    # apply migrations (idempotent, advisory-lock)
 make test-install # pipe-to-shell installer: 117 assertions in a sandbox (Docker + binary + gateway + trial + prompt), does not touch the real /etc
-make test-install-client # system-wide CLI installer: 28 assertions (root refusal, latest/pinned URL, SHA-256, symlink, sandbox prefix, release assets)
+make test-install-client # system-wide CLI installer: 34 assertions (root refusal, latest/pinned URL, SHA-256, symlink/hardlink/traversal, sandbox prefix, release assets)
 docker compose -f deploy/docker-compose.yml config
 docker compose -f deploy/docker-compose.ha.yml config
 GOOS=windows GOARCH=amd64 go build ./...
@@ -387,9 +399,10 @@ requires root (refuses otherwise with a sudo hint; a test-only
 default `latest`; `BASTIO_CLIENT_BASE_URL` for a mirror), verifies SHA-256,
 rejects absolute paths/`..`/links and installs `/usr/local/bin/bastio` 0755
 root:root. It never writes config, state or tokens; the next steps are
-`bastio login` (user), `sudo bastio connect`, `bastio status`, `sudo bastio update`.
+`BASTIO_KEYCHAIN=file bastio login` (user), `sudo bastio connect`, `bastio status`,
+`sudo bastio update`.
 `release.yml` publishes `install-client.sh` and `install-client.sh.sha256` next to
-`install.sh`. `make test-install-client` runs 28 sandbox assertions (stub curl,
+`install.sh`. `make test-install-client` runs 34 sandbox assertions (stub curl,
 wrong checksum, symlink archive, non-root refusal, pinned/latest URL, release
 workflow assets). `scripts/install.sh` itself is unchanged and keeps its own
 `make test-install` suite.
@@ -432,19 +445,27 @@ Rules when making changes:
   `cmd.OutOrStdout()/ErrOrStderr()`, errors with a `hint:`, and progress printed to stderr
   (stdout contains only the code/result for scripts). Administration has its own UI (`/ui/`), not
   the CLI; there is no admin CLI.
-- **Sudo/system install**: `connect`/`disconnect` need root for the WireGuard device, so the
-  released CLI is installed system-wide by `scripts/install-client.sh` at
-  `/usr/local/bin/bastio` (0755 root:root). When euid==0 and `SUDO_USER` is set, every command
-  resolves the invoking user through `internal/invoker` and uses their home/config dir
-  (`~/.config/bastio` or an absolute `XDG_CONFIG_HOME`), never root's; the files it writes
-  are chowned to `SUDO_UID:SUDO_GID` (and a root-owned config dir from an older client is
-  repaired), so `bastio status`/`logout`/`update --check` work without sudo. No
-  `--preserve-env=HOME` is needed. An unresolvable `SUDO_USER` is a hard error. `bastio login`
-  under sudo is refused; under sudo the keychain uses the 0600 file fallback in the user's
-  config dir (root cannot open the user's keyring), and `BASTIO_KEYCHAIN=file` opts a normal
-  user into that fallback so a later sudo connect can read it. Unit tests:
-  `cmd/bastio/sudo_unix_test.go`, `internal/invoker`, `internal/keychain`; E2E:
-  `e2e/dataplane.sh` (root connect under SUDO_USER, user-owned state, non-root status/disconnect).
+- **Sudo/system install**: `connect` needs root for the WireGuard device, so the released
+  CLI is installed system-wide by `scripts/install-client.sh` at `/usr/local/bin/bastio`
+  (0755 root:root). When euid==0 and `SUDO_USER` is set, every command resolves the invoking
+  user through `internal/invoker` and uses their `~/.config/bastio`, never root's;
+  `XDG_CONFIG_HOME` is ignored under sudo, a symlinked config dir is refused, and
+  `wg.key`/`wg.conf` are opened with `O_NOFOLLOW`. Files it writes are chowned to
+  `SUDO_UID:SUDO_GID` (root-owned regular files from an older client are repaired; chown
+  failures warn). `bastio status`/`whoami`/`update --check` work without sudo; while a tunnel
+  is up, `disconnect`/`logout` need sudo and a non-root run fails before revoking or clearing
+  state. Root teardown uses only `/run/bastio/<uid>/session.json` (0600 root:root), verifies
+  each interface with wgctrl as WireGuard carrying the session key, and takes restore routes
+  from that record; tampered user state is refused. The installed-system login is
+  `BASTIO_KEYCHAIN=file bastio login`, whose `keychain-backend` marker makes all later
+  processes use the same 0600 file; without it root reports the keyring as unavailable rather
+  than reading a stale file. No `--preserve-env=HOME` is needed. An unresolvable `SUDO_USER`
+  is a hard error. Unit tests: `cmd/bastio/sudo_unix_test.go`, `cmd/bastio/privstate_test.go`,
+  `internal/invoker`, `internal/keychain`; E2E: `e2e/dataplane.sh` (root connect under
+  SUDO_USER, ignored XDG, user-owned state, non-root refusal, tampered-state refusal, root
+  verified teardown). A root shell started with `sudo -i` still exports `SUDO_USER`
+  and therefore uses the invoking user's config; `env -u SUDO_USER bastio ...` operates
+  on root's own config.
 - `bastio login [--no-browser] [--code CODE]`: open the printed
   `{api}/auth/google/start?context=cli` URL with the `$BROWSER`/`xdg-open`/`wslview`/`open`/
   Windows opener chain (never via a shell, http/https only), then read the pasted code from stdin
@@ -452,8 +473,8 @@ Rules when making changes:
   `BASTIO_NO_BROWSER=1` skips the opener. The URL and prompt always go to stderr so
   `login --json` keeps stdout to one JSON object. Under sudo (euid 0 + `SUDO_USER`) it is
   refused before anything is written, with a hint to log in as the user and then
-  `sudo bastio connect`; `BASTIO_KEYCHAIN=file` makes the login use the 0600 fallback when
-  the user's desktop keyring cannot be opened by root later.
+  `sudo bastio connect`; `BASTIO_KEYCHAIN=file` selects and remembers the 0600 file
+  backend (the system-install default shown in the installer), `keyring` switches back.
 - E2E still parses the default text output; any format change must keep the old output
   when the new flag is not passed.
 - Gateway selection: `bastio gateways [--json]` prints `NAME REGION STATUS AUTO COVERS`
@@ -476,9 +497,10 @@ Rules when making changes:
   download `bastio-<os>-<arch>.tar.gz` and its `.sha256`, verify SHA-256 (mandatory; a
   missing checksum asset aborts), extract only `bin/bastio` (`bin/bastio.exe` on Windows)
   and atomically rename it over `os.Executable()` while preserving the mode **and
-  owner** (a system install stays `root:root 0755`). A root-owned binary run by a
-  normal user fails before the download with `hint: run 'sudo bastio update'`;
-  `--check` stays available without root. Archive
+  owner** when the binary is root-owned; if root replaces a user-owned copy it forces
+  `root:root 0755` (with a note) so that user cannot replace code root later runs. A
+  root-owned binary run by a normal user fails before the download with
+  `hint: run 'sudo bastio update'`; `--check` stays available without root. Archive
   safety: reject absolute paths, `..`, symlinks, hardlinks and non-regular entries, cap
   the download/extraction at 200 MiB, never execute anything from the archive. https only,
   including redirects: the command has its own download client with an https-only
@@ -507,10 +529,12 @@ Rules when making changes:
 - The Windows/macOS runtime (wireguard-go, wintun, `netsh`/`networksetup`, DPAPI,
   Keychain) is **not verified**: only cross-compiled on Linux CI, the command builders have
   unit tests. wireguard-go/wintun are not bundled; treat as experimental.
-- Root cannot open the invoking user's desktop keyring: `sudo bastio connect` always uses
-  the 0600 file fallback in that user's config dir. A login that stored the token only in
-  the keyring must be repeated with `BASTIO_KEYCHAIN=file`. There is no setcap/rootless
-  data plane yet, so `connect`/`disconnect` still require root for the interface.
+- Root cannot open the invoking user's desktop keyring: a system install uses the 0600
+  file backend, selected and remembered by `BASTIO_KEYCHAIN=file` (or an automatic
+  headless fallback). Without the `keychain-backend` marker root reports the keyring as
+  unavailable instead of reading a possibly stale file. There is no setcap/rootless
+  data plane yet, so `connect` and, while a tunnel is up, `disconnect`/`logout` require
+  root; root teardown verifies the WireGuard link and uses `/run/bastio/<uid>/session.json`.
 - Real Google in E2E (uses `fakeidp`, a mock OIDC provider implementing the same
   authorization-code + PKCE + RS256 ID-token flow, by design).
 - Complete production: admin access uses a Google login + a short-lived JWT; still needs

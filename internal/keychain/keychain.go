@@ -20,55 +20,183 @@ import (
 // errors.Is(err, os.ErrNotExist).
 var ErrNotFound = errors.New("keychain: secret not found")
 
-// fileBackend reports whether secrets must be stored in the 0600 file
-// fallback instead of the desktop keyring.
-//
-//   - Under sudo root cannot open the invoking user's login keyring. Using the
-//     file fallback in that user's config dir keeps the token with the user
-//     (and readable by their own later commands), never in root's keyring.
-//   - BASTIO_KEYCHAIN=file opts in explicitly, for users whose desktop keyring
-//     works for them but is unreachable from root. "auto" (or unset) keeps the
-//     platform default.
-func fileBackend() (bool, error) {
-	switch v := os.Getenv("BASTIO_KEYCHAIN"); v {
-	case "", "auto":
-	case "file":
-		return true, nil
-	default:
-		return false, fmt.Errorf(`keychain: BASTIO_KEYCHAIN must be "auto" or "file", not %q`, v)
+// ErrSudoKeyring means root cannot open the invoking user's desktop keyring
+// and the user has not selected the persistent file backend. The CLI turns
+// this into "run BASTIO_KEYCHAIN=file bastio login as the user once".
+var ErrSudoKeyring = errors.New("keychain: the desktop keyring is not available to root")
+
+type backend int
+
+const (
+	backendPlatform backend = iota
+	backendFile
+)
+
+// backendMarkerName is a small preference file in the user's config directory.
+// It is written when a login falls back to (or explicitly asks for) the file
+// store, so later processes - including root under sudo - use the same store
+// instead of diverging into a keyring copy and a file copy.
+const backendMarkerName = "keychain-backend"
+
+func backendMarkerPath() (string, error) {
+	base := ConfigDir()
+	if base == "" {
+		return "", fmt.Errorf("keychain: user config dir unavailable")
 	}
-	return invoker.Active() != nil, nil
+	return filepath.Join(base, "bastio", backendMarkerName), nil
 }
 
-// Set stores value under service/key. Any existing value is replaced.
+func readBackendMarker() string {
+	path, err := backendMarkerPath()
+	if err != nil {
+		return ""
+	}
+	b, err := os.ReadFile(path)
+	if err != nil {
+		return ""
+	}
+	return strings.TrimSpace(string(b))
+}
+
+// persistBackendFile records the file backend for every later process. It is
+// only called without sudo; root never changes the user's preference.
+func persistBackendFile() error {
+	if invoker.Active() != nil {
+		return nil
+	}
+	path, err := backendMarkerPath()
+	if err != nil {
+		return err
+	}
+	dir := filepath.Dir(path)
+	if err := os.MkdirAll(dir, 0700); err != nil {
+		return fmt.Errorf("keychain: create config directory: %w", err)
+	}
+	tmp, err := os.CreateTemp(dir, ".backend-*")
+	if err != nil {
+		return fmt.Errorf("keychain: write backend marker: %w", err)
+	}
+	name := tmp.Name()
+	fail := func(err error) error {
+		_ = tmp.Close()
+		_ = os.Remove(name)
+		return err
+	}
+	if err := tmp.Chmod(0600); err != nil {
+		return fail(fmt.Errorf("keychain: write backend marker: %w", err))
+	}
+	if err := invoker.Adopt(name); err != nil {
+		return fail(fmt.Errorf("keychain: %w", err))
+	}
+	if _, err := tmp.WriteString("file\n"); err != nil {
+		return fail(fmt.Errorf("keychain: write backend marker: %w", err))
+	}
+	if err := tmp.Sync(); err != nil {
+		return fail(fmt.Errorf("keychain: write backend marker: %w", err))
+	}
+	if err := tmp.Close(); err != nil {
+		_ = os.Remove(name)
+		return fmt.Errorf("keychain: write backend marker: %w", err)
+	}
+	if err := os.Rename(name, path); err != nil {
+		_ = os.Remove(name)
+		return fmt.Errorf("keychain: write backend marker: %w", err)
+	}
+	return nil
+}
+
+func clearBackendMarker() {
+	path, err := backendMarkerPath()
+	if err == nil {
+		_ = os.Remove(path)
+	}
+}
+
+// selectedBackend decides where a secret lives. The decision is durable: an
+// explicit file login writes the marker, a keyring fallback writes it too, and
+// sudo without a file marker reports ErrSudoKeyring instead of reading a
+// possibly stale file copy.
+func selectedBackend() (backend, error) {
+	switch v := os.Getenv("BASTIO_KEYCHAIN"); v {
+	case "file":
+		if err := persistBackendFile(); err != nil {
+			return backendFile, err
+		}
+		return backendFile, nil
+	case "keyring":
+		if invoker.Active() != nil {
+			return backendPlatform, ErrSudoKeyring
+		}
+		clearBackendMarker()
+		return backendPlatform, nil
+	case "", "auto":
+	default:
+		return backendPlatform, fmt.Errorf(`keychain: BASTIO_KEYCHAIN must be "auto", "file" or "keyring", not %q`, v)
+	}
+	if readBackendMarker() == "file" {
+		return backendFile, nil
+	}
+	if invoker.Active() != nil {
+		return backendPlatform, ErrSudoKeyring
+	}
+	return backendPlatform, nil
+}
+
+// Set stores value under service/key. Any existing value is replaced. When the
+// platform keyring is unavailable the 0600 file backend is used and remembered
+// for later processes.
 func Set(service, key, value string) error {
 	if err := validate(service, key); err != nil {
 		return err
 	}
-	useFile, err := fileBackend()
+	chosen, err := selectedBackend()
 	if err != nil {
 		return err
 	}
-	if useFile {
-		return setFile(service, key, value)
+	if chosen == backendFile {
+		if err := setFile(service, key, value); err != nil {
+			return err
+		}
+		if invoker.Active() == nil {
+			// Keep the stores from diverging: a later `keyring` mode must not
+			// find an older token in the desktop keyring.
+			clearPlatformSecret(service, key)
+		}
+		return nil
 	}
 	switch runtime.GOOS {
 	case "darwin":
-		return setKeychain(service, key, value)
+		if err := setKeychain(service, key, value); err == nil {
+			_ = deleteFile(service, key)
+			return nil
+		}
+		// No login keychain (e.g. a headless session): use the file backend
+		// and remember it so `sudo bastio connect` can read the token.
+		if err := setFile(service, key, value); err != nil {
+			return err
+		}
+		return persistBackendFile()
 	case "linux":
 		if hasSecretTool() {
 			// A secret-tool binary on PATH does not guarantee a usable
 			// session keyring (e.g. headless SSH sessions). Fall back to
 			// the file backend if the runtime operation fails.
 			if err := setSecretTool(service, key, value); err == nil {
+				_ = deleteFile(service, key)
 				return nil
 			}
 		}
-		return setFile(service, key, value)
+		if err := setFile(service, key, value); err != nil {
+			return err
+		}
+		return persistBackendFile()
 	case "windows":
 		return setDPAPI(service, key, value)
 	default:
-		return setFile(service, key, value)
+		if err := setFile(service, key, value); err != nil {
+			return err
+		}
+		return persistBackendFile()
 	}
 }
 
@@ -77,16 +205,27 @@ func Get(service, key string) (string, error) {
 	if err := validate(service, key); err != nil {
 		return "", err
 	}
-	useFile, err := fileBackend()
+	chosen, err := selectedBackend()
 	if err != nil {
 		return "", err
 	}
-	if useFile {
+	if chosen == backendFile {
 		return getFile(service, key)
 	}
 	switch runtime.GOOS {
 	case "darwin":
-		return getKeychain(service, key)
+		value, err := getKeychain(service, key)
+		if err == nil {
+			return value, nil
+		}
+		// A token written by the file fallback (or by an older version) is
+		// still usable; remember that backend for root later.
+		value, fileErr := getFile(service, key)
+		if fileErr == nil {
+			_ = persistBackendFile()
+			return value, nil
+		}
+		return "", err
 	case "linux":
 		if hasSecretTool() {
 			if value, err := getSecretTool(service, key); err == nil {
@@ -94,7 +233,12 @@ func Get(service, key string) (string, error) {
 			}
 			// libsecret lookup failed or has no entry: a secret written by
 			// the file fallback may still be present.
-			return getFile(service, key)
+			value, fileErr := getFile(service, key)
+			if fileErr == nil {
+				_ = persistBackendFile()
+				return value, nil
+			}
+			return "", fileErr
 		}
 		return getFile(service, key)
 	case "windows":
@@ -104,37 +248,30 @@ func Get(service, key string) (string, error) {
 	}
 }
 
-// Delete removes the value stored under service/key. Deleting a missing
-// secret on the file backend is a no-op.
+// Delete removes the value stored under service/key. Both stores are cleared:
+// a previous login may have written either one, and a stale copy must not win
+// after a later mode switch. Root never touches the user's keyring.
 func Delete(service, key string) error {
 	if err := validate(service, key); err != nil {
 		return err
 	}
-	useFile, err := fileBackend()
-	if err != nil {
-		return err
-	}
-	if useFile {
-		// Do not run secret-tool as root: it would target root's keyring, not
-		// the invoking user's. The file backend is the only store we used.
+	if invoker.Active() != nil {
 		return deleteFile(service, key)
 	}
+	clearPlatformSecret(service, key)
+	return deleteFile(service, key)
+}
+
+// clearPlatformSecret is best-effort: deleting a missing keyring entry is not
+// an error and its output must never leak.
+func clearPlatformSecret(service, key string) {
 	switch runtime.GOOS {
 	case "darwin":
-		return deleteKeychain(service, key)
+		_ = deleteKeychain(service, key)
 	case "linux":
 		if hasSecretTool() {
-			// Also clear a file-backend copy: a previous write may have
-			// fallen back to it when libsecret was unavailable.
 			_ = deleteSecretTool(service, key)
 		}
-		return deleteFile(service, key)
-	case "windows":
-		// DPAPI ciphertext lives in a per-user file; removing it discards
-		// the secret (there is no key material to clean up separately).
-		return deleteFile(service, key)
-	default:
-		return deleteFile(service, key)
 	}
 }
 
@@ -362,6 +499,12 @@ func setFile(service, key, value string) error {
 		_ = os.Remove(name)
 		return err
 	}
+	// Hand the temporary to the invoking user immediately: a crash between
+	// creation and rename must not leave a root-owned file with key material
+	// in the user's config directory.
+	if err := invoker.Adopt(name); err != nil {
+		return fail(fmt.Errorf("keychain: %w", err))
+	}
 	if err := tmp.Chmod(0600); err != nil {
 		return fail(fmt.Errorf("keychain: chmod secret: %w", err))
 	}
@@ -374,10 +517,6 @@ func setFile(service, key, value string) error {
 	if err := tmp.Close(); err != nil {
 		_ = os.Remove(name)
 		return fmt.Errorf("keychain: write secret: %w", err)
-	}
-	if err := invoker.Adopt(name); err != nil {
-		_ = os.Remove(name)
-		return fmt.Errorf("keychain: %w", err)
 	}
 	if err := os.Rename(name, path); err != nil {
 		_ = os.Remove(name)
@@ -444,8 +583,9 @@ func ConfigDir() string {
 }
 
 // AdoptInvokerFiles repairs ownership of the file-fallback secret and its
-// directory when they were written by an older root process. It is a no-op
-// outside sudo and for missing paths.
+// directory when they were written by an older root process. It only touches
+// regular files still owned by root; symlinks and another user's files are
+// left alone.
 func AdoptInvokerFiles(service, key string) {
 	inv := invoker.Active()
 	if inv == nil {
@@ -455,9 +595,16 @@ func AdoptInvokerFiles(service, key string) {
 	if err != nil {
 		return
 	}
-	dir := filepath.Dir(path)
-	inv.AdoptIfExists(dir)
-	inv.AdoptIfExists(path)
+	if fi, err := os.Lstat(filepath.Dir(path)); err == nil && fi.IsDir() && fi.Mode()&os.ModeSymlink == 0 {
+		if uid, _, ok := fileOwner(fi); ok && uid == 0 {
+			_ = inv.Adopt(filepath.Dir(path))
+		}
+	}
+	if fi, err := os.Lstat(path); err == nil && fi.Mode().IsRegular() {
+		if uid, _, ok := fileOwner(fi); ok && uid == 0 {
+			_ = inv.Adopt(path)
+		}
+	}
 }
 
 func filePath(service, key string) (string, error) {

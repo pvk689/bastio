@@ -1,6 +1,7 @@
 package main
 
 import (
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -92,10 +93,21 @@ func validRefreshToken(token string) bool {
 func loadRefreshToken() (string, error) {
 	token, err := keychain.Get(serviceName, refreshKey)
 	if err != nil {
-		if inv := invoker.Active(); inv != nil {
-			return "", fmt.Errorf("%w: no refresh token in %s's config directory (%v)\nhint: sign in as %s (without sudo); if your session lives in the desktop keyring, run 'BASTIO_KEYCHAIN=file bastio login' as %s so 'sudo bastio connect' can read the 0600 fallback", errNoSession, inv.User, err, inv.User, inv.User)
+		if errors.Is(err, keychain.ErrSudoKeyring) {
+			inv := invoker.Active()
+			user := "the invoking user"
+			if inv != nil {
+				user = inv.User
+			}
+			return "", fmt.Errorf("root cannot open %s's desktop keyring\nhint: sign in once as %s with 'BASTIO_KEYCHAIN=file bastio login'; that choice is remembered for 'sudo bastio connect'", user, user)
 		}
-		return "", fmt.Errorf("%w: run 'bastio login' first (%v)", errNoSession, err)
+		if !errors.Is(err, keychain.ErrNotFound) && !errors.Is(err, os.ErrNotExist) {
+			return "", fmt.Errorf("read the refresh token: %w", err)
+		}
+		if inv := invoker.Active(); inv != nil {
+			return "", fmt.Errorf("%w: no refresh token in %s's config directory\nhint: sign in as %s (without sudo) with 'BASTIO_KEYCHAIN=file bastio login' so 'sudo bastio connect' can read the 0600 file", errNoSession, inv.User, inv.User)
+		}
+		return "", fmt.Errorf("%w: run 'bastio login' first", errNoSession)
 	}
 	token = strings.TrimSpace(token)
 	if !validRefreshToken(token) {

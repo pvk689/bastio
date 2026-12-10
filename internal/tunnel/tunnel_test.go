@@ -409,3 +409,38 @@ func mustKey(public bool) string {
 	}
 	return k.String()
 }
+
+// setconf writes a temporary file with the private key for wg. It must be
+// created with a random O_EXCL name (a pre-created symlink cannot redirect it),
+// handed to AdoptFile before wg reads it, and removed afterwards.
+func TestSetconfAdoptsAndRemovesTemporaryFile(t *testing.T) {
+	bin := t.TempDir()
+	if err := os.WriteFile(filepath.Join(bin, "wg"), []byte("#!/bin/sh\nexit 0\n"), 0700); err != nil {
+		t.Fatal(err)
+	}
+	dir := t.TempDir()
+	t.Setenv("PATH", bin+string(os.PathListSeparator)+os.Getenv("PATH"))
+	cfg := Config{Interface: "wg0", PrivateKey: testPriv, ServerKey: testPub,
+		Endpoint: "203.0.113.7:51820", AllowedIPs: []string{"10.10.0.0/16"}, MTU: 1420}
+	path := filepath.Join(dir, "wg.conf")
+	var adopted string
+	m := &Manager{AdoptFile: func(p string) error {
+		adopted = p
+		if _, err := os.Stat(p); err != nil {
+			return err
+		}
+		return nil
+	}}
+	if err := m.setconf(context.Background(), cfg, path, false); err != nil {
+		t.Fatal(err)
+	}
+	if adopted == "" {
+		t.Fatal("setconf did not call AdoptFile")
+	}
+	if filepath.Dir(adopted) != dir {
+		t.Errorf("temporary setconf file %q is outside %q", adopted, dir)
+	}
+	if _, err := os.Stat(adopted); !os.IsNotExist(err) {
+		t.Errorf("temporary setconf file was not removed: %v", err)
+	}
+}
