@@ -31,7 +31,7 @@ function loginErrorMessage(err) {
     case 'invalid_grant':
       return 'This sign-in link is invalid, expired or was already used. Sign in with Google again.'
     case 'admin_forbidden':
-      return 'This Google account is not an administrator. Ask the operator to add it to BASTIO_ADMIN_EMAILS.'
+      return 'This Google account is not an administrator. Ask an administrator to approve it.'
     case 'user_disabled':
       return 'This account is disabled. Ask an administrator to enable it, then sign in again.'
     case 'network_error':
@@ -55,7 +55,7 @@ export default function Login({ loginCode = '', onLogin, theme = 'dark', onTheme
       try {
         const identity = await api.login(loginCode)
         if (!identity?.access_token) {
-          throw new Error('The control plane did not return an admin token.')
+          throw new Error('Sign-in could not be completed. Try again.')
         }
         setSession(identity.access_token, identity)
         onLogin(identity)
@@ -91,9 +91,6 @@ export default function Login({ loginCode = '', onLogin, theme = 'dark', onTheme
             <li><Check size={16} strokeWidth={1.75} aria-hidden="true" /> Live sessions and one-click revocation</li>
             <li><Check size={16} strokeWidth={1.75} aria-hidden="true" /> Auditable changes to every setting</li>
           </ul>
-          <p className="login-hero-foot">
-            Google sign-in with a one-time code. The same flow backs <code>bastio login</code>.
-          </p>
         </div>
       </section>
 
@@ -101,7 +98,6 @@ export default function Login({ loginCode = '', onLogin, theme = 'dark', onTheme
         <div className="login-card">
           <div className="login-card-head">
             <h2>Sign in</h2>
-            <p>Use a Google account listed in <code>BASTIO_ADMIN_EMAILS</code>.</p>
           </div>
 
           {state.phase === 'error' && (
@@ -113,16 +109,10 @@ export default function Login({ loginCode = '', onLogin, theme = 'dark', onTheme
           )}
 
           {state.phase === 'idle' && (
-            <>
-              <p className="login-copy">
-                You will be redirected to Google. After you approve the request this tab
-                continues on its own and the one-time code is removed from the address bar.
-              </p>
-              <Button variant="primary" size="lg" className="login-google" onClick={start}>
-                <GoogleMark />
-                <span>Sign in with Google</span>
-              </Button>
-            </>
+            <Button variant="primary" size="lg" className="login-google" onClick={start}>
+              <GoogleMark />
+              <span>Sign in with Google</span>
+            </Button>
           )}
 
           {busyPhase && (
@@ -137,7 +127,6 @@ export default function Login({ loginCode = '', onLogin, theme = 'dark', onTheme
             </Button>
           )}
         </div>
-        <p className="login-foot">The admin token is kept in this browser tab only and is never written to disk.</p>
       </section>
     </div>
   )

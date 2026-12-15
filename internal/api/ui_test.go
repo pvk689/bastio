@@ -325,3 +325,44 @@ func TestUILoginUsesGoogleAuthorizationCode(t *testing.T) {
 		}
 	}
 }
+
+// Normal UI copy must stay free of internal auth mechanics. Technical notes
+// about the admin email allowlist, one-time codes, redirects, tab-scoped
+// tokens and disk storage belong in the docs, not on the login or app chrome.
+func TestUICopyOmitsAuthMechanics(t *testing.T) {
+	var bundle strings.Builder
+	err := fs.WalkDir(adminui.FS(), "assets", func(name string, d fs.DirEntry, err error) error {
+		if err != nil || d.IsDir() || !strings.HasSuffix(name, ".js") {
+			return err
+		}
+		body, err := fs.ReadFile(adminui.FS(), name)
+		if err != nil {
+			return err
+		}
+		bundle.Write(body)
+		return nil
+	})
+	if err != nil {
+		t.Fatalf("read embedded assets: %v", err)
+	}
+	js := bundle.String()
+	for _, want := range []string{"Bastio Admin Console", "Sign in with Google", "Manage users, groups, access policy and gateways."} {
+		if !strings.Contains(js, want) {
+			t.Errorf("admin UI bundle lacks login copy %q", want)
+		}
+	}
+	for _, gone := range []string{
+		"BASTIO_ADMIN_EMAILS",
+		"You will be redirected to Google",
+		"one-time code",
+		"kept in this browser tab only",
+		"never written to disk",
+		"Admin token is kept in this tab only",
+		"Clear the admin token from this tab",
+		"The control plane did not return an admin token.",
+	} {
+		if strings.Contains(js, gone) {
+			t.Errorf("admin UI bundle still shows internal auth copy %q", gone)
+		}
+	}
+}

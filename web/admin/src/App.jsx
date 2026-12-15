@@ -231,7 +231,7 @@ export default function App() {
       {
         id: 'logout',
         label: 'Sign out',
-        description: 'Clear the admin token from this tab',
+        description: 'Sign out of the admin console',
         group: 'Account',
         icon: <LogOut size={16} strokeWidth={1.75} />,
         keywords: ['log out', 'exit'],
@@ -379,7 +379,6 @@ export default function App() {
         </main>
         <footer className="app-foot">
           <span>WireGuard control plane</span>
-          <span>Admin token is kept in this tab only</span>
         </footer>
       </div>
 
