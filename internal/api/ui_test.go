@@ -326,6 +326,43 @@ func TestUILoginUsesGoogleAuthorizationCode(t *testing.T) {
 	}
 }
 
+// Audit rows expose one Details action that opens the audit drawer. The old
+// inline "Show details" metadata toggle and Open label must not come back.
+func TestUIAuditRowHasSingleDetailsAction(t *testing.T) {
+	var bundle strings.Builder
+	err := fs.WalkDir(adminui.FS(), "assets", func(name string, d fs.DirEntry, err error) error {
+		if err != nil || d.IsDir() || !strings.HasSuffix(name, ".js") {
+			return err
+		}
+		body, err := fs.ReadFile(adminui.FS(), name)
+		if err != nil {
+			return err
+		}
+		bundle.Write(body)
+		return nil
+	})
+	if err != nil {
+		t.Fatalf("read embedded assets: %v", err)
+	}
+	js := bundle.String()
+	for _, want := range []string{"Details for ", "View audit details for "} {
+		if !strings.Contains(js, want) {
+			t.Errorf("admin UI bundle lacks audit details action copy %q", want)
+		}
+	}
+	for _, gone := range []string{
+		"Show details",
+		"Hide details",
+		"Show metadata",
+		"Hide metadata",
+		"Open full event details",
+	} {
+		if strings.Contains(js, gone) {
+			t.Errorf("admin UI bundle still contains removed audit row copy %q", gone)
+		}
+	}
+}
+
 // Normal UI copy must stay free of internal auth mechanics. Technical notes
 // about the admin email allowlist, one-time codes, redirects, tab-scoped
 // tokens and disk storage belong in the docs, not on the login or app chrome.

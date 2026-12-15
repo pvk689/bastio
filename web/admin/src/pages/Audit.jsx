@@ -165,7 +165,6 @@ export default function Audit() {
   const [loadingMore, setLoadingMore] = useState(false)
   const [hasMore, setHasMore] = useState(false)
   const [error, setError] = useState(null)
-  const [expanded, setExpanded] = useState(null)
   const [detail, setDetail] = useState(null)
   const requestSeq = useRef(0)
 
@@ -244,7 +243,6 @@ export default function Audit() {
   }
 
   const applyDraft = () => {
-    setExpanded(null)
     setApplied({ ...draft })
   }
 
@@ -253,13 +251,11 @@ export default function Audit() {
     // actor/target/date drafts are not pulled in until the user clicks Apply.
     const nextAction = applied.action === action ? '' : action
     setDraft((d) => ({ ...d, action: nextAction }))
-    setExpanded(null)
     setApplied((prev) => ({ ...prev, action: nextAction }))
   }
 
   const clearFilters = () => {
     setDraft(EMPTY_FILTERS)
-    setExpanded(null)
     setApplied(EMPTY_FILTERS)
   }
 
@@ -355,29 +351,16 @@ export default function Audit() {
       render: (_value, e) => (
         <span className="details-cell">
           {e.summary && <span className="cell-sub details-summary">{e.summary}</span>}
-          <span className="details-actions">
-            <Button
-              size="sm"
-              variant="ghost"
-              onClick={() => setExpanded(expanded === e.rowID ? null : e.rowID)}
-              aria-expanded={expanded === e.rowID}
-              aria-label={`${expanded === e.rowID ? 'Hide' : 'Show'} metadata for ${e.action}`}
-            >
-              {expanded === e.rowID ? 'Hide details' : 'Show details'}
-            </Button>
-            <Button
-              size="sm"
-              variant="ghost"
-              icon={<Eye size={15} strokeWidth={1.75} />}
-              onClick={() => setDetail(e)}
-              aria-label={`Open full event details for ${e.action}`}
-            >
-              Open
-            </Button>
-          </span>
-          {expanded === e.rowID && (
-            <pre className="metadata mono">{prettyMetadata(e.metadata)}</pre>
-          )}
+          <Button
+            size="sm"
+            variant="ghost"
+            icon={<Eye size={15} strokeWidth={1.75} aria-hidden="true" />}
+            onClick={() => setDetail(e)}
+            aria-label={`Details for ${e.action}`}
+            title={`View audit details for ${e.action}`}
+          >
+            Details
+          </Button>
         </span>
       ),
     },

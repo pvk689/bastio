@@ -1225,13 +1225,6 @@ textarea {
   justify-content: center;
 }
 
-.details-actions {
-  display: flex;
-  align-items: center;
-  gap: var(--space-1);
-  flex-wrap: wrap;
-}
-
 .details-summary {
   max-width: 280px;
   overflow-wrap: anywhere;
