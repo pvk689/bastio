@@ -2,7 +2,7 @@ import { useCallback, useEffect, useMemo, useState } from 'react'
 import { Check, Power, RefreshCw, UserRound } from 'lucide-react'
 import { api, normalizeUser } from '../api'
 import {
-  Button, ConfirmDialog, KeyValue, LoadingBlock, PageHeader, SearchInput, useLast, useToast,
+  Button, ConfirmDialog, KeyValue, LoadingBlock, PageHeader, SearchInput, useToast,
 } from '../components'
 import { Alert } from '../components/arc/alert/alert'
 import { Avatar } from '../components/arc/avatar/avatar'
@@ -11,7 +11,7 @@ import { Drawer, DrawerContent } from '../components/arc/drawer/drawer'
 import { EmptyState } from '../components/arc/empty-state/empty-state'
 import { MetricCard } from '../components/arc/metric-card/metric-card'
 import { SortableDataTable } from '../components/arc/sortable-data-table/sortable-data-table'
-import { errorMessage, shortID } from '../utils'
+import { errorMessage, notifyWarnings, shortID } from '../utils'
 
 export default function Users() {
   const notify = useToast()
@@ -40,7 +40,7 @@ export default function Users() {
   useEffect(() => { load() }, [load])
 
   useEffect(() => {
-    if (!detailID) { setDetail(null); return undefined }
+    if (!detailID) return undefined
     let active = true
     setDetail(null)
     api.get(`/admin/users/${encodeURIComponent(detailID)}`)
@@ -75,6 +75,7 @@ export default function Users() {
           ? `Sessions revoked: ${res?.sessions_revoked ?? 0}.`
           : `${pending.user.email} can connect again.`,
       })
+      notifyWarnings(notify, res)
       setPending(null)
     } catch (err) {
       notify({ tone: 'error', title: 'Could not update user', message: errorMessage(err) })
@@ -84,7 +85,7 @@ export default function Users() {
   }
 
   const activeCount = users.filter((u) => u.status === 'active').length
-  const shownID = useLast(detailID)
+  const shownDetail = detail && (detailID === '' || detail.id === detailID) ? detail : null
 
   const columns = [
     {
@@ -122,6 +123,7 @@ export default function Users() {
             size="sm"
             variant={u.status === 'active' ? 'danger' : 'secondary'}
             icon={u.status === 'active' ? <Power size={15} strokeWidth={1.75} /> : <Check size={15} strokeWidth={1.75} />}
+            aria-label={`${u.status === 'active' ? 'Disable' : 'Enable'} user ${u.email || u.name}`}
             onClick={() => setPending({ user: u, status: u.status === 'active' ? 'disabled' : 'active' })}
           >
             {u.status === 'active' ? 'Disable' : 'Enable'}
@@ -182,22 +184,22 @@ export default function Users() {
       )}
 
       <Drawer open={Boolean(detailID)} onOpenChange={(open) => { if (!open) setDetailID('') }}>
-        <DrawerContent title="User details" description={detail?.email || undefined}>
-          {!detail ? <LoadingBlock label="Loading user..." lines={3} /> : (
+        <DrawerContent title="User details" description={shownDetail?.email || undefined}>
+          {!shownDetail ? <LoadingBlock label="Loading user..." lines={3} /> : (
             <>
               <div className="detail-identity">
-                <Avatar name={detail.displayName || detail.email || 'Unknown'} size="lg" />
+                <Avatar name={shownDetail.displayName || shownDetail.email || 'Unknown'} size="lg" />
                 <div className="cell-copy">
-                  <strong>{detail.displayName || detail.email || 'Unknown'}</strong>
-                  <span className="muted small">{detail.email}</span>
+                  <strong>{shownDetail.displayName || shownDetail.email || 'Unknown'}</strong>
+                  <span className="muted small">{shownDetail.email}</span>
                 </div>
               </div>
               <dl className="kv-list">
-                <KeyValue k="Email" v={detail.email} />
-                <KeyValue k="Display name" v={detail.displayName || '-'} />
-                <KeyValue k="Status" v={<Badge tone={detail.status === 'active' ? 'success' : 'neutral'} dot>{detail.status}</Badge>} />
-                <KeyValue k="User ID" v={detail.id} mono />
-                <KeyValue k="Device posture" v="Trusted IdP claims only; client headers are ignored." />
+                <KeyValue k="Email" v={shownDetail.email} />
+                <KeyValue k="Display name" v={shownDetail.displayName || '-'} />
+                <KeyValue k="Status" v={<Badge tone={shownDetail.status === 'active' ? 'success' : 'neutral'} dot>{shownDetail.status}</Badge>} />
+                <KeyValue k="User ID" v={shownDetail.id} mono />
+                <KeyValue k="Device posture" v="Google does not provide device posture claims; client headers are ignored." />
               </dl>
               <div className="detail-note">
                 <Alert tone="info" title="Access changes apply now">

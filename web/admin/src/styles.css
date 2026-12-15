@@ -99,6 +99,11 @@ textarea {
   line-height: var(--leading-body);
 }
 
+.sidebar-close {
+  margin-left: auto;
+  flex: none;
+}
+
 .sidebar-nav {
   display: flex;
   flex: 1;
@@ -797,6 +802,15 @@ textarea {
 .posture-block {
   display: flex;
   flex-direction: column;
+  gap: var(--space-2);
+}
+
+.posture-block > .field-legend {
+  margin-bottom: 0;
+}
+
+.posture-warning {
+  min-width: 0;
 }
 
 .posture-editor {
@@ -1038,12 +1052,15 @@ textarea {
     padding: 0;
     border: 0;
     background: color-mix(in oklab, var(--foreground) 38%, transparent);
+    visibility: hidden;
     opacity: 0;
     pointer-events: none;
-    transition: opacity var(--duration-standard) var(--ease-standard);
+    transition: opacity var(--duration-standard) var(--ease-standard),
+      visibility var(--duration-standard) var(--ease-standard);
   }
 
   .mobile-scrim[data-open="true"] {
+    visibility: visible;
     opacity: 1;
     pointer-events: auto;
   }
@@ -1163,6 +1180,40 @@ textarea {
 
   .dialog-wide.dialog-wide {
     width: calc(100% - var(--space-8));
+  }
+}
+
+@media (max-width: 620px) {
+  .content table td[data-label]::before {
+    content: attr(data-label);
+    display: block;
+    margin-bottom: 2px;
+    color: var(--text-muted);
+    font-size: var(--text-xs);
+    font-weight: 400;
+    line-height: var(--leading-body);
+  }
+
+  .content table td[data-primary]::before {
+    display: none;
+  }
+
+  .content table td .nowrap,
+  .content table td.nowrap {
+    white-space: normal;
+    overflow-wrap: anywhere;
+  }
+
+  .content table td .truncate {
+    max-width: 100%;
+  }
+
+  .content table td .scope-line,
+  .content table td .scope-cell small {
+    overflow: visible;
+    white-space: normal;
+    text-overflow: clip;
+    overflow-wrap: anywhere;
   }
 }
 

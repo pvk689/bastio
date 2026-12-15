@@ -23,7 +23,7 @@ import { SortableDataTable } from '../components/arc/sortable-data-table/sortabl
 import { Tabs, TabsContent, TabsList, TabsTrigger } from '../components/arc/tabs/tabs'
 import { Textarea } from '../components/arc/textarea/textarea'
 import { ToggleGroup, ToggleGroupItem } from '../components/arc/toggle-group/toggle-group'
-import { errorMessage, joinList, parseList, parsePorts, shortID } from '../utils'
+import { errorMessage, joinList, notifyWarnings, parseList, parsePorts, shortID } from '../utils'
 
 const WEEKDAYS = ['mon', 'tue', 'wed', 'thu', 'fri', 'sat', 'sun']
 const PROTOCOLS = ['tcp', 'udp', 'icmp', 'icmpv6']
@@ -71,16 +71,20 @@ function SubjectPicker({ title, options, value, onChange }) {
   )
 }
 
-function PostureEditor({ value, onChange }) {
+function PostureEditor({ value, onChange, allowAdd = true, hint }) {
   const entries = Object.entries(value || {})
+  const removeAt = (index) => {
+    const next = {}
+    entries.forEach(([k, v], i) => {
+      if (i !== index) next[k] = v
+    })
+    onChange(next)
+  }
   const updateAt = (index, nextKey, nextVal) => {
     const next = {}
     entries.forEach(([k, v], i) => {
-      if (i === index) {
-        if (nextKey !== '') next[nextKey] = nextVal
-      } else {
-        next[k] = v
-      }
+      if (i === index) next[nextKey] = nextVal
+      else next[k] = v
     })
     onChange(next)
   }
@@ -99,30 +103,34 @@ function PostureEditor({ value, onChange }) {
         <div className="posture-row" key={i}>
           <Input
             label={`Claim ${i + 1} name`}
-            placeholder="managed"
+            placeholder={allowAdd ? 'managed' : undefined}
             value={key}
+            disabled={!allowAdd}
             onChange={(e) => updateAt(i, e.target.value, val)}
           />
           <Input
             label={`Claim ${i + 1} value`}
-            placeholder="true"
+            placeholder={allowAdd ? 'true' : undefined}
             value={val}
+            disabled={!allowAdd}
             onChange={(e) => updateAt(i, key, e.target.value)}
           />
           <IconButton
             icon={<Trash2 size={16} strokeWidth={1.75} />}
             label={`Remove claim ${i + 1}`}
-            tooltip="Remove claim"
+            tooltip={allowAdd ? 'Remove claim' : 'Remove legacy claim'}
             variant="danger"
-            onClick={() => updateAt(i, '', '')}
+            onClick={() => removeAt(i)}
           />
         </div>
       ))}
-      <div className="posture-add">
-        <Button size="sm" icon={<Plus size={15} strokeWidth={1.75} />} onClick={add}>Add claim</Button>
-      </div>
+      {allowAdd && (
+        <div className="posture-add">
+          <Button size="sm" icon={<Plus size={15} strokeWidth={1.75} />} onClick={add}>Add claim</Button>
+        </div>
+      )}
       <p className="field-note">
-        Device posture claims are legacy and not issued by Google. Leave this empty unless an older rule already uses it.
+        {hint || 'Device posture claims are legacy and not issued by Google. Use them only to test how an older rule behaves.'}
       </p>
     </div>
   )
@@ -156,6 +164,10 @@ function RuleForm({ initial, users, groups, onSubmit, onCancel }) {
     }
     if (!rule.name.trim()) {
       setError('A rule name is required.')
+      return
+    }
+    if (Object.keys(rule.devicePosture || {}).length > 0) {
+      setError('Device posture is not supported. Remove all legacy device posture claims before saving this rule.')
       return
     }
     setError('')
@@ -331,7 +343,19 @@ function RuleForm({ initial, users, groups, onSubmit, onCancel }) {
         )}
         <div className="posture-block">
           <span className="field-legend">Device posture</span>
-          <PostureEditor value={rule.devicePosture} onChange={(v) => patch('devicePosture', v)} />
+          {Object.keys(rule.devicePosture || {}).length > 0 && (
+            <div className="posture-warning">
+              <Alert tone="warning" title="Remove legacy posture claims to save">
+                Google does not issue device posture claims and the control plane rejects rules with device_posture values. Remove every legacy claim below before saving this rule.
+              </Alert>
+            </div>
+          )}
+          <PostureEditor
+            value={rule.devicePosture}
+            onChange={(v) => patch('devicePosture', v)}
+            allowAdd={false}
+            hint="Device posture is not supported: Google does not issue posture claims, and the control plane rejects rules with device_posture values. Legacy claims are read-only; remove every claim before saving."
+          />
         </div>
       </section>
 
@@ -425,7 +449,7 @@ function PolicyTest({ users, groups }) {
 
         <fieldset className="field-group">
           <legend>Groups</legend>
-          <p className="field-hint">Select the groups the IdP would assign to this user.</p>
+          <p className="field-hint">Select the groups this user belongs to.</p>
           <div className="checkbox-row">
             {groups.map((g) => (
               <Checkbox
@@ -536,11 +560,11 @@ export default function Rules() {
     if (!pending) return ''
     if (pending.type === 'delete') return `Delete rule "${pending.rule.name}"? Active peers will be re-evaluated immediately.`
     if (pending.type === 'toggle') return pending.rule.enabled
-      ? `Disable "${pending.rule.name}"? It will stop matching new connections.`
-      : `Enable "${pending.rule.name}"? It will start matching connections immediately.`
+      ? `Disable "${pending.rule.name}"? It stops matching immediately and active peers are re-evaluated.`
+      : `Enable "${pending.rule.name}"? It starts matching immediately and active peers are re-evaluated.`
     return pending.type === 'create'
       ? `Create rule "${pending.payload.name}"? Active peers will be re-evaluated immediately.`
-      : `Replace rule "${pending.payload.name}"? Its full configuration will be saved.`
+      : `Replace rule "${pending.payload.name}"? Its full configuration will be saved and active peers will be re-evaluated.`
   }
 
   const confirm = async () => {
@@ -548,24 +572,28 @@ export default function Rules() {
     setBusy(true)
     try {
       if (pending.type === 'delete') {
-        await api.del(`/admin/rules/${encodeURIComponent(pending.rule.id)}`)
+        const res = await api.del(`/admin/rules/${encodeURIComponent(pending.rule.id)}`)
         notify({ tone: 'success', title: 'Rule deleted', message: pending.rule.name })
+        notifyWarnings(notify, res)
       } else if (pending.type === 'create') {
-        await api.post('/admin/rules', pending.payload)
+        const res = await api.post('/admin/rules', pending.payload)
         notify({ tone: 'success', title: 'Rule created', message: pending.payload.name })
+        notifyWarnings(notify, res)
         setEditing(null)
       } else if (pending.type === 'update') {
-        await api.put(`/admin/rules/${encodeURIComponent(pending.rule.id)}`, pending.payload)
+        const res = await api.put(`/admin/rules/${encodeURIComponent(pending.rule.id)}`, pending.payload)
         notify({ tone: 'success', title: 'Rule updated', message: pending.payload.name })
+        notifyWarnings(notify, res)
         setEditing(null)
       } else if (pending.type === 'toggle') {
         const payload = ruleToPayload({ ...pending.rule, enabled: !pending.rule.enabled })
-        await api.put(`/admin/rules/${encodeURIComponent(pending.rule.id)}`, payload)
+        const res = await api.put(`/admin/rules/${encodeURIComponent(pending.rule.id)}`, payload)
         notify({
           tone: pending.rule.enabled ? 'warning' : 'success',
           title: pending.rule.enabled ? 'Rule disabled' : 'Rule enabled',
           message: pending.rule.name,
         })
+        notifyWarnings(notify, res)
       }
       setPending(null)
       await load()
@@ -634,17 +662,24 @@ export default function Rules() {
             size="sm"
             variant={r.enabled ? 'danger' : 'secondary'}
             icon={r.enabled ? <PowerOff size={15} strokeWidth={1.75} /> : <Power size={15} strokeWidth={1.75} />}
+            aria-label={`${r.enabled ? 'Disable' : 'Enable'} rule ${r.name}`}
             onClick={() => setPending({ type: 'toggle', rule: r })}
           >
             {r.enabled ? 'Disable' : 'Enable'}
           </Button>
-          <Button size="sm" icon={<Pencil size={15} strokeWidth={1.75} />} onClick={() => openRuleForm(r)}>
+          <Button
+            size="sm"
+            icon={<Pencil size={15} strokeWidth={1.75} />}
+            aria-label={`Edit rule ${r.name}`}
+            onClick={() => openRuleForm(r)}
+          >
             Edit
           </Button>
           <Button
             size="sm"
             variant="danger"
             icon={<Trash2 size={15} strokeWidth={1.75} />}
+            aria-label={`Delete rule ${r.name}`}
             onClick={() => setPending({ type: 'delete', rule: r })}
           >
             Delete
@@ -658,7 +693,7 @@ export default function Rules() {
     <>
       <PageHeader
         title="Policy rules"
-        description="Rules are evaluated in priority order. The last matching rule wins; unmatched traffic is denied by default."
+        description="Rules are evaluated in priority order. The last matching rule wins; at equal priority deny wins. Unmatched traffic is denied by default."
         actions={(
           <>
             <Button icon={<RefreshCw size={16} strokeWidth={1.75} />} onClick={load} disabled={loading}>

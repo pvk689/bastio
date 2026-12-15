@@ -118,6 +118,7 @@ export default function Sessions() {
             variant="danger"
             icon={<Power size={15} strokeWidth={1.75} />}
             disabled={s.revoked}
+            aria-label={`Revoke session for ${s.userEmail || shortID(s.userID, 8)}`}
             onClick={() => setPending(s)}
           >
             Revoke

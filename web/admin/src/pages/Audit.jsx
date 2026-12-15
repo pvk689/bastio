@@ -55,7 +55,9 @@ export default function Audit() {
 
   const rows = useMemo(() => events.map((e, index) => ({
     ...e,
-    rowID: `${e.id ?? 'event'}-${index}`,
+    rowID: e.id !== undefined && e.id !== null && e.id !== ''
+      ? `id:${String(e.id)}`
+      : `index:${index}:${String(e.createdAt ?? '')}`,
   })), [events])
 
   const limitOptions = LIMITS.map((n) => ({ value: String(n), label: String(n) }))

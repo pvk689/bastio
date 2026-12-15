@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useState } from 'react'
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { Info, RefreshCw, Server, Trash2, TriangleAlert } from 'lucide-react'
 import { api, normalizeFailedCommand, normalizeGateway } from '../api'
 import {
@@ -12,34 +12,84 @@ import { MetricCard } from '../components/arc/metric-card/metric-card'
 import { SortableDataTable } from '../components/arc/sortable-data-table/sortable-data-table'
 import { Switch } from '../components/arc/switch/switch'
 import { Tooltip } from '../components/arc/tooltip/tooltip'
-import { errorMessage, formatTime, shortID } from '../utils'
+import { errorMessage, formatTime, notifyWarnings, shortID } from '../utils'
 
-function FailedCommandsDialog({ open, gateway, onClose }) {
+function isAbortError(err, signal) {
+  return Boolean(signal?.aborted || err?.name === 'AbortError' || err?.code === 'aborted')
+}
+
+function FailedCommandsBody({ open, gateway, onClose }) {
   const [items, setItems] = useState([])
   const [next, setNext] = useState(0)
-  const [loading, setLoading] = useState(false)
+  const [loading, setLoading] = useState(true)
   const [error, setError] = useState(null)
+  const requestSeq = useRef(0)
+  const abortRef = useRef(null)
 
-  const load = useCallback(async (before) => {
-    if (!gateway) return
+  useEffect(() => {
+    if (!open) return undefined
+    const controller = new AbortController()
+    abortRef.current?.abort()
+    abortRef.current = controller
+    const seq = requestSeq.current + 1
+    requestSeq.current = seq
+    setItems([])
+    setNext(0)
+    setError(null)
+    setLoading(true)
+    ;(async () => {
+      try {
+        const data = await api.get(
+          `/admin/gateways/${encodeURIComponent(gateway.id)}/failed-commands?limit=50`,
+          { signal: controller.signal },
+        )
+        if (seq !== requestSeq.current || controller.signal.aborted) return
+        setItems((Array.isArray(data?.commands) ? data.commands : []).map(normalizeFailedCommand))
+        setNext(data?.has_more ? Number(data.next_before) || 0 : 0)
+        setLoading(false)
+      } catch (err) {
+        if (seq !== requestSeq.current || isAbortError(err, controller.signal)) return
+        setError(err)
+        setLoading(false)
+      }
+    })()
+    return () => {
+      requestSeq.current += 1
+      abortRef.current?.abort()
+      abortRef.current = null
+    }
+  }, [gateway.id, open])
+
+  useEffect(() => () => {
+    requestSeq.current += 1
+    abortRef.current?.abort()
+  }, [])
+
+  const loadMore = async () => {
+    if (loading || !next) return
+    const controller = new AbortController()
+    abortRef.current?.abort()
+    abortRef.current = controller
+    const seq = requestSeq.current + 1
+    requestSeq.current = seq
     setLoading(true)
     setError(null)
     try {
-      const qs = `limit=50${before ? `&before=${before}` : ''}`
-      const data = await api.get(`/admin/gateways/${encodeURIComponent(gateway.id)}/failed-commands?${qs}`)
+      const data = await api.get(
+        `/admin/gateways/${encodeURIComponent(gateway.id)}/failed-commands?limit=50&before=${next}`,
+        { signal: controller.signal },
+      )
+      if (seq !== requestSeq.current || controller.signal.aborted) return
       const rows = (Array.isArray(data?.commands) ? data.commands : []).map(normalizeFailedCommand)
-      setItems((cur) => (before ? [...cur, ...rows] : rows))
+      setItems((cur) => [...cur, ...rows])
       setNext(data?.has_more ? Number(data.next_before) || 0 : 0)
+      setLoading(false)
     } catch (err) {
+      if (seq !== requestSeq.current || isAbortError(err, controller.signal)) return
       setError(err)
-    } finally {
       setLoading(false)
     }
-  }, [gateway])
-
-  useEffect(() => {
-    if (open && gateway) load(0)
-  }, [open, gateway, load])
+  }
 
   const rows = useMemo(() => items.map((c, index) => ({
     ...c,
@@ -92,42 +142,51 @@ function FailedCommandsDialog({ open, gateway, onClose }) {
   ]
 
   return (
+    <>
+      {error && <Alert tone="danger" title="Could not load failed commands">{errorMessage(error)}</Alert>}
+      {!error && !loading && items.length === 0 && (
+        <div className="empty-wrap">
+          <EmptyState
+            icon={<Server size={24} strokeWidth={1.5} />}
+            title="No failed commands"
+            description="This gateway has no dead-lettered commands."
+            label="Failed commands"
+          />
+        </div>
+      )}
+      {items.length > 0 && (
+        <SortableDataTable
+          rows={rows}
+          columns={columns}
+          rowKey="rowID"
+          caption="Failed commands"
+          emptyMessage="No failed commands"
+        />
+      )}
+      {loading && items.length === 0 && <LoadingBlock label="Loading failed commands..." lines={3} />}
+      <div className="dialog-actions">
+        {next > 0 && (
+          <Button variant="secondary" loading={loading} onClick={loadMore}>
+            {loading ? 'Loading...' : 'Load more'}
+          </Button>
+        )}
+        <Button onClick={onClose}>Close</Button>
+      </div>
+    </>
+  )
+}
+
+function FailedCommandsDialog({ open, gateway, contentKey, onClose }) {
+  return (
     <Dialog open={open} onOpenChange={(nextOpen) => { if (!nextOpen) onClose() }}>
       <DialogContent
         title={gateway ? `Failed commands for ${gateway.name}` : 'Failed commands'}
         description="Dead-lettered after repeated apply failures. The agent gave up and moved on. Read-only, raw payloads are never shown."
         className="dialog-wide"
       >
-        {error && <Alert tone="danger" title="Could not load failed commands">{errorMessage(error)}</Alert>}
-        {!error && !loading && items.length === 0 && (
-          <div className="empty-wrap">
-            <EmptyState
-              icon={<Server size={24} strokeWidth={1.5} />}
-              title="No failed commands"
-              description="This gateway has no dead-lettered commands."
-              label="Failed commands"
-            />
-          </div>
+        {gateway && (
+          <FailedCommandsBody key={contentKey} open={open} gateway={gateway} onClose={onClose} />
         )}
-        {items.length > 0 && (
-          <SortableDataTable
-            rows={rows}
-            columns={columns}
-            rowKey="rowID"
-            caption="Failed commands"
-            emptyMessage="No failed commands"
-          />
-        )}
-        {loading && items.length === 0 && <LoadingBlock label="Loading failed commands..." lines={3} />}
-        <div className="dialog-actions">
-          {loading && items.length > 0 && (
-            <Button variant="secondary" loading onClick={() => load(next)}>Loading...</Button>
-          )}
-          {!loading && next > 0 && (
-            <Button variant="secondary" onClick={() => load(next)}>Load more</Button>
-          )}
-          <Button onClick={onClose}>Close</Button>
-        </div>
       </DialogContent>
     </Dialog>
   )
@@ -142,7 +201,13 @@ export default function Gateways() {
   const [pending, setPending] = useState(null)
   const [busy, setBusy] = useState(false)
   const [viewing, setViewing] = useState(null)
+  const [viewingKey, setViewingKey] = useState(0)
   const [toggling, setToggling] = useState(null)
+
+  const openFailedCommands = (gateway) => {
+    setViewingKey((key) => key + 1)
+    setViewing(gateway)
+  }
 
   const load = useCallback(async () => {
     setLoading(true)
@@ -171,9 +236,10 @@ export default function Gateways() {
     if (!pending) return
     setBusy(true)
     try {
-      await api.del(`/admin/gateways/${encodeURIComponent(pending.id)}`)
+      const res = await api.del(`/admin/gateways/${encodeURIComponent(pending.id)}`)
       setGateways((list) => list.filter((g) => g.id !== pending.id))
       notify({ tone: 'success', title: 'Gateway deleted', message: pending.name })
+      notifyWarnings(notify, res, 'Saved with warnings')
       setPending(null)
     } catch (err) {
       notify({ tone: 'error', title: 'Could not delete gateway', message: errorMessage(err) })
@@ -197,6 +263,7 @@ export default function Gateways() {
           ? `${gateway.name} is now used automatically by clients that do not name a gateway.`
           : `${gateway.name} is only used when a client selects it explicitly.`,
       })
+      notifyWarnings(notify, data, 'Saved with warnings')
     } catch (err) {
       notify({ tone: 'error', title: 'Could not update auto connect', message: errorMessage(err) })
     } finally {
@@ -275,7 +342,7 @@ export default function Gateways() {
               variant="danger"
               icon={<TriangleAlert size={15} strokeWidth={1.75} />}
               aria-label={`${g.failedCommands} failed commands on ${g.name}, view`}
-              onClick={() => setViewing(g)}
+              onClick={() => openFailedCommands(g)}
             >
               {g.failedCommands} failed
             </Button>
@@ -298,6 +365,7 @@ export default function Gateways() {
             size="sm"
             variant="danger"
             icon={<Trash2 size={15} strokeWidth={1.75} />}
+            aria-label={`Delete gateway ${g.name || shortID(g.id, 8)}`}
             onClick={() => setPending(g)}
           >
             Delete
@@ -401,6 +469,7 @@ export default function Gateways() {
       <FailedCommandsDialog
         open={Boolean(viewing)}
         gateway={shownViewing}
+        contentKey={viewingKey}
         onClose={() => setViewing(null)}
       />
 

@@ -59,3 +59,17 @@ export function errorMessage(err) {
   if (err.code && err.description) return `[${err.code}] ${err.description}`
   return err.description || err.message || String(err)
 }
+
+// Admin mutation responses may include reconcile warnings (for example when
+// the policy was saved but a firewall update failed). Show them instead of
+// silently reporting success.
+export function notifyWarnings(notify, res, title = 'Policy saved with warnings') {
+  if (!res || typeof res !== 'object' || !Array.isArray(res.warnings)) return []
+  const warnings = res.warnings
+    .map((warning) => String(warning).trim())
+    .filter(Boolean)
+  if (warnings.length) {
+    notify({ tone: 'warning', title, message: warnings.join(' ') })
+  }
+  return warnings
+}

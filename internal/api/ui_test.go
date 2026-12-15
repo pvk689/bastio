@@ -143,8 +143,12 @@ func prefixAll(prefix string, names []string) []string {
 }
 
 // The admin bundle must stay self-contained under the same-origin CSP: no
-// inline scripts, no remote script/style/font references, and every local
-// asset referenced from index.html or CSS must exist in the embedded dist.
+// inline scripts or style blocks, no remote script/style/font references, and
+// every local asset referenced from index.html or CSS must exist in the
+// embedded dist. The JS bundle may only contain the known non-fetched runtime
+// metadata URLs from React (error docs), SVG/XML namespaces and Motion's error
+// docs; any other remote URL, protocol-relative URL, remote import or remote
+// network/script target fails the test.
 func TestUIShipsSelfContainedAssets(t *testing.T) {
 	indexBytes, err := fs.ReadFile(adminui.FS(), "index.html")
 	if err != nil {
@@ -152,22 +156,41 @@ func TestUIShipsSelfContainedAssets(t *testing.T) {
 	}
 	index := string(indexBytes)
 
+	if regexp.MustCompile(`(?i)<style\b`).MatchString(index) {
+		t.Error("index.html has an inline <style> block; styles must load from the self-hosted bundle")
+	}
 	scriptTags := regexp.MustCompile(`(?i)<script\b[^>]*>`).FindAllString(index, -1)
 	if len(scriptTags) == 0 {
 		t.Fatal("index.html has no script tag to load the app bundle")
 	}
+	srcAttrRe := regexp.MustCompile(`(?i)\bsrc\s*=`)
 	for _, tag := range scriptTags {
-		if !strings.Contains(tag, "src=") {
+		if !srcAttrRe.MatchString(tag) {
 			t.Errorf("index.html has an inline script tag under script-src 'self': %q", tag)
 		}
 	}
-	if strings.Contains(index, "http://") || strings.Contains(index, "https://") || strings.Contains(index, "//cdn") {
-		t.Errorf("index.html references a remote URL: %q", index)
+	if regexp.MustCompile(`(?i)(?:https?:)?//[a-z0-9]`).MatchString(index) {
+		t.Errorf("index.html references a remote or protocol-relative URL: %q", index)
 	}
 
-	attrRe := regexp.MustCompile(`(?i)(?:src|href)="([^"]+)"`)
-	for _, match := range attrRe.FindAllStringSubmatch(index, -1) {
-		ref := match[1]
+	attrRe := regexp.MustCompile(`(?i)(?:^|\s)(?:src|href|poster|action|data)\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s>]+))`)
+	attrMatches := attrRe.FindAllStringSubmatch(index, -1)
+	if len(attrMatches) == 0 {
+		t.Fatal("index.html has no src/href attributes to verify")
+	}
+	for _, match := range attrMatches {
+		ref := ""
+		for _, group := range match[1:] {
+			if group != "" {
+				ref = group
+				break
+			}
+		}
+		ref = strings.TrimSpace(ref)
+		if ref == "" {
+			t.Errorf("index.html has an empty asset reference in %q", match[0])
+			continue
+		}
 		if strings.HasPrefix(ref, "data:") || strings.HasPrefix(ref, "#") {
 			continue
 		}
@@ -182,30 +205,58 @@ func TestUIShipsSelfContainedAssets(t *testing.T) {
 	}
 
 	urlRe := regexp.MustCompile(`url\(([^)]+)\)`)
+	cssCount, jsCount, urlCount := 0, 0, 0
 	err = fs.WalkDir(adminui.FS(), "assets", func(name string, d fs.DirEntry, walkErr error) error {
-		if walkErr != nil || d.IsDir() || !strings.HasSuffix(name, ".css") {
+		if walkErr != nil || d.IsDir() {
 			return walkErr
 		}
 		body, readErr := fs.ReadFile(adminui.FS(), name)
 		if readErr != nil {
 			return readErr
 		}
-		css := string(body)
-		if strings.Contains(css, "@import") {
-			t.Errorf("CSS %s uses @import: bundle must be self-contained", name)
-		}
-		for _, match := range urlRe.FindAllStringSubmatch(css, -1) {
-			ref := strings.Trim(strings.TrimSpace(match[1]), `"'`)
-			if strings.HasPrefix(ref, "data:") || strings.HasPrefix(ref, "#") {
-				continue
+		switch {
+		case strings.HasSuffix(name, ".css"):
+			cssCount++
+			css := string(body)
+			if regexp.MustCompile(`(?i)@import\b`).MatchString(css) {
+				t.Errorf("CSS %s uses @import: bundle must be self-contained", name)
 			}
-			if strings.HasPrefix(ref, "http://") || strings.HasPrefix(ref, "https://") || strings.HasPrefix(ref, "//") {
-				t.Errorf("CSS %s references remote asset %q", name, ref)
-				continue
+			for _, match := range urlRe.FindAllStringSubmatch(css, -1) {
+				urlCount++
+				ref := strings.Trim(strings.TrimSpace(match[1]), `"'`)
+				if strings.HasPrefix(ref, "data:") || strings.HasPrefix(ref, "#") {
+					continue
+				}
+				if strings.HasPrefix(ref, "http://") || strings.HasPrefix(ref, "https://") || strings.HasPrefix(ref, "//") {
+					t.Errorf("CSS %s references remote asset %q", name, ref)
+					continue
+				}
+				target := path.Clean(path.Join(path.Dir(name), ref))
+				if _, statErr := fs.Stat(adminui.FS(), target); statErr != nil {
+					t.Errorf("CSS %s references missing asset %q: %v", name, ref, statErr)
+				}
 			}
-			target := path.Clean(path.Join(path.Dir(name), ref))
-			if _, statErr := fs.Stat(adminui.FS(), target); statErr != nil {
-				t.Errorf("CSS %s references missing asset %q: %v", name, ref, statErr)
+		case strings.HasSuffix(name, ".js"):
+			jsCount++
+			js := string(body)
+			for _, match := range regexp.MustCompile(`(?:https?:)?//[A-Za-z0-9.-]+\.[A-Za-z]{2,}[^\s"'<>)\\]*`).FindAllString(js, -1) {
+				if !isAllowedRuntimeURL(match) {
+					t.Errorf("JS %s references remote or protocol-relative URL %q", name, match)
+				}
+			}
+			contexts := []struct {
+				desc string
+				re   *regexp.Regexp
+			}{
+				{"remote import", regexp.MustCompile(`(?i)(?:\bfrom\s*|\bimport\s*\(\s*|\bimport\s*)\s*["'\x60]\s*(?:https?:)?//`)},
+				{"remote network call", regexp.MustCompile(`(?i)\b(?:fetch|XMLHttpRequest|WebSocket|EventSource|importScripts|sendBeacon)\b[^;\n]{0,200}["'\x60]\s*(?:https?:)?//`)},
+				{"remote script source", regexp.MustCompile(`(?i)(?:\.src\s*=\s*|\bsrc\s*:\s*)["'\x60]\s*(?:https?:)?//`)},
+				{"remote script element", regexp.MustCompile(`(?i)createElement\s*\(\s*["'\x60]script["'\x60]\s*\)[^;\n]{0,200}["'\x60]\s*(?:https?:)?//`)},
+			}
+			for _, ctx := range contexts {
+				if ctx.re.MatchString(js) {
+					t.Errorf("JS %s contains a %s reference", name, ctx.desc)
+				}
 			}
 		}
 		return nil
@@ -213,6 +264,34 @@ func TestUIShipsSelfContainedAssets(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	if cssCount == 0 {
+		t.Error("no built CSS asset found to verify")
+	}
+	if jsCount == 0 {
+		t.Error("no built JS asset found to verify")
+	}
+	if urlCount == 0 {
+		t.Error("no CSS url() references found: self-hosted font verification would be a false pass")
+	}
+}
+
+// isAllowedRuntimeURL lists the only remote URL literals allowed in the JS
+// bundle: runtime error/documentation text and XML namespace identifiers that
+// are never fetched or used as asset locations.
+func isAllowedRuntimeURL(raw string) bool {
+	allowed := []string{
+		"https://react.dev/errors/",
+		"https://react.dev/reference/",
+		"http://www.w3.org/",
+		"https://www.w3.org/",
+		"https://motion.dev/troubleshooting/",
+	}
+	for _, prefix := range allowed {
+		if strings.HasPrefix(raw, prefix) {
+			return true
+		}
+	}
+	return false
 }
 
 // The shipped bundle must implement the Google authorization-code handoff:

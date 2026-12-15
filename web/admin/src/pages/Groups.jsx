@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useState } from 'react'
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { Check, Pencil, Plus, RefreshCw, Trash2, UsersRound } from 'lucide-react'
 import { api, normalizeGroup, normalizeUser } from '../api'
 import {
@@ -14,7 +14,7 @@ import { Input } from '../components/arc/input/input'
 import { MetricCard } from '../components/arc/metric-card/metric-card'
 import { Select } from '../components/arc/select/select'
 import { SortableDataTable } from '../components/arc/sortable-data-table/sortable-data-table'
-import { errorMessage, shortID } from '../utils'
+import { errorMessage, notifyWarnings, shortID } from '../utils'
 
 const emptyForm = { name: '', source: 'local' }
 
@@ -34,6 +34,7 @@ export default function Groups() {
   const [selected, setSelected] = useState([])
   const [memberQuery, setMemberQuery] = useState('')
   const [memberLoading, setMemberLoading] = useState(false)
+  const memberRequest = useRef(0)
 
   const load = useCallback(async () => {
     setLoading(true)
@@ -66,6 +67,8 @@ export default function Groups() {
   }
 
   const openMembers = async (group) => {
+    const requestId = memberRequest.current + 1
+    memberRequest.current = requestId
     setMemberGroup(group)
     setMemberQuery('')
     setCurrentMembers([])
@@ -77,16 +80,24 @@ export default function Groups() {
         api.get(`/admin/groups/${encodeURIComponent(group.id)}/members`),
         api.get('/admin/users'),
       ])
+      if (memberRequest.current !== requestId) return
       const m = (Array.isArray(members) ? members : []).map(normalizeUser)
       setCurrentMembers(m)
       setSelected(m.map((u) => u.id))
       setAllUsers((Array.isArray(users) ? users : []).map(normalizeUser))
     } catch (err) {
+      if (memberRequest.current !== requestId) return
       notify({ tone: 'error', title: 'Could not load membership', message: errorMessage(err) })
       setMemberGroup(null)
     } finally {
-      setMemberLoading(false)
+      if (memberRequest.current === requestId) setMemberLoading(false)
     }
+  }
+
+  const closeMembers = () => {
+    memberRequest.current += 1
+    setMemberGroup(null)
+    setMemberLoading(false)
   }
 
   const toggleSelected = (id) => {
@@ -98,25 +109,29 @@ export default function Groups() {
     setBusy(true)
     try {
       if (pending.type === 'create') {
-        await api.post('/admin/groups', pending.payload)
+        const res = await api.post('/admin/groups', pending.payload)
         notify({ tone: 'success', title: 'Group created', message: pending.payload.name })
+        notifyWarnings(notify, res)
         setForm(null)
         await load()
       } else if (pending.type === 'edit') {
-        await api.put(`/admin/groups/${encodeURIComponent(pending.group.id)}`, pending.payload)
+        const res = await api.put(`/admin/groups/${encodeURIComponent(pending.group.id)}`, pending.payload)
         setGroups((list) => list.map((g) => g.id === pending.group.id
           ? { ...g, ...pending.payload } : g))
         notify({ tone: 'success', title: 'Group updated', message: pending.payload.name })
+        notifyWarnings(notify, res)
         setForm(null)
       } else if (pending.type === 'delete') {
-        await api.del(`/admin/groups/${encodeURIComponent(pending.group.id)}`)
+        const res = await api.del(`/admin/groups/${encodeURIComponent(pending.group.id)}`)
         setGroups((list) => list.filter((g) => g.id !== pending.group.id))
         notify({ tone: 'success', title: 'Group deleted', message: pending.group.name })
+        notifyWarnings(notify, res)
       } else if (pending.type === 'members') {
-        await api.put(`/admin/groups/${encodeURIComponent(memberGroup.id)}/members`, { user_ids: pending.userIDs })
+        const res = await api.put(`/admin/groups/${encodeURIComponent(memberGroup.id)}/members`, { user_ids: pending.userIDs })
         const chosen = allUsers.filter((u) => pending.userIDs.includes(u.id))
         setCurrentMembers(chosen)
         notify({ tone: 'success', title: 'Membership saved', message: `${chosen.length} ${chosen.length === 1 ? 'user' : 'users'} in ${memberGroup.name}` })
+        notifyWarnings(notify, res)
         setMemberGroup(null)
       }
       setPending(null)
@@ -138,7 +153,7 @@ export default function Groups() {
     switch (pending.type) {
       case 'create': return `Create group "${pending.payload.name}" with source ${pending.payload.source}?`
       case 'edit': return `Save changes to "${pending.payload.name}"? Its source will be ${pending.payload.source}.`
-      case 'delete': return `Delete group "${pending.group.name}"? Members lose any access granted by rules that reference this group.`
+      case 'delete': return `Delete group "${pending.group.name}"? A group referenced by any rule cannot be deleted; update those rules first.`
       case 'members': return `Replace the members of "${memberGroup?.name}" with ${pending.userIDs.length} selected ${pending.userIDs.length === 1 ? 'user' : 'users'}? This overwrites the full list.`
       default: return 'Confirm this change?'
     }
@@ -147,6 +162,7 @@ export default function Groups() {
   const localCount = groups.filter((g) => g.source !== 'idp').length
   const idpCount = groups.length - localCount
   const shownGroup = useLast(memberGroup)
+  const shownForm = useLast(form)
 
   const columns = [
     {
@@ -176,6 +192,7 @@ export default function Groups() {
             size="sm"
             icon={<UsersRound size={15} strokeWidth={1.75} />}
             disabled={g.source === 'idp'}
+            aria-label={`Members of ${g.name}`}
             onClick={() => openMembers(g)}
           >
             Members
@@ -185,6 +202,7 @@ export default function Groups() {
             variant="ghost"
             icon={<Pencil size={15} strokeWidth={1.75} />}
             disabled={g.source === 'idp'}
+            aria-label={`Edit group ${g.name}`}
             onClick={() => openEdit(g)}
           >
             Edit
@@ -194,6 +212,7 @@ export default function Groups() {
             variant="danger"
             icon={<Trash2 size={15} strokeWidth={1.75} />}
             disabled={g.source === 'idp'}
+            aria-label={`Delete group ${g.name}`}
             onClick={() => setPending({ type: 'delete', group: g })}
           >
             Delete
@@ -261,29 +280,29 @@ export default function Groups() {
       )}
 
       <Dialog open={Boolean(form)} onOpenChange={(open) => { if (!open) setForm(null) }}>
-        <DialogContent title={form?.mode === 'edit' ? 'Edit group' : 'New group'}>
-          {form && (
+        <DialogContent title={shownForm?.mode === 'edit' ? 'Edit group' : 'New group'}>
+          {shownForm && (
             <form onSubmit={submitForm} className="form-stack">
               <Input
                 label="Name"
-                value={form.name}
+                value={shownForm.name}
                 autoFocus
                 placeholder="engineering"
-                onChange={(e) => setForm((f) => ({ ...f, name: e.target.value }))}
+                onChange={(e) => setForm((f) => (f ? { ...f, name: e.target.value } : f))}
               />
               <Select
                 label="Source"
-                value={form.source || 'local'}
-                onValueChange={(value) => setForm((f) => ({ ...f, source: value }))}
+                value={shownForm.source || 'local'}
+                onValueChange={(value) => setForm((f) => (f ? { ...f, source: value } : f))}
                 options={[
                   { value: 'local', label: 'local' },
-                  ...(form.source === 'idp' ? [{ value: 'idp', label: 'idp' }] : []),
+                  ...(shownForm.source === 'idp' ? [{ value: 'idp', label: 'idp' }] : []),
                 ]}
                 description="Local groups are managed here. Legacy IdP groups come from older records and are read-only."
               />
               <div className="dialog-actions">
                 <Button variant="secondary" onClick={() => setForm(null)}>Cancel</Button>
-                <Button type="submit" variant="primary" icon={<Check size={16} strokeWidth={1.75} />} disabled={!form.name.trim()}>
+                <Button type="submit" variant="primary" icon={<Check size={16} strokeWidth={1.75} />} disabled={!shownForm.name.trim()}>
                   Continue
                 </Button>
               </div>
@@ -292,7 +311,7 @@ export default function Groups() {
         </DialogContent>
       </Dialog>
 
-      <Drawer open={Boolean(memberGroup)} onOpenChange={(open) => { if (!open) setMemberGroup(null) }}>
+      <Drawer open={Boolean(memberGroup)} onOpenChange={(open) => { if (!open) closeMembers() }}>
         {shownGroup && (
           <DrawerContent title="Group membership" description={shownGroup.name}>
             {memberLoading ? <LoadingBlock label="Loading members..." lines={4} /> : (
@@ -317,7 +336,7 @@ export default function Groups() {
                 </div>
                 <p className="muted small">Selected: {selected.length} {selected.length === 1 ? 'user' : 'users'}</p>
                 <div className="form-footer">
-                  <Button variant="secondary" onClick={() => setMemberGroup(null)}>Cancel</Button>
+                  <Button variant="secondary" onClick={closeMembers}>Cancel</Button>
                   <Button
                     variant="primary"
                     icon={<Check size={16} strokeWidth={1.75} />}

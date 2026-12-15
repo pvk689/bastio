@@ -70,7 +70,7 @@ function needsAdminJWT(path) {
   return path.startsWith('/admin/') && path !== '/admin/login'
 }
 
-async function request(path, { method = 'GET', body, auth = true } = {}) {
+async function request(path, { method = 'GET', body, auth = true, signal } = {}) {
   const headers = {}
   let payload
   if (body !== undefined) {
@@ -84,8 +84,14 @@ async function request(path, { method = 'GET', body, auth = true } = {}) {
 
   let res
   try {
-    res = await fetch(path, { method, headers, body: payload, credentials: 'same-origin' })
+    res = await fetch(path, { method, headers, body: payload, credentials: 'same-origin', signal })
   } catch (err) {
+    if (signal?.aborted || err?.name === 'AbortError') {
+      const aborted = new Error('Request aborted')
+      aborted.name = 'AbortError'
+      aborted.code = 'aborted'
+      throw aborted
+    }
     throw new ApiError(0, 'network_error', `Cannot reach control plane: ${err.message}`)
   }
 
@@ -114,7 +120,7 @@ async function request(path, { method = 'GET', body, auth = true } = {}) {
 }
 
 export const api = {
-  get: (path) => request(path),
+  get: (path, opts) => request(path, opts),
   post: (path, body, opts) => request(path, { method: 'POST', body, ...opts }),
   put: (path, body, opts) => request(path, { method: 'PUT', body, ...opts }),
   del: (path, opts) => request(path, { method: 'DELETE', ...opts }),

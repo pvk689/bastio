@@ -1,6 +1,6 @@
-import { useCallback, useEffect, useMemo, useState } from 'react'
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import {
-  Activity, ChevronRight, LogOut, Menu, Moon, ScrollText, Search, Server, ShieldCheck, Sun,
+  Activity, ChevronRight, LogOut, Menu, Moon, ScrollText, Search, Server, ShieldCheck, Sun, X,
   Users as UsersIcon, UsersRound,
 } from 'lucide-react'
 import { clearSession, getIdentity, getToken, takeLoginCodeFromURL } from './api'
@@ -20,6 +20,7 @@ import Gateways from './pages/Gateways'
 import Audit from './pages/Audit'
 
 const THEME_KEY = 'bastio.admin.theme'
+const MOBILE_QUERY = '(max-width: 900px)'
 
 const NAV = [
   { key: 'users', label: 'Users', icon: UsersIcon, hint: 'Identities and access' },
@@ -50,6 +51,14 @@ function initialTheme() {
   return attr === 'light' || attr === 'dark' ? attr : 'dark'
 }
 
+function isMobileViewport() {
+  try {
+    return window.matchMedia(MOBILE_QUERY).matches
+  } catch {
+    return false
+  }
+}
+
 export default function App() {
   const notify = useToast()
   const [token, setToken] = useState(() => getToken())
@@ -61,6 +70,9 @@ export default function App() {
   const [sidebarOpen, setSidebarOpen] = useState(false)
   const [paletteOpen, setPaletteOpen] = useState(false)
   const [theme, setTheme] = useState(initialTheme)
+  const [isMobile, setIsMobile] = useState(isMobileViewport)
+  const sidebarRef = useRef(null)
+  const menuButtonRef = useRef(null)
 
   useEffect(() => {
     if (!window.location.hash) window.location.hash = '#/users'
@@ -94,6 +106,80 @@ export default function App() {
     return () => window.removeEventListener('keydown', onKeyDown)
   }, [loginCode, token])
 
+  useEffect(() => {
+    let query
+    try {
+      query = window.matchMedia(MOBILE_QUERY)
+    } catch {
+      return undefined
+    }
+    const onChange = (event) => {
+      setIsMobile(event.matches)
+      if (!event.matches) setSidebarOpen(false)
+    }
+    setIsMobile(query.matches)
+    if (query.addEventListener) query.addEventListener('change', onChange)
+    else query.addListener?.(onChange)
+    return () => {
+      if (query.removeEventListener) query.removeEventListener('change', onChange)
+      else query.removeListener?.(onChange)
+    }
+  }, [])
+
+  const closeSidebar = useCallback(() => {
+    setSidebarOpen(false)
+    if (isMobile) {
+      window.requestAnimationFrame(() => menuButtonRef.current?.focus())
+    }
+  }, [isMobile])
+
+  useEffect(() => {
+    if (!token || loginCode || !isMobile || !sidebarOpen) return undefined
+    const sidebar = sidebarRef.current
+    const focusables = () => {
+      if (!sidebar) return []
+      return Array.from(sidebar.querySelectorAll('a[href], button:not([disabled]), input:not([disabled]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"])'))
+        .filter((element) => element.getClientRects().length > 0)
+    }
+    const initial = focusables()
+    if (initial.length) initial[0].focus()
+    const previousOverflow = document.body.style.overflow
+    document.body.style.overflow = 'hidden'
+    const onKeyDown = (event) => {
+      if (event.key === 'Escape') {
+        event.preventDefault()
+        closeSidebar()
+        return
+      }
+      if (event.key !== 'Tab') return
+      const list = focusables()
+      if (!list.length) {
+        event.preventDefault()
+        return
+      }
+      const first = list[0]
+      const last = list[list.length - 1]
+      const current = document.activeElement
+      if (!sidebar?.contains(current)) {
+        event.preventDefault()
+        ;(event.shiftKey ? last : first).focus()
+        return
+      }
+      if (event.shiftKey && current === first) {
+        event.preventDefault()
+        last.focus()
+      } else if (!event.shiftKey && current === last) {
+        event.preventDefault()
+        first.focus()
+      }
+    }
+    document.addEventListener('keydown', onKeyDown)
+    return () => {
+      document.removeEventListener('keydown', onKeyDown)
+      document.body.style.overflow = previousOverflow
+    }
+  }, [closeSidebar, isMobile, loginCode, sidebarOpen, token])
+
   const changeTheme = useCallback((next) => {
     document.documentElement.dataset.theme = next
     try {
@@ -118,6 +204,7 @@ export default function App() {
     setToken('')
     setIdentity(null)
     setPaletteOpen(false)
+    setSidebarOpen(false)
     window.location.hash = '#/users'
   }, [])
 
@@ -179,17 +266,33 @@ export default function App() {
         type="button"
         className="mobile-scrim"
         aria-label="Close navigation"
-        onClick={() => setSidebarOpen(false)}
+        onClick={closeSidebar}
         data-open={sidebarOpen}
-        tabIndex={sidebarOpen ? 0 : -1}
+        tabIndex={-1}
+        aria-hidden={!sidebarOpen}
       />
-      <aside className="sidebar" data-open={sidebarOpen}>
+      <aside
+        className="sidebar"
+        id="app-sidebar"
+        ref={sidebarRef}
+        aria-label="Sidebar"
+        data-open={sidebarOpen}
+        inert={isMobile && !sidebarOpen ? true : undefined}
+      >
         <div className="brand">
           <span className="brand-icon"><ShieldCheck size={22} strokeWidth={1.75} aria-hidden="true" /></span>
           <div>
             <strong>Bastio Console</strong>
             <small>Control plane</small>
           </div>
+          {isMobile && (
+            <IconButton
+              className="sidebar-close"
+              icon={<X size={18} strokeWidth={1.75} />}
+              label="Close navigation"
+              onClick={closeSidebar}
+            />
+          )}
         </div>
         <nav className="sidebar-nav" aria-label="Main navigation">
           {NAV.map((item) => {
@@ -200,7 +303,7 @@ export default function App() {
                 href={`#/${item.key}`}
                 className="nav-link"
                 aria-current={item.key === route ? 'page' : undefined}
-                onClick={() => setSidebarOpen(false)}
+                onClick={closeSidebar}
               >
                 <Glyph size={18} strokeWidth={1.75} aria-hidden="true" />
                 <span>{item.label}</span>
@@ -223,13 +326,13 @@ export default function App() {
         </div>
       </aside>
 
-      <div className="main-area">
+      <div className="main-area" inert={isMobile && sidebarOpen ? true : undefined}>
         <header className="topbar">
           <IconButton
+            ref={menuButtonRef}
             className="menu-toggle"
             icon={<Menu size={18} strokeWidth={1.75} />}
-            label={sidebarOpen ? 'Close navigation' : 'Open navigation'}
-            tooltip="Navigation"
+            label="Open navigation"
             aria-expanded={sidebarOpen}
             aria-controls="app-sidebar"
             onClick={() => setSidebarOpen((v) => !v)}
