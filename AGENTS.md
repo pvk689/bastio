@@ -412,7 +412,12 @@ The Admin UI (`/ui/`) returns CSP
 `/auth/google/start?context=ui`; on `?login_code=` it posts `{"login_code": ...}` to
 `/admin/login`, stores the admin JWT in `sessionStorage` and removes the parameter with
 `history.replaceState` (no device-flow polling). `internal/api/ui_test.go` asserts the shipped
-bundle still uses the Google flow and no `/device/code`. The default server key is not in the repo: dev points
+bundle still uses the Google flow, has no `/device/code`, and stays self-contained under the
+CSP (no inline scripts or remote assets). The UI is built from free Arc UI components
+(https://uiarc.dev, MIT) copied from the public registry into
+`web/admin/src/components/arc/`; `foundation.css` provides the design tokens and the Inter and
+Geist fonts are self-hosted from npm. Keep `web/admin/dist` and `internal/api/adminui/dist` in
+sync after UI changes. The default server key is not in the repo: dev points
 `BASTIO_WG_KEY_FILE` outside it (e.g. `/etc/bastio/wg0.key`); `.dockerignore`/`release.yml` exclude
 `*.key`, `*.token`, `.env`, `config.yaml`.
 

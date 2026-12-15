@@ -1,10 +1,20 @@
 import { useCallback, useEffect, useMemo, useState } from 'react'
+import { Check, Pencil, Plus, RefreshCw, Trash2, UsersRound } from 'lucide-react'
 import { api, normalizeGroup, normalizeUser } from '../api'
 import {
-  Alert, Badge, Button, Checkbox, ConfirmDialog, EmptyState, Field, IconButton,
-  LoadingBlock, Modal, PageHeader, Panel, SearchInput, TableShell, useToast,
+  Button, ConfirmDialog, LoadingBlock, PageHeader, SearchInput, useLast, useToast,
 } from '../components'
-import { errorMessage, initials, shortID } from '../utils'
+import { Alert } from '../components/arc/alert/alert'
+import { Badge } from '../components/arc/badge/badge'
+import { Checkbox } from '../components/arc/checkbox/checkbox'
+import { Dialog, DialogContent } from '../components/arc/dialog/dialog'
+import { Drawer, DrawerContent } from '../components/arc/drawer/drawer'
+import { EmptyState } from '../components/arc/empty-state/empty-state'
+import { Input } from '../components/arc/input/input'
+import { MetricCard } from '../components/arc/metric-card/metric-card'
+import { Select } from '../components/arc/select/select'
+import { SortableDataTable } from '../components/arc/sortable-data-table/sortable-data-table'
+import { errorMessage, shortID } from '../utils'
 
 const emptyForm = { name: '', source: 'local' }
 
@@ -51,7 +61,7 @@ export default function Groups() {
 
   const submitForm = (e) => {
     e.preventDefault()
-    if (!form.name.trim()) return
+    if (!form?.name.trim()) return
     setPending({ type: form.mode, payload: { name: form.name.trim(), source: form.source }, group: form.group })
   }
 
@@ -126,123 +136,212 @@ export default function Groups() {
   const confirmCopy = () => {
     if (!pending) return ''
     switch (pending.type) {
-      case 'create': return `Create group “${pending.payload.name}” with source ${pending.payload.source}?`
-      case 'edit': return `Save changes to “${pending.payload.name}”? Its source will be ${pending.payload.source}.`
-      case 'delete': return `Delete group “${pending.group.name}”? Members lose any access granted by rules that reference this group.`
-      case 'members': return `Replace the members of “${memberGroup.name}” with ${pending.userIDs.length} selected ${pending.userIDs.length === 1 ? 'user' : 'users'}? This overwrites the full list.`
+      case 'create': return `Create group "${pending.payload.name}" with source ${pending.payload.source}?`
+      case 'edit': return `Save changes to "${pending.payload.name}"? Its source will be ${pending.payload.source}.`
+      case 'delete': return `Delete group "${pending.group.name}"? Members lose any access granted by rules that reference this group.`
+      case 'members': return `Replace the members of "${memberGroup?.name}" with ${pending.userIDs.length} selected ${pending.userIDs.length === 1 ? 'user' : 'users'}? This overwrites the full list.`
       default: return 'Confirm this change?'
     }
   }
 
+  const localCount = groups.filter((g) => g.source !== 'idp').length
+  const idpCount = groups.length - localCount
+  const shownGroup = useLast(memberGroup)
+
+  const columns = [
+    {
+      key: 'name',
+      label: 'Group',
+      render: (_value, g) => <strong>{g.name}</strong>,
+    },
+    {
+      key: 'source',
+      label: 'Source',
+      render: (_value, g) => (
+        <Badge tone={g.source === 'idp' ? 'info' : 'neutral'}>{g.source}</Badge>
+      ),
+    },
+    {
+      key: 'id',
+      label: 'Group ID',
+      render: (_value, g) => <span className="mono muted truncate" title={g.id}>{shortID(g.id, 12)}</span>,
+    },
+    {
+      key: 'actions',
+      label: 'Actions',
+      sortable: false,
+      render: (_value, g) => (
+        <div className="row-actions">
+          <Button
+            size="sm"
+            icon={<UsersRound size={15} strokeWidth={1.75} />}
+            disabled={g.source === 'idp'}
+            onClick={() => openMembers(g)}
+          >
+            Members
+          </Button>
+          <Button
+            size="sm"
+            variant="ghost"
+            icon={<Pencil size={15} strokeWidth={1.75} />}
+            disabled={g.source === 'idp'}
+            onClick={() => openEdit(g)}
+          >
+            Edit
+          </Button>
+          <Button
+            size="sm"
+            variant="danger"
+            icon={<Trash2 size={15} strokeWidth={1.75} />}
+            disabled={g.source === 'idp'}
+            onClick={() => setPending({ type: 'delete', group: g })}
+          >
+            Delete
+          </Button>
+        </div>
+      ),
+    },
+  ]
+
   return (
     <>
-      <PageHeader title="Groups" icon="groups"
-        description="Group membership drives policy rules. Local groups are managed here; IdP groups refresh on login."
-        actions={<><Button icon="refresh" onClick={load} disabled={loading}>Refresh</Button>
-          <Button variant="primary" icon="plus" onClick={openCreate}>New group</Button></>} />
+      <PageHeader
+        title="Groups"
+        description="Group membership drives policy rules. Local groups are managed here; legacy IdP groups are read-only."
+        actions={(
+          <>
+            <Button icon={<RefreshCw size={16} strokeWidth={1.75} />} onClick={load} disabled={loading}>
+              Refresh
+            </Button>
+            <Button variant="primary" icon={<Plus size={16} strokeWidth={1.75} />} onClick={openCreate}>
+              New group
+            </Button>
+          </>
+        )}
+      />
 
-      {error && <Alert tone="error" title="Could not load groups" onDismiss={() => setError(null)}>{errorMessage(error)}</Alert>}
+      {error && (
+        <Alert tone="danger" title="Could not load groups" onDismiss={() => setError(null)}>
+          {errorMessage(error)}
+        </Alert>
+      )}
+
+      <div className="metric-grid">
+        <MetricCard label="Total groups" value={groups.length} context="Defined in the control plane" />
+        <MetricCard label="Local" value={localCount} context="Managed in this console" />
+        <MetricCard label="Legacy IdP" value={idpCount} context="Read-only records" />
+      </div>
 
       <div className="toolbar">
         <SearchInput value={query} onChange={setQuery} placeholder="Search groups" label="Search groups" />
         <span className="result-count">{filtered.length} of {groups.length}</span>
       </div>
 
-      {loading ? <LoadingBlock label="Loading groups…" /> : (
-        filtered.length === 0 ? (
-          <EmptyState icon="groups" title={query ? 'No matching groups' : 'No groups yet'}>
-            {query ? 'Try a different search term.' : 'Create a local group to organize users for policy rules.'}
-            {!query && <div className="empty-action"><Button variant="primary" icon="plus" onClick={openCreate}>New group</Button></div>}
-          </EmptyState>
-        ) : (
-          <TableShell>
-            <thead><tr>
-              <th>Group</th><th>Source</th><th>Group ID</th><th className="align-right">Actions</th>
-            </tr></thead>
-            <tbody>
-              {filtered.map((g) => (
-                <tr key={g.id}>
-                  <td><strong>{g.name}</strong></td>
-                  <td><Badge tone={g.source === 'idp' ? 'idp' : 'local'}>{g.source}</Badge></td>
-                  <td className="mono muted truncate" title={g.id}>{shortID(g.id, 12)}</td>
-                  <td>
-                    <div className="row-actions">
-                      <Button size="sm" icon="users" onClick={() => openMembers(g)} disabled={g.source === 'idp'}
-                        title={g.source === 'idp' ? 'IdP membership comes from SSO login' : undefined}>Members</Button>
-                      <IconButton icon="check" label={`Edit ${g.name}`} onClick={() => openEdit(g)} disabled={g.source === 'idp'} />
-                      <IconButton icon="trash" label={`Delete ${g.name}`} variant="danger" disabled={g.source === 'idp'}
-                        onClick={() => setPending({ type: 'delete', group: g })} />
-                    </div>
-                  </td>
-                </tr>
-              ))}
-            </tbody>
-          </TableShell>
-        )
+      {loading ? <LoadingBlock label="Loading groups..." lines={4} /> : filtered.length === 0 ? (
+        <div className="empty-wrap">
+          <EmptyState
+            icon={<UsersRound size={24} strokeWidth={1.5} />}
+            title={query ? 'No matching groups' : 'No groups yet'}
+            description={query ? 'Try a different search term.' : 'Create a local group to organize users for policy rules.'}
+            action={query
+              ? <Button variant="secondary" onClick={() => setQuery('')}>Clear search</Button>
+              : <Button variant="primary" icon={<Plus size={16} strokeWidth={1.75} />} onClick={openCreate}>New group</Button>}
+            label="Groups"
+          />
+        </div>
+      ) : (
+        <SortableDataTable
+          rows={filtered}
+          columns={columns}
+          rowKey="id"
+          caption="Groups"
+          defaultSort={{ key: 'name', direction: 'asc' }}
+          emptyMessage="No groups to show"
+        />
       )}
 
-      <Modal open={Boolean(form)} onClose={() => setForm(null)}
-        title={form?.mode === 'edit' ? 'Edit group' : 'New group'}
-        footer={<>
-          <Button onClick={() => setForm(null)}>Cancel</Button>
-          <Button variant="primary" icon="check" onClick={submitForm} disabled={!form?.name.trim()}>
-            Continue
-          </Button>
-        </>}>
-        <form onSubmit={submitForm} className="form-stack">
-          <Field label="Name" required htmlFor="group-name">
-            <input id="group-name" className="input" value={form?.name || ''} autoFocus
-              onChange={(e) => setForm((f) => ({ ...f, name: e.target.value }))} placeholder="engineering" />
-          </Field>
-          <Field label="Source" hint="Local groups are managed here. IdP groups come from SSO claims and are read-only."
-            htmlFor="group-source">
-            <select id="group-source" className="input" value={form?.source || 'local'}
-              onChange={(e) => setForm((f) => ({ ...f, source: e.target.value }))}>
-              <option value="local">local</option>
-              {form?.source === 'idp' && <option value="idp">idp</option>}
-            </select>
-          </Field>
-        </form>
-      </Modal>
+      <Dialog open={Boolean(form)} onOpenChange={(open) => { if (!open) setForm(null) }}>
+        <DialogContent title={form?.mode === 'edit' ? 'Edit group' : 'New group'}>
+          {form && (
+            <form onSubmit={submitForm} className="form-stack">
+              <Input
+                label="Name"
+                value={form.name}
+                autoFocus
+                placeholder="engineering"
+                onChange={(e) => setForm((f) => ({ ...f, name: e.target.value }))}
+              />
+              <Select
+                label="Source"
+                value={form.source || 'local'}
+                onValueChange={(value) => setForm((f) => ({ ...f, source: value }))}
+                options={[
+                  { value: 'local', label: 'local' },
+                  ...(form.source === 'idp' ? [{ value: 'idp', label: 'idp' }] : []),
+                ]}
+                description="Local groups are managed here. Legacy IdP groups come from older records and are read-only."
+              />
+              <div className="dialog-actions">
+                <Button variant="secondary" onClick={() => setForm(null)}>Cancel</Button>
+                <Button type="submit" variant="primary" icon={<Check size={16} strokeWidth={1.75} />} disabled={!form.name.trim()}>
+                  Continue
+                </Button>
+              </div>
+            </form>
+          )}
+        </DialogContent>
+      </Dialog>
 
-      <Panel open={Boolean(memberGroup)} onClose={() => setMemberGroup(null)}
-        title="Group membership" description={memberGroup?.name || ''}
-        footer={<>
-          <Button onClick={() => setMemberGroup(null)}>Cancel</Button>
-          <Button variant="primary" icon="check" onClick={() => setPending({ type: 'members', userIDs: selected })}>
-            Save membership
-          </Button>
-        </>}>
-        {memberLoading ? <LoadingBlock label="Loading members…" /> : (
-          <>
-            <div className="panel-callout">
-              <span>Saving replaces all members with your selection. Current members are already selected.</span>
-            </div>
-            <div className="toolbar"><SearchInput value={memberQuery} onChange={setMemberQuery}
-              placeholder="Search users" label="Search users to add" /></div>
-            <div className="member-list">
-              {filteredUsers.length === 0 && <p className="muted">No users match this search.</p>}
-              {filteredUsers.map((u) => (
-                <label key={u.id} className="member-row">
-                  <input type="checkbox" checked={selected.includes(u.id)} onChange={() => toggleSelected(u.id)} />
-                  <span className="avatar avatar-sm">{initials(u.displayName || u.email)}</span>
-                  <span className="member-text">
-                    <strong>{u.displayName || u.email}</strong>
-                    <small>{u.displayName ? u.email : u.id}</small>
-                  </span>
-                  {currentMembers.some((m) => m.id === u.id) && <Badge tone="info">current</Badge>}
-                </label>
-              ))}
-            </div>
-            <p className="muted small">Selected: {selected.length} {selected.length === 1 ? 'user' : 'users'}</p>
-          </>
+      <Drawer open={Boolean(memberGroup)} onOpenChange={(open) => { if (!open) setMemberGroup(null) }}>
+        {shownGroup && (
+          <DrawerContent title="Group membership" description={shownGroup.name}>
+            {memberLoading ? <LoadingBlock label="Loading members..." lines={4} /> : (
+              <div className="drawer-stack">
+                <Alert tone="info" title="Membership is replaced">
+                  Saving replaces all members with your selection. Current members are already selected.
+                </Alert>
+                <SearchInput value={memberQuery} onChange={setMemberQuery} placeholder="Search users" label="Search users to add" />
+                <div className="member-list">
+                  {filteredUsers.length === 0 && <p className="muted small">No users match this search.</p>}
+                  {filteredUsers.map((u) => (
+                    <div key={u.id} className="member-row">
+                      <Checkbox
+                        label={u.displayName || u.email}
+                        description={u.displayName ? u.email : u.id}
+                        checked={selected.includes(u.id)}
+                        onCheckedChange={() => toggleSelected(u.id)}
+                      />
+                      {currentMembers.some((m) => m.id === u.id) && <Badge tone="info" size="sm">current</Badge>}
+                    </div>
+                  ))}
+                </div>
+                <p className="muted small">Selected: {selected.length} {selected.length === 1 ? 'user' : 'users'}</p>
+                <div className="form-footer">
+                  <Button variant="secondary" onClick={() => setMemberGroup(null)}>Cancel</Button>
+                  <Button
+                    variant="primary"
+                    icon={<Check size={16} strokeWidth={1.75} />}
+                    onClick={() => setPending({ type: 'members', userIDs: selected })}
+                  >
+                    Save membership
+                  </Button>
+                </div>
+              </div>
+            )}
+          </DrawerContent>
         )}
-      </Panel>
+      </Drawer>
 
-      <ConfirmDialog open={Boolean(pending)} onClose={() => setPending(null)} onConfirm={confirm}
-        title="Confirm change" message={confirmCopy()} busy={busy}
+      <ConfirmDialog
+        open={Boolean(pending)}
+        onClose={() => setPending(null)}
+        onConfirm={confirm}
+        title="Confirm change"
+        message={confirmCopy()}
+        busy={busy}
         confirmLabel={pending?.type === 'delete' ? 'Delete' : 'Save'}
-        tone={pending?.type === 'delete' ? 'danger' : 'primary'} />
+        tone={pending?.type === 'delete' ? 'danger' : 'primary'}
+      />
     </>
   )
 }

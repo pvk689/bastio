@@ -1,10 +1,17 @@
 import { useCallback, useEffect, useMemo, useState } from 'react'
+import { Check, Power, RefreshCw, UserRound } from 'lucide-react'
 import { api, normalizeUser } from '../api'
 import {
-  Alert, Badge, Button, ConfirmDialog, EmptyState, Icon,
-  KeyValue, LoadingBlock, PageHeader, Panel, SearchInput, TableShell, useToast,
+  Button, ConfirmDialog, KeyValue, LoadingBlock, PageHeader, SearchInput, useLast, useToast,
 } from '../components'
-import { errorMessage, initials, shortID } from '../utils'
+import { Alert } from '../components/arc/alert/alert'
+import { Avatar } from '../components/arc/avatar/avatar'
+import { Badge } from '../components/arc/badge/badge'
+import { Drawer, DrawerContent } from '../components/arc/drawer/drawer'
+import { EmptyState } from '../components/arc/empty-state/empty-state'
+import { MetricCard } from '../components/arc/metric-card/metric-card'
+import { SortableDataTable } from '../components/arc/sortable-data-table/sortable-data-table'
+import { errorMessage, shortID } from '../utils'
 
 export default function Users() {
   const notify = useToast()
@@ -33,7 +40,7 @@ export default function Users() {
   useEffect(() => { load() }, [load])
 
   useEffect(() => {
-    if (!detailID) { setDetail(null); return }
+    if (!detailID) { setDetail(null); return undefined }
     let active = true
     setDetail(null)
     api.get(`/admin/users/${encodeURIComponent(detailID)}`)
@@ -47,6 +54,11 @@ export default function Users() {
     if (!q) return users
     return users.filter((u) => [u.email, u.displayName, u.id].some((v) => v.toLowerCase().includes(q)))
   }, [users, query])
+
+  const rows = useMemo(() => filtered.map((u) => ({
+    ...u,
+    name: u.displayName || u.email || 'Unknown',
+  })), [filtered])
 
   const confirmToggle = async () => {
     if (!pending) return
@@ -72,19 +84,75 @@ export default function Users() {
   }
 
   const activeCount = users.filter((u) => u.status === 'active').length
+  const shownID = useLast(detailID)
+
+  const columns = [
+    {
+      key: 'name',
+      label: 'User',
+      render: (_value, u) => (
+        <button type="button" className="cell-button" onClick={() => setDetailID(u.id)}>
+          <Avatar name={u.name} size="sm" />
+          <span className="cell-copy">
+            <strong className="cell-name">{u.name}</strong>
+            <small className="cell-sub">{u.displayName ? u.email : '-'}</small>
+          </span>
+        </button>
+      ),
+    },
+    {
+      key: 'status',
+      label: 'Status',
+      render: (_value, u) => (
+        <Badge tone={u.status === 'active' ? 'success' : 'neutral'} dot>{u.status}</Badge>
+      ),
+    },
+    {
+      key: 'id',
+      label: 'User ID',
+      render: (_value, u) => <span className="mono muted truncate" title={u.id}>{shortID(u.id, 12)}</span>,
+    },
+    {
+      key: 'actions',
+      label: 'Actions',
+      sortable: false,
+      render: (_value, u) => (
+        <div className="row-actions">
+          <Button
+            size="sm"
+            variant={u.status === 'active' ? 'danger' : 'secondary'}
+            icon={u.status === 'active' ? <Power size={15} strokeWidth={1.75} /> : <Check size={15} strokeWidth={1.75} />}
+            onClick={() => setPending({ user: u, status: u.status === 'active' ? 'disabled' : 'active' })}
+          >
+            {u.status === 'active' ? 'Disable' : 'Enable'}
+          </Button>
+        </div>
+      ),
+    },
+  ]
 
   return (
     <>
-      <PageHeader title="Users" icon="users"
+      <PageHeader
+        title="Users"
         description="Identities known to the control plane. Disabling a user revokes their sessions immediately."
-        actions={<Button icon="refresh" onClick={load} disabled={loading}>Refresh</Button>} />
+        actions={(
+          <Button icon={<RefreshCw size={16} strokeWidth={1.75} />} onClick={load} disabled={loading}>
+            Refresh
+          </Button>
+        )}
+      />
 
-      {error && <Alert tone="error" title="Could not load users" onDismiss={() => setError(null)}>{errorMessage(error)}</Alert>}
+      {error && (
+        <Alert tone="danger" title="Could not load users" onDismiss={() => setError(null)}>
+          {errorMessage(error)}
+        </Alert>
+      )}
 
-      <div className="stat-row">
-        <div className="stat"><span>Total users</span><strong className="num">{users.length}</strong></div>
-        <div className="stat"><span>Active</span><strong className="num text-ok">{activeCount}</strong></div>
-        <div className="stat"><span>Disabled</span><strong className="num text-bad">{users.length - activeCount}</strong></div>
+      <div className="metric-grid">
+        <MetricCard label="Total users" value={users.length} context="Known identities" />
+        <MetricCard label="Active" value={activeCount} context="Can start sessions" />
+        <MetricCard label="Disabled" value={users.length - activeCount} context="Blocked from connecting" />
       </div>
 
       <div className="toolbar">
@@ -92,65 +160,59 @@ export default function Users() {
         <span className="result-count">{filtered.length} of {users.length}</span>
       </div>
 
-      {loading ? <LoadingBlock label="Loading users…" /> : (
-        filtered.length === 0 ? (
-          <EmptyState icon="users" title={query ? 'No matching users' : 'No users yet'}>
-            {query ? 'Try a different search term.' : 'Users appear here after their first successful login.'}
-          </EmptyState>
-        ) : (
-          <TableShell>
-            <thead><tr>
-              <th>User</th><th>Status</th><th>User ID</th><th className="align-right">Actions</th>
-            </tr></thead>
-            <tbody>
-              {filtered.map((u) => (
-                <tr key={u.id}>
-                  <td>
-                    <button type="button" className="cell-user" onClick={() => setDetailID(u.id)}>
-                      <span className="avatar avatar-sm">{initials(u.displayName || u.email)}</span>
-                      <span>
-                        <strong>{u.displayName || u.email || 'Unknown'}</strong>
-                        <small>{u.displayName ? u.email : '—'}</small>
-                      </span>
-                    </button>
-                  </td>
-                  <td><Badge tone={u.status === 'active' ? 'success' : 'disabled'} dot>{u.status}</Badge></td>
-                  <td className="mono muted truncate" title={u.id}>{shortID(u.id, 12)}</td>
-                  <td className="align-right">
-                    <Button size="sm" variant={u.status === 'active' ? 'danger' : 'primary'}
-                      icon={u.status === 'active' ? 'power' : 'check'}
-                      onClick={() => setPending({ user: u, status: u.status === 'active' ? 'disabled' : 'active' })}>
-                      {u.status === 'active' ? 'Disable' : 'Enable'}
-                    </Button>
-                  </td>
-                </tr>
-              ))}
-            </tbody>
-          </TableShell>
-        )
+      {loading ? <LoadingBlock label="Loading users..." lines={4} /> : filtered.length === 0 ? (
+        <div className="empty-wrap">
+          <EmptyState
+            icon={<UserRound size={24} strokeWidth={1.5} />}
+            title={query ? 'No matching users' : 'No users yet'}
+            description={query ? 'Try a different search term.' : 'Users appear here after their first successful login.'}
+            action={query ? <Button variant="secondary" onClick={() => setQuery('')}>Clear search</Button> : undefined}
+            label="Users"
+          />
+        </div>
+      ) : (
+        <SortableDataTable
+          rows={rows}
+          columns={columns}
+          rowKey="id"
+          caption="Users"
+          defaultSort={{ key: 'name', direction: 'asc' }}
+          emptyMessage="No users to show"
+        />
       )}
 
-      <Panel open={Boolean(detailID)} onClose={() => setDetailID('')}
-        title="User details" description={detail?.email || 'Loading…'}>
-        {!detail ? <LoadingBlock label="Loading user…" /> : (
-          <dl className="kv-list">
-            <KeyValue k="Email" v={detail.email} />
-            <KeyValue k="Display name" v={detail.displayName || '—'} />
-            <KeyValue k="Status" v={<Badge tone={detail.status === 'active' ? 'success' : 'disabled'} dot>{detail.status}</Badge>} />
-            <KeyValue k="User ID" v={detail.id} mono />
-            <KeyValue k="Device posture" v="Trusted IdP claims only; client headers are ignored." />
-          </dl>
-        )}
-        {detail && (
-          <div className="panel-callout">
-            <Icon name="info" size={17} />
-            <span>Disabling revokes every active session and removes its peer. Group membership sourced from the IdP is refreshed on the next login.</span>
-          </div>
-        )}
-      </Panel>
+      <Drawer open={Boolean(detailID)} onOpenChange={(open) => { if (!open) setDetailID('') }}>
+        <DrawerContent title="User details" description={detail?.email || undefined}>
+          {!detail ? <LoadingBlock label="Loading user..." lines={3} /> : (
+            <>
+              <div className="detail-identity">
+                <Avatar name={detail.displayName || detail.email || 'Unknown'} size="lg" />
+                <div className="cell-copy">
+                  <strong>{detail.displayName || detail.email || 'Unknown'}</strong>
+                  <span className="muted small">{detail.email}</span>
+                </div>
+              </div>
+              <dl className="kv-list">
+                <KeyValue k="Email" v={detail.email} />
+                <KeyValue k="Display name" v={detail.displayName || '-'} />
+                <KeyValue k="Status" v={<Badge tone={detail.status === 'active' ? 'success' : 'neutral'} dot>{detail.status}</Badge>} />
+                <KeyValue k="User ID" v={detail.id} mono />
+                <KeyValue k="Device posture" v="Trusted IdP claims only; client headers are ignored." />
+              </dl>
+              <div className="detail-note">
+                <Alert tone="info" title="Access changes apply now">
+                  Disabling revokes every active session and removes its peer. Group membership is managed on the Groups page.
+                </Alert>
+              </div>
+            </>
+          )}
+        </DrawerContent>
+      </Drawer>
 
       <ConfirmDialog
-        open={Boolean(pending)} onClose={() => setPending(null)} onConfirm={confirmToggle}
+        open={Boolean(pending)}
+        onClose={() => setPending(null)}
+        onConfirm={confirmToggle}
         title={pending?.status === 'disabled' ? 'Disable this user?' : 'Enable this user?'}
         confirmLabel={pending?.status === 'disabled' ? 'Disable user' : 'Enable user'}
         tone={pending?.status === 'disabled' ? 'danger' : 'primary'}

@@ -1,6 +1,9 @@
 import { useEffect, useRef, useState } from 'react'
+import { Check, RefreshCw, ShieldCheck } from 'lucide-react'
 import { api, setSession } from '../api'
-import { Alert, Button, Icon, Spinner } from '../components'
+import { Button } from '../components'
+import { Alert } from '../components/arc/alert/alert'
+import { ThemeSwitch } from '../components/arc/theme-switch/theme-switch'
 import { errorMessage } from '../utils'
 
 // The control plane starts the Google authorization-code flow (state, PKCE and
@@ -38,7 +41,7 @@ function loginErrorMessage(err) {
   }
 }
 
-export default function Login({ loginCode = '', onLogin }) {
+export default function Login({ loginCode = '', onLogin, theme = 'dark', onThemeChange = () => {} }) {
   const [state, setState] = useState({ phase: loginCode ? 'exchanging' : 'idle' })
   const started = useRef(false)
 
@@ -67,25 +70,34 @@ export default function Login({ loginCode = '', onLogin }) {
     window.location.assign(GOOGLE_START)
   }
 
+  const busyPhase = state.phase === 'redirecting' || state.phase === 'exchanging'
+
   return (
     <div className="login-page">
-      <section className="login-hero">
+      <div className="login-topbar">
+        <ThemeSwitch theme={theme} iconOnly onThemeChange={onThemeChange} />
+      </div>
+
+      <section className="login-hero" aria-labelledby="login-title">
         <div className="login-hero-inner">
-          <div className="login-logo"><Icon name="shield" size={30} /></div>
-          <h1>Bastio Admin Console</h1>
-          <p>Manage users, groups, access policy and gateways.</p>
+          <div className="login-brand">
+            <span className="brand-icon"><ShieldCheck size={24} strokeWidth={1.75} aria-hidden="true" /></span>
+            <span>Bastio</span>
+          </div>
+          <h1 id="login-title">Bastio Admin Console</h1>
+          <p className="login-lead">Manage users, groups, access policy and gateways.</p>
           <ul className="login-points">
-            <li><Icon name="check" size={16} /> Policy-based access with default deny</li>
-            <li><Icon name="check" size={16} /> Live sessions and one-click revocation</li>
-            <li><Icon name="check" size={16} /> Auditable changes to every setting</li>
+            <li><Check size={16} strokeWidth={1.75} aria-hidden="true" /> Policy-based access with default deny</li>
+            <li><Check size={16} strokeWidth={1.75} aria-hidden="true" /> Live sessions and one-click revocation</li>
+            <li><Check size={16} strokeWidth={1.75} aria-hidden="true" /> Auditable changes to every setting</li>
           </ul>
           <p className="login-hero-foot">
-            Google sign-in with a one-time code; the same flow backs <code>bastio login</code>.
+            Google sign-in with a one-time code. The same flow backs <code>bastio login</code>.
           </p>
         </div>
       </section>
 
-      <section className="login-side">
+      <section className="login-side" aria-label="Sign in">
         <div className="login-card">
           <div className="login-card-head">
             <h2>Sign in</h2>
@@ -93,9 +105,11 @@ export default function Login({ loginCode = '', onLogin }) {
           </div>
 
           {state.phase === 'error' && (
-            <Alert tone="error" title="Sign-in failed" onDismiss={() => setState({ phase: 'idle' })}>
-              {loginErrorMessage(state.error)}
-            </Alert>
+            <div className="login-alert">
+              <Alert tone="danger" title="Sign-in failed" onDismiss={() => setState({ phase: 'idle' })}>
+                {loginErrorMessage(state.error)}
+              </Alert>
+            </div>
           )}
 
           {state.phase === 'idle' && (
@@ -104,22 +118,23 @@ export default function Login({ loginCode = '', onLogin }) {
                 You will be redirected to Google. After you approve the request this tab
                 continues on its own and the one-time code is removed from the address bar.
               </p>
-              <Button variant="primary" size="lg" className="w-full login-google" onClick={start}>
+              <Button variant="primary" size="lg" className="login-google" onClick={start}>
                 <GoogleMark />
                 <span>Sign in with Google</span>
               </Button>
             </>
           )}
 
-          {(state.phase === 'redirecting' || state.phase === 'exchanging') && (
-            <div className="login-status">
-              <Spinner label={state.phase === 'exchanging' ? 'Completing sign-in' : 'Opening Google'} />
-              <span>{state.phase === 'exchanging' ? 'Completing sign-in…' : 'Opening Google…'}</span>
-            </div>
+          {busyPhase && (
+            <Button variant="secondary" size="lg" className="login-google" loading>
+              {state.phase === 'exchanging' ? 'Completing sign-in...' : 'Opening Google...'}
+            </Button>
           )}
 
           {state.phase === 'error' && (
-            <Button variant="primary" icon="refresh" onClick={start}>Try again</Button>
+            <Button variant="primary" icon={<RefreshCw size={16} strokeWidth={1.75} />} onClick={start}>
+              Try again
+            </Button>
           )}
         </div>
         <p className="login-foot">The admin token is kept in this browser tab only and is never written to disk.</p>

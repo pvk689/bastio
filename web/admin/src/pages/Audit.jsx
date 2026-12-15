@@ -1,8 +1,14 @@
 import { useCallback, useEffect, useMemo, useState } from 'react'
+import { Filter, RefreshCw, ScrollText } from 'lucide-react'
 import { api, normalizeAudit } from '../api'
 import {
-  Alert, Badge, Button, EmptyState, LoadingBlock, PageHeader, SearchInput, TableShell,
+  Button, LoadingBlock, PageHeader, SearchInput,
 } from '../components'
+import { Alert } from '../components/arc/alert/alert'
+import { Badge } from '../components/arc/badge/badge'
+import { EmptyState } from '../components/arc/empty-state/empty-state'
+import { Select } from '../components/arc/select/select'
+import { SortableDataTable } from '../components/arc/sortable-data-table/sortable-data-table'
 import { errorMessage, formatTime, shortID } from '../utils'
 
 const LIMITS = [50, 100, 200, 500]
@@ -15,7 +21,7 @@ function toneFor(action) {
 }
 
 function prettyMetadata(raw) {
-  if (raw === undefined || raw === null || raw === '') return '—'
+  if (raw === undefined || raw === null || raw === '') return '-'
   if (typeof raw === 'string') {
     try { return JSON.stringify(JSON.parse(raw), null, 2) } catch { return raw }
   }
@@ -47,68 +53,133 @@ export default function Audit() {
 
   useEffect(() => { load() }, [load])
 
-  const filtered = useMemo(() => events, [events])
+  const rows = useMemo(() => events.map((e, index) => ({
+    ...e,
+    rowID: `${e.id ?? 'event'}-${index}`,
+  })), [events])
+
+  const limitOptions = LIMITS.map((n) => ({ value: String(n), label: String(n) }))
+
+  const columns = [
+    {
+      key: 'createdAt',
+      label: 'When',
+      render: (_value, e) => <span className="nowrap">{formatTime(e.createdAt)}</span>,
+    },
+    {
+      key: 'action',
+      label: 'Action',
+      render: (_value, e) => <Badge tone={toneFor(e.action)}>{e.action}</Badge>,
+    },
+    {
+      key: 'actor',
+      label: 'Actor',
+      render: (_value, e) => <span className="mono small">{e.actor ? shortID(e.actor, 12) : '-'}</span>,
+    },
+    {
+      key: 'target',
+      label: 'Target',
+      render: (_value, e) => (
+        <span className="mono small truncate" title={e.target}>{e.target ? shortID(e.target, 16) : '-'}</span>
+      ),
+    },
+    {
+      key: 'details',
+      label: 'Details',
+      sortable: false,
+      render: (_value, e) => (
+        <span className="details-cell">
+          <Button
+            size="sm"
+            variant="ghost"
+            onClick={() => setExpanded(expanded === e.rowID ? null : e.rowID)}
+            aria-expanded={expanded === e.rowID}
+          >
+            {expanded === e.rowID ? 'Hide details' : 'Show details'}
+          </Button>
+          {expanded === e.rowID && (
+            <pre className="metadata mono">{prettyMetadata(e.metadata)}</pre>
+          )}
+        </span>
+      ),
+    },
+  ]
 
   return (
     <>
-      <PageHeader title="Audit log" icon="audit"
+      <PageHeader
+        title="Audit log"
         description="The control plane records every admin change and who made it."
-        actions={<Button icon="refresh" onClick={load} disabled={loading}>Refresh</Button>} />
+        actions={(
+          <Button icon={<RefreshCw size={16} strokeWidth={1.75} />} onClick={load} disabled={loading}>
+            Refresh
+          </Button>
+        )}
+      />
 
-      {error && <Alert tone="error" title="Could not load audit events" onDismiss={() => setError(null)}>{errorMessage(error)}</Alert>}
+      {error && (
+        <Alert tone="danger" title="Could not load audit events" onDismiss={() => setError(null)}>
+          {errorMessage(error)}
+        </Alert>
+      )}
 
-      <div className="toolbar toolbar-wrap">
-        <SearchInput value={action} onChange={setAction}
-          placeholder="Filter by exact action (e.g. rule.create)" label="Filter audit actions" />
-        <label className="inline-field">
-          <span>Limit</span>
-          <select className="input input-sm" value={limit} onChange={(e) => setLimit(Number(e.target.value))}>
-            {LIMITS.map((n) => <option key={n} value={n}>{n}</option>)}
-          </select>
-        </label>
-        <Button variant="primary" icon="filter" onClick={load}>Apply</Button>
+      <div className="toolbar">
+        <SearchInput
+          value={action}
+          onChange={setAction}
+          placeholder="Exact action, for example rule.create"
+          label="Filter by action"
+        />
+        <div className="toolbar-select">
+          <Select
+            label="Limit"
+            value={String(limit)}
+            onValueChange={(value) => setLimit(Number(value))}
+            options={limitOptions}
+          />
+        </div>
+        <Button icon={<Filter size={16} strokeWidth={1.75} />} onClick={load} disabled={loading}>
+          Apply
+        </Button>
       </div>
 
-      <div className="chips chips-filter">
+      <div className="filter-row" role="group" aria-label="Quick action filters">
         {QUICK_ACTIONS.map((a) => (
-          <button type="button" key={a} className={`chip ${action === a ? 'is-on' : ''}`}
-            onClick={() => setAction(action === a ? '' : a)}>{a}</button>
+          <Button
+            key={a}
+            size="sm"
+            variant={action === a ? 'primary' : 'secondary'}
+            className="filter-chip"
+            onClick={() => setAction(action === a ? '' : a)}
+          >
+            {a}
+          </Button>
         ))}
       </div>
 
-      {loading ? <LoadingBlock label="Loading audit events…" /> : (
-        filtered.length === 0 ? (
-          <EmptyState icon="audit" title="No audit events">
-            {action ? 'No events match this action.' : 'Administrative changes will appear here.'}
-          </EmptyState>
-        ) : (
-          <TableShell>
-            <thead><tr>
-              <th>When</th><th>Action</th><th>Actor</th><th>Target</th><th>Details</th>
-            </tr></thead>
-            <tbody>
-              {filtered.map((e) => (
-                <tr key={`${e.id}-${e.createdAt}`}>
-                  <td className="nowrap">{formatTime(e.createdAt)}</td>
-                  <td><Badge tone={toneFor(e.action)}>{e.action}</Badge></td>
-                  <td className="mono small">{e.actor ? shortID(e.actor, 12) : '—'}</td>
-                  <td className="mono small truncate" title={e.target}>{e.target ? shortID(e.target, 16) : '—'}</td>
-                  <td>
-                    <button type="button" className="link-button"
-                      onClick={() => setExpanded(expanded === e.id ? null : e.id)}>
-                      {expanded === e.id ? 'Hide' : 'Show'}
-                    </button>
-                    {expanded === e.id && (
-                      <pre className="metadata mono">{prettyMetadata(e.metadata)}</pre>
-                    )}
-                  </td>
-                </tr>
-              ))}
-            </tbody>
-          </TableShell>
-        )
+      {loading ? <LoadingBlock label="Loading audit events..." lines={4} /> : events.length === 0 ? (
+        <div className="empty-wrap">
+          <EmptyState
+            icon={<ScrollText size={24} strokeWidth={1.5} />}
+            title="No audit events"
+            description={action ? 'No events match this action.' : 'Administrative changes will appear here.'}
+            action={action ? <Button variant="secondary" onClick={() => setAction('')}>Clear filter</Button> : undefined}
+            label="Audit log"
+          />
+        </div>
+      ) : (
+        <SortableDataTable
+          rows={rows}
+          columns={columns}
+          rowKey="rowID"
+          caption="Audit events"
+          emptyMessage="No audit events to show"
+        />
       )}
-      <p className="table-note">Showing the {filtered.length} most recent {filtered.length === 1 ? 'event' : 'events'}, newest first.</p>
+
+      <p className="table-note">
+        Showing the {events.length} most recent {events.length === 1 ? 'event' : 'events'}, newest first.
+      </p>
     </>
   )
 }

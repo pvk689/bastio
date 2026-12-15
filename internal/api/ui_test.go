@@ -4,6 +4,8 @@ import (
 	"io/fs"
 	"net/http"
 	"net/http/httptest"
+	"path"
+	"regexp"
 	"strings"
 	"testing"
 
@@ -138,6 +140,79 @@ func prefixAll(prefix string, names []string) []string {
 		out[i] = prefix + n
 	}
 	return out
+}
+
+// The admin bundle must stay self-contained under the same-origin CSP: no
+// inline scripts, no remote script/style/font references, and every local
+// asset referenced from index.html or CSS must exist in the embedded dist.
+func TestUIShipsSelfContainedAssets(t *testing.T) {
+	indexBytes, err := fs.ReadFile(adminui.FS(), "index.html")
+	if err != nil {
+		t.Fatalf("read index.html: %v", err)
+	}
+	index := string(indexBytes)
+
+	scriptTags := regexp.MustCompile(`(?i)<script\b[^>]*>`).FindAllString(index, -1)
+	if len(scriptTags) == 0 {
+		t.Fatal("index.html has no script tag to load the app bundle")
+	}
+	for _, tag := range scriptTags {
+		if !strings.Contains(tag, "src=") {
+			t.Errorf("index.html has an inline script tag under script-src 'self': %q", tag)
+		}
+	}
+	if strings.Contains(index, "http://") || strings.Contains(index, "https://") || strings.Contains(index, "//cdn") {
+		t.Errorf("index.html references a remote URL: %q", index)
+	}
+
+	attrRe := regexp.MustCompile(`(?i)(?:src|href)="([^"]+)"`)
+	for _, match := range attrRe.FindAllStringSubmatch(index, -1) {
+		ref := match[1]
+		if strings.HasPrefix(ref, "data:") || strings.HasPrefix(ref, "#") {
+			continue
+		}
+		if strings.HasPrefix(ref, "http://") || strings.HasPrefix(ref, "https://") || strings.HasPrefix(ref, "//") {
+			t.Errorf("index.html references remote asset %q", ref)
+			continue
+		}
+		name := path.Clean(strings.TrimPrefix(ref, "./"))
+		if _, err := fs.Stat(adminui.FS(), name); err != nil {
+			t.Errorf("index.html references missing asset %q: %v", ref, err)
+		}
+	}
+
+	urlRe := regexp.MustCompile(`url\(([^)]+)\)`)
+	err = fs.WalkDir(adminui.FS(), "assets", func(name string, d fs.DirEntry, walkErr error) error {
+		if walkErr != nil || d.IsDir() || !strings.HasSuffix(name, ".css") {
+			return walkErr
+		}
+		body, readErr := fs.ReadFile(adminui.FS(), name)
+		if readErr != nil {
+			return readErr
+		}
+		css := string(body)
+		if strings.Contains(css, "@import") {
+			t.Errorf("CSS %s uses @import: bundle must be self-contained", name)
+		}
+		for _, match := range urlRe.FindAllStringSubmatch(css, -1) {
+			ref := strings.Trim(strings.TrimSpace(match[1]), `"'`)
+			if strings.HasPrefix(ref, "data:") || strings.HasPrefix(ref, "#") {
+				continue
+			}
+			if strings.HasPrefix(ref, "http://") || strings.HasPrefix(ref, "https://") || strings.HasPrefix(ref, "//") {
+				t.Errorf("CSS %s references remote asset %q", name, ref)
+				continue
+			}
+			target := path.Clean(path.Join(path.Dir(name), ref))
+			if _, statErr := fs.Stat(adminui.FS(), target); statErr != nil {
+				t.Errorf("CSS %s references missing asset %q: %v", name, ref, statErr)
+			}
+		}
+		return nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
 }
 
 // The shipped bundle must implement the Google authorization-code handoff:

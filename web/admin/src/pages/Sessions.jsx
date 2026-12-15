@@ -1,9 +1,15 @@
 import { useCallback, useEffect, useMemo, useState } from 'react'
+import { Activity, Power, RefreshCw } from 'lucide-react'
 import { api, normalizeSession } from '../api'
 import {
-  Alert, Badge, Button, ConfirmDialog, EmptyState, Icon, LoadingBlock, PageHeader,
-  SearchInput, TableShell, useToast,
+  Button, ConfirmDialog, LoadingBlock, PageHeader, SearchInput, useToast,
 } from '../components'
+import { Alert } from '../components/arc/alert/alert'
+import { Badge } from '../components/arc/badge/badge'
+import { EmptyState } from '../components/arc/empty-state/empty-state'
+import { MetricCard } from '../components/arc/metric-card/metric-card'
+import { Select } from '../components/arc/select/select'
+import { SortableDataTable } from '../components/arc/sortable-data-table/sortable-data-table'
 import { errorMessage, formatTime, shortID } from '../utils'
 
 const LIMITS = [50, 100, 200, 500]
@@ -60,78 +66,139 @@ export default function Sessions() {
   }
 
   const active = sessions.filter((s) => !s.revoked).length
+  const limitOptions = LIMITS.map((n) => ({ value: String(n), label: String(n) }))
+
+  const columns = [
+    {
+      key: 'userEmail',
+      label: 'User',
+      render: (_value, s) => (
+        <span className="cell-copy">
+          <strong>{s.userEmail || shortID(s.userID, 8)}</strong>
+          <small className="cell-sub mono">{shortID(s.id, 8)}</small>
+        </span>
+      ),
+    },
+    {
+      key: 'peerIP',
+      label: 'Assigned IP',
+      render: (_value, s) => <span className="mono">{s.peerIP || '-'}</span>,
+    },
+    {
+      key: 'issuedAt',
+      label: 'Issued',
+      render: (_value, s) => <span className="nowrap">{formatTime(s.issuedAt)}</span>,
+    },
+    {
+      key: 'expiresAt',
+      label: 'Expires',
+      render: (_value, s) => <span className="nowrap">{formatTime(s.expiresAt)}</span>,
+    },
+    {
+      key: 'policyVersion',
+      label: 'Policy v',
+      numeric: true,
+      render: (_value, s) => (s.policyVersion || '-'),
+    },
+    {
+      key: 'revoked',
+      label: 'State',
+      render: (_value, s) => (
+        <Badge tone={s.revoked ? 'neutral' : 'success'} dot>{s.revoked ? 'revoked' : 'active'}</Badge>
+      ),
+    },
+    {
+      key: 'actions',
+      label: 'Actions',
+      sortable: false,
+      render: (_value, s) => (
+        <div className="row-actions">
+          <Button
+            size="sm"
+            variant="danger"
+            icon={<Power size={15} strokeWidth={1.75} />}
+            disabled={s.revoked}
+            onClick={() => setPending(s)}
+          >
+            Revoke
+          </Button>
+        </div>
+      ),
+    },
+  ]
 
   return (
     <>
-      <PageHeader title="Sessions" icon="sessions"
+      <PageHeader
+        title="Sessions"
         description="Active and recent Bastio sessions. Revoking one tears down its peer and releases the IP lease immediately."
-        actions={<Button icon="refresh" onClick={load} disabled={loading}>Refresh</Button>} />
+        actions={(
+          <Button icon={<RefreshCw size={16} strokeWidth={1.75} />} onClick={load} disabled={loading}>
+            Refresh
+          </Button>
+        )}
+      />
 
-      {error && <Alert tone="error" title="Could not load sessions" onDismiss={() => setError(null)}>{errorMessage(error)}</Alert>}
+      {error && (
+        <Alert tone="danger" title="Could not load sessions" onDismiss={() => setError(null)}>
+          {errorMessage(error)}
+        </Alert>
+      )}
 
-      <div className="stat-row">
-        <div className="stat"><span>Shown</span><strong className="num">{sessions.length}</strong></div>
-        <div className="stat"><span>Active</span><strong className="num text-ok">{active}</strong></div>
-        <div className="stat"><span>Revoked</span><strong className="num text-bad">{sessions.length - active}</strong></div>
+      <div className="metric-grid">
+        <MetricCard label="Shown" value={sessions.length} context="Most recent sessions" />
+        <MetricCard label="Active" value={active} context="Not revoked" />
+        <MetricCard label="Revoked" value={sessions.length - active} context="Access removed" />
       </div>
 
       <div className="toolbar">
         <SearchInput value={query} onChange={setQuery} placeholder="Search by user, IP or session ID" label="Search sessions" />
-        <label className="inline-field">
-          <span>Limit</span>
-          <select className="input input-sm" value={limit} onChange={(e) => setLimit(Number(e.target.value))}>
-            {LIMITS.map((n) => <option key={n} value={n}>{n}</option>)}
-          </select>
-        </label>
+        <div className="toolbar-select">
+          <Select
+            label="Limit"
+            value={String(limit)}
+            onValueChange={(value) => setLimit(Number(value))}
+            options={limitOptions}
+          />
+        </div>
       </div>
 
-      {loading ? <LoadingBlock label="Loading sessions…" /> : (
-        filtered.length === 0 ? (
-          <EmptyState icon="sessions" title={query ? 'No matching sessions' : 'No sessions'}>
-            {query ? 'Try a different search term.' : 'Sessions appear here when users connect.'}
-          </EmptyState>
-        ) : (
-          <TableShell>
-            <thead><tr>
-              <th>User</th><th>Assigned IP</th><th>Issued</th><th>Expires</th>
-              <th>Policy v</th><th>State</th><th className="align-right">Actions</th>
-            </tr></thead>
-            <tbody>
-              {filtered.map((s) => (
-                <tr key={s.id} className={s.revoked ? 'row-muted' : ''}>
-                  <td>
-                    <strong>{s.userEmail || shortID(s.userID, 8)}</strong>
-                    <small className="cell-sub mono">{shortID(s.id, 8)}</small>
-                  </td>
-                  <td className="mono">{s.peerIP || '—'}</td>
-                  <td>{formatTime(s.issuedAt)}</td>
-                  <td>{formatTime(s.expiresAt)}</td>
-                  <td className="num">{s.policyVersion || '—'}</td>
-                  <td>
-                    <Badge tone={s.revoked ? 'disabled' : 'success'} dot>
-                      {s.revoked ? 'revoked' : 'active'}
-                    </Badge>
-                  </td>
-                  <td className="align-right">
-                    <Button size="sm" variant="danger" icon="power" disabled={s.revoked}
-                      onClick={() => setPending(s)}>
-                      Revoke
-                    </Button>
-                  </td>
-                </tr>
-              ))}
-            </tbody>
-          </TableShell>
-        )
+      {loading ? <LoadingBlock label="Loading sessions..." lines={4} /> : filtered.length === 0 ? (
+        <div className="empty-wrap">
+          <EmptyState
+            icon={<Activity size={24} strokeWidth={1.5} />}
+            title={query ? 'No matching sessions' : 'No sessions'}
+            description={query ? 'Try a different search term.' : 'Sessions appear here when users connect.'}
+            action={query ? <Button variant="secondary" onClick={() => setQuery('')}>Clear search</Button> : undefined}
+            label="Sessions"
+          />
+        </div>
+      ) : (
+        <SortableDataTable
+          rows={filtered}
+          columns={columns}
+          rowKey="id"
+          caption="Sessions"
+          emptyMessage="No sessions to show"
+        />
       )}
 
-      <p className="table-note"><Icon name="info" size={15} /> Revoking a session twice is safe; the second attempt reports it as already revoked.</p>
+      <Alert tone="info" title="Session revocation">
+        Revoking a session twice is safe. The second attempt reports it as already revoked.
+      </Alert>
 
-      <ConfirmDialog open={Boolean(pending)} onClose={() => setPending(null)} onConfirm={revoke}
-        title="Revoke this session?" confirmLabel="Revoke session" tone="danger" busy={busy}
+      <ConfirmDialog
+        open={Boolean(pending)}
+        onClose={() => setPending(null)}
+        onConfirm={revoke}
+        title="Revoke this session?"
+        confirmLabel="Revoke session"
+        tone="danger"
+        busy={busy}
         message={pending
           ? `${pending.userEmail || pending.id} will be disconnected now. Its WireGuard peer, firewall rules and IP lease will be removed.`
-          : ''} />
+          : ''}
+      />
     </>
   )
 }

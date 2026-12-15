@@ -36,7 +36,7 @@ export const joinList = (values, empty = 'Any') => {
 }
 
 export function formatTime(value, { withTime = true } = {}) {
-  if (!value) return '—'
+  if (!value) return '-'
   const d = value instanceof Date ? value : new Date(value)
   if (Number.isNaN(d.getTime())) return String(value)
   if (!withTime) return d.toLocaleDateString()

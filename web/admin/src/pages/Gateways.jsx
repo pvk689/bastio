@@ -1,18 +1,27 @@
 import { useCallback, useEffect, useMemo, useState } from 'react'
+import { Info, RefreshCw, Server, Trash2, TriangleAlert } from 'lucide-react'
 import { api, normalizeFailedCommand, normalizeGateway } from '../api'
 import {
-  Alert, Badge, Button, ConfirmDialog, EmptyState, Icon, LoadingBlock, Modal, PageHeader,
-  SearchInput, TableShell, useToast,
+  Button, ConfirmDialog, LoadingBlock, PageHeader, SearchInput, useLast, useToast,
 } from '../components'
+import { Alert } from '../components/arc/alert/alert'
+import { Badge } from '../components/arc/badge/badge'
+import { Dialog, DialogContent } from '../components/arc/dialog/dialog'
+import { EmptyState } from '../components/arc/empty-state/empty-state'
+import { MetricCard } from '../components/arc/metric-card/metric-card'
+import { SortableDataTable } from '../components/arc/sortable-data-table/sortable-data-table'
+import { Switch } from '../components/arc/switch/switch'
+import { Tooltip } from '../components/arc/tooltip/tooltip'
 import { errorMessage, formatTime, shortID } from '../utils'
 
-function FailedCommandsDialog({ gateway, onClose }) {
+function FailedCommandsDialog({ open, gateway, onClose }) {
   const [items, setItems] = useState([])
   const [next, setNext] = useState(0)
-  const [loading, setLoading] = useState(true)
+  const [loading, setLoading] = useState(false)
   const [error, setError] = useState(null)
 
   const load = useCallback(async (before) => {
+    if (!gateway) return
     setLoading(true)
     setError(null)
     try {
@@ -26,46 +35,101 @@ function FailedCommandsDialog({ gateway, onClose }) {
     } finally {
       setLoading(false)
     }
-  }, [gateway.id])
+  }, [gateway])
 
-  useEffect(() => { load(0) }, [load])
+  useEffect(() => {
+    if (open && gateway) load(0)
+  }, [open, gateway, load])
+
+  const rows = useMemo(() => items.map((c, index) => ({
+    ...c,
+    rowID: `${c.id ?? 'cmd'}-${index}`,
+  })), [items])
+
+  const columns = [
+    {
+      key: 'id',
+      label: 'ID',
+      numeric: true,
+      render: (_value, c) => <span className="mono">{c.id ?? '-'}</span>,
+    },
+    {
+      key: 'kind',
+      label: 'Type',
+      render: (_value, c) => <span className="mono small nowrap">{c.kind}</span>,
+    },
+    {
+      key: 'target',
+      label: 'Target',
+      render: (_value, c) => (
+        <span className="cell-copy nowrap">
+          <span className="mono small">{c.target || '-'}</span>
+          {c.publicKey && <small className="cell-sub mono" title={c.publicKey}>{shortID(c.publicKey, 10)}</small>}
+        </span>
+      ),
+    },
+    {
+      key: 'lastError',
+      label: 'Error',
+      render: (_value, c) => (c.lastError || <span className="muted">Not recorded</span>),
+    },
+    {
+      key: 'attempts',
+      label: 'Tries',
+      numeric: true,
+      render: (_value, c) => c.attempts,
+    },
+    {
+      key: 'createdAt',
+      label: 'Created',
+      render: (_value, c) => <span className="nowrap">{formatTime(c.createdAt)}</span>,
+    },
+    {
+      key: 'failedAt',
+      label: 'Failed',
+      render: (_value, c) => <span className="nowrap">{formatTime(c.failedAt)}</span>,
+    },
+  ]
 
   return (
-    <Modal open onClose={onClose} size="lg" title={`Failed commands — ${gateway.name}`}
-      description="Dead-lettered after repeated apply failures; the agent gave up and moved on. Read-only. Raw payloads are never shown."
-      footer={<Button onClick={onClose}>Close</Button>}>
-      {error && <Alert tone="error" title="Could not load failed commands">{errorMessage(error)}</Alert>}
-      {!error && !loading && items.length === 0 && (
-        <EmptyState icon="gateways" title="No failed commands">This gateway has no dead-lettered commands.</EmptyState>
-      )}
-      {items.length > 0 && (
-        <TableShell>
-          <thead><tr>
-            <th>ID</th><th>Type</th><th>Target</th><th>Error</th><th>Tries</th><th>Created</th><th>Failed</th>
-          </tr></thead>
-          <tbody>
-            {items.map((c) => (
-              <tr key={c.id}>
-                <td className="num">{c.id}</td>
-                <td className="mono small">{c.kind}</td>
-                <td className="mono small">
-                  {c.target || '—'}
-                  {c.publicKey && <small className="cell-sub mono" title={c.publicKey}>{shortID(c.publicKey, 10)}</small>}
-                </td>
-                <td className="small">{c.lastError || <span className="muted">not recorded</span>}</td>
-                <td className="num">{c.attempts}</td>
-                <td>{formatTime(c.createdAt)}</td>
-                <td>{formatTime(c.failedAt)}</td>
-              </tr>
-            ))}
-          </tbody>
-        </TableShell>
-      )}
-      {loading && <LoadingBlock label="Loading failed commands…" />}
-      {!loading && next > 0 && (
-        <p><Button onClick={() => load(next)}>Load more</Button></p>
-      )}
-    </Modal>
+    <Dialog open={open} onOpenChange={(nextOpen) => { if (!nextOpen) onClose() }}>
+      <DialogContent
+        title={gateway ? `Failed commands for ${gateway.name}` : 'Failed commands'}
+        description="Dead-lettered after repeated apply failures. The agent gave up and moved on. Read-only, raw payloads are never shown."
+        className="dialog-wide"
+      >
+        {error && <Alert tone="danger" title="Could not load failed commands">{errorMessage(error)}</Alert>}
+        {!error && !loading && items.length === 0 && (
+          <div className="empty-wrap">
+            <EmptyState
+              icon={<Server size={24} strokeWidth={1.5} />}
+              title="No failed commands"
+              description="This gateway has no dead-lettered commands."
+              label="Failed commands"
+            />
+          </div>
+        )}
+        {items.length > 0 && (
+          <SortableDataTable
+            rows={rows}
+            columns={columns}
+            rowKey="rowID"
+            caption="Failed commands"
+            emptyMessage="No failed commands"
+          />
+        )}
+        {loading && items.length === 0 && <LoadingBlock label="Loading failed commands..." lines={3} />}
+        <div className="dialog-actions">
+          {loading && items.length > 0 && (
+            <Button variant="secondary" loading onClick={() => load(next)}>Loading...</Button>
+          )}
+          {!loading && next > 0 && (
+            <Button variant="secondary" onClick={() => load(next)}>Load more</Button>
+          )}
+          <Button onClick={onClose}>Close</Button>
+        </div>
+      </DialogContent>
+    </Dialog>
   )
 }
 
@@ -142,94 +206,216 @@ export default function Gateways() {
 
   const online = gateways.filter((g) => g.status === 'online').length
   const failedTotal = gateways.reduce((n, g) => n + g.failedCommands, 0)
+  const shownViewing = useLast(viewing)
+
+  const columns = [
+    {
+      key: 'name',
+      label: 'Gateway',
+      render: (_value, g) => (
+        <span className="cell-copy">
+          <strong className="nowrap">{g.name || shortID(g.id, 8)}</strong>
+          <small className="cell-sub mono">
+            {g.region || '-'} · {g.interface || shortID(g.id, 8)}
+          </small>
+        </span>
+      ),
+    },
+    {
+      key: 'endpoint',
+      label: 'Endpoint',
+      render: (_value, g) => <span className="mono small nowrap">{g.endpoint || '-'}</span>,
+    },
+    {
+      key: 'networks',
+      label: 'Subnet and destinations',
+      sortable: false,
+      render: (_value, g) => (
+        <span className="cell-copy">
+          <span className="mono small nowrap">{g.subnet || '-'}</span>
+          <span className="cidr-list mono small">
+            {g.destinations.length
+              ? g.destinations.map((cidr) => <span key={cidr} className="nowrap">{cidr}</span>)
+              : <span className="muted">No destinations</span>}
+          </span>
+        </span>
+      ),
+    },
+    {
+      key: 'autoConnect',
+      label: 'Auto connect',
+      render: (_value, g) => (
+        <Tooltip content="Clients that do not name a gateway use only auto-connect gateways">
+          <Switch
+            checked={g.autoConnect}
+            disabled={toggling === g.id}
+            label={g.autoConnect ? 'On' : 'Off'}
+            aria-label={`Auto connect ${g.name}`}
+            onCheckedChange={() => toggleAutoConnect(g)}
+          />
+        </Tooltip>
+      ),
+    },
+    {
+      key: 'status',
+      label: 'Status',
+      render: (_value, g) => (
+        <Badge tone={g.status === 'online' ? 'success' : 'neutral'} dot>{g.status || 'unknown'}</Badge>
+      ),
+    },
+    {
+      key: 'failedCommands',
+      label: 'Failed',
+      numeric: true,
+      render: (_value, g) => (
+        g.failedCommands > 0
+          ? (
+            <Button
+              size="sm"
+              variant="danger"
+              icon={<TriangleAlert size={15} strokeWidth={1.75} />}
+              aria-label={`${g.failedCommands} failed commands on ${g.name}, view`}
+              onClick={() => setViewing(g)}
+            >
+              {g.failedCommands} failed
+            </Button>
+          )
+          : <span className="muted">0 failed</span>
+      ),
+    },
+    {
+      key: 'lastSeen',
+      label: 'Last seen',
+      render: (_value, g) => <span className="nowrap">{formatTime(g.lastSeen)}</span>,
+    },
+    {
+      key: 'actions',
+      label: 'Actions',
+      sortable: false,
+      render: (_value, g) => (
+        <div className="row-actions">
+          <Button
+            size="sm"
+            variant="danger"
+            icon={<Trash2 size={15} strokeWidth={1.75} />}
+            onClick={() => setPending(g)}
+          >
+            Delete
+          </Button>
+        </div>
+      ),
+    },
+  ]
 
   return (
     <>
-      <PageHeader title="Gateways" icon="gateways"
+      <PageHeader
+        title="Gateways"
         description="Remote WireGuard gateways and the destination CIDRs they serve. Auto connect opts a gateway into sessions that do not name one; a gateway with active peers cannot be deleted until those sessions are revoked."
-        actions={<Button icon="refresh" onClick={load} disabled={loading}>Refresh</Button>} />
+        actions={(
+          <Button icon={<RefreshCw size={16} strokeWidth={1.75} />} onClick={load} disabled={loading}>
+            Refresh
+          </Button>
+        )}
+      />
 
-      {error && <Alert tone="error" title={error.code === 'gateway_has_peers' ? 'Gateway still has peers' : 'Could not load gateways'}
-        onDismiss={() => setError(null)}>{errorMessage(error)}</Alert>}
+      {error && (
+        <Alert
+          tone="danger"
+          title={error.code === 'gateway_has_peers' ? 'Gateway still has peers' : 'Could not load gateways'}
+          onDismiss={() => setError(null)}
+        >
+          {errorMessage(error)}
+        </Alert>
+      )}
 
-      <div className="stat-row">
-        <div className="stat"><span>Registered</span><strong className="num">{gateways.length}</strong></div>
-        <div className="stat"><span>Online</span><strong className="num text-ok">{online}</strong></div>
-        <div className="stat"><span>Offline</span><strong className="num text-bad">{gateways.length - online}</strong></div>
-        <div className="stat"><span>Failed commands</span><strong className={`num ${failedTotal > 0 ? 'text-bad' : ''}`}>{failedTotal}</strong></div>
+      <div className="metric-grid">
+        <MetricCard label="Registered" value={gateways.length} context="Known gateways" />
+        <MetricCard label="Online" value={online} context="Reporting heartbeats" />
+        <MetricCard label="Offline" value={gateways.length - online} context="Not reporting" />
+        <MetricCard label="Failed commands" value={failedTotal} context="Dead-lettered queue items" />
       </div>
 
       <div className="toolbar">
-        <SearchInput value={query} onChange={setQuery} placeholder="Search by name, region, endpoint, subnet or destination CIDR" label="Search gateways" />
+        <SearchInput
+          value={query}
+          onChange={setQuery}
+          placeholder="Search by name, region, endpoint, subnet or destination CIDR"
+          label="Search gateways"
+        />
         <span className="result-count">{filtered.length} of {gateways.length}</span>
       </div>
 
-      {loading ? <LoadingBlock label="Loading gateways…" /> : (
-        filtered.length === 0 ? (
-          <EmptyState icon="gateways" title={query ? 'No matching gateways' : 'No gateways registered'}>
-            {query ? 'Try a different search term.' : 'Sessions use the embedded local gateway until a remote gateway registers.'}
-          </EmptyState>
-        ) : (
-          <TableShell>
-            <thead><tr>
-              <th>Gateway</th><th>Region</th><th>Endpoint</th><th>Subnet</th>
-              <th>Destination CIDRs</th><th>Auto connect</th><th>Status</th><th>Failed</th><th>Last seen</th><th className="align-right">Actions</th>
-            </tr></thead>
-            <tbody>
-              {filtered.map((g) => (
-                <tr key={g.id} className={g.status === 'offline' ? 'row-muted' : ''}>
-                  <td>
-                    <strong>{g.name || shortID(g.id, 8)}</strong>
-                    <small className="cell-sub mono">{g.interface || shortID(g.id, 8)}</small>
-                  </td>
-                  <td>{g.region || '—'}</td>
-                  <td className="mono small">{g.endpoint || '—'}</td>
-                  <td className="mono small">{g.subnet || '—'}</td>
-                  <td className="mono small">
-                    {g.destinations.length
-                      ? g.destinations.map((cidr) => <div key={cidr}>{cidr}</div>)
-                      : <span className="muted">none</span>}
-                  </td>
-                  <td>
-                    <label className="checkbox" title="Clients that do not name a gateway use only auto-connect gateways">
-                      <input type="checkbox" checked={g.autoConnect} disabled={toggling === g.id}
-                        aria-label={`Auto connect ${g.name}`}
-                        onChange={() => toggleAutoConnect(g)} />
-                      <span className="checkbox-box" aria-hidden="true"><Icon name="check" size={13} /></span>
-                      <span className="checkbox-text">{g.autoConnect ? 'On' : 'Off'}</span>
-                    </label>
-                  </td>
-                  <td><Badge tone={g.status === 'online' ? 'online' : 'offline'} dot>{g.status || 'unknown'}</Badge></td>
-                  <td>
-                    {g.failedCommands > 0
-                      ? <button type="button" className="badge-button" onClick={() => setViewing(g)}
-                          aria-label={`${g.failedCommands} failed commands on ${g.name}, view`}>
-                          <Badge tone="danger" dot>{g.failedCommands} failed</Badge>
-                        </button>
-                      : <span className="muted">0</span>}
-                  </td>
-                  <td>{formatTime(g.lastSeen)}</td>
-                  <td className="align-right">
-                    <Button size="sm" variant="danger" icon="trash" onClick={() => setPending(g)}>Delete</Button>
-                  </td>
-                </tr>
-              ))}
-            </tbody>
-          </TableShell>
-        )
+      {loading ? <LoadingBlock label="Loading gateways..." lines={4} /> : filtered.length === 0 ? (
+        <div className="empty-wrap">
+          <EmptyState
+            icon={<Server size={24} strokeWidth={1.5} />}
+            title={query ? 'No matching gateways' : 'No gateways registered'}
+            description={query
+              ? 'Try a different search term.'
+              : 'Sessions use the embedded local gateway until a remote gateway registers.'}
+            action={query ? <Button variant="secondary" onClick={() => setQuery('')}>Clear search</Button> : undefined}
+            label="Gateways"
+          />
+        </div>
+      ) : (
+        <SortableDataTable
+          rows={filtered}
+          columns={columns}
+          rowKey="id"
+          caption="Gateways"
+          defaultSort={{ key: 'name', direction: 'asc' }}
+          emptyMessage="No gateways to show"
+        />
       )}
 
-      <p className="table-note"><Icon name="info" size={15} /> Clients that pass no gateway use only gateways with <strong>Auto connect</strong> enabled; a client can still select any gateway its policy reaches explicitly (<code>bastio connect --gateway NAME</code>). Destinations served only by a gateway that was not selected are dropped, never silently routed through the embedded gateway.</p>
-      <p className="table-note"><Icon name="info" size={15} /> Gateways self-register from the gateway host with <code>bastiogw</code> and <code>BASTIO_GW_DESTINATIONS</code> (comma-separated CIDRs); there is no Add button here. Each session gets one profile per serving gateway; destinations no gateway declares use the embedded gateway, and a full-tunnel rule yields a single profile.</p>
-      <p className="table-note"><Icon name="info" size={15} /> The subnet is the peer lease pool, not a destination. It must not overlap the server subnet or another gateway. Deleting a gateway with peers returns <code>gateway_has_peers</code>; revoke or disconnect those sessions first.</p>
+      <div className="table-notes">
+        <p className="table-note">
+          <Info size={15} strokeWidth={1.75} aria-hidden="true" />
+          <span>
+            Clients that pass no gateway use only gateways with <strong>Auto connect</strong> enabled;
+            a client can still select any gateway its policy reaches explicitly
+            (<code>bastio connect --gateway NAME</code>). Destinations served only by a gateway that
+            was not selected are dropped, never silently routed through the embedded gateway.
+          </span>
+        </p>
+        <p className="table-note">
+          <Info size={15} strokeWidth={1.75} aria-hidden="true" />
+          <span>
+            Gateways self-register from the gateway host with <code>bastiogw</code> and
+            {' '}<code>BASTIO_GW_DESTINATIONS</code> (comma-separated CIDRs); there is no Add button
+            here. Each session gets one profile per serving gateway; destinations no gateway declares
+            use the embedded gateway, and a full-tunnel rule yields a single profile.
+          </span>
+        </p>
+        <p className="table-note">
+          <Info size={15} strokeWidth={1.75} aria-hidden="true" />
+          <span>
+            The subnet is the peer lease pool, not a destination. It must not overlap the server
+            subnet or another gateway. Deleting a gateway with peers returns
+            {' '}<code>gateway_has_peers</code>; revoke or disconnect those sessions first.
+          </span>
+        </p>
+      </div>
 
-      {viewing && <FailedCommandsDialog gateway={viewing} onClose={() => setViewing(null)} />}
+      <FailedCommandsDialog
+        open={Boolean(viewing)}
+        gateway={shownViewing}
+        onClose={() => setViewing(null)}
+      />
 
-      <ConfirmDialog open={Boolean(pending)} onClose={() => setPending(null)} onConfirm={remove}
-        title="Delete this gateway?" confirmLabel="Delete gateway" tone="danger" busy={busy}
+      <ConfirmDialog
+        open={Boolean(pending)}
+        onClose={() => setPending(null)}
+        onConfirm={remove}
+        title="Delete this gateway?"
+        confirmLabel="Delete gateway"
+        tone="danger"
+        busy={busy}
         message={pending
-          ? `Remove “${pending.name}” from the control plane? This also deletes its queued commands.`
-          : ''} />
+          ? `Remove "${pending.name}" from the control plane? This also deletes its queued commands.`
+          : ''}
+      />
     </>
   )
 }
