@@ -173,6 +173,40 @@ func TestAuditByActionSQLFiltersAction(t *testing.T) {
 	}
 }
 
+func TestAuditQuerySQLSupportsFiltersAndPagination(t *testing.T) {
+	for _, want := range []string{
+		"LEFT JOIN (SELECT id AS user_id, email, display_name FROM users)",
+		"($1 = '' OR action = $1)",
+		"strpos(lower(COALESCE(u.email,'')), lower($2)) > 0",
+		"strpos(lower(COALESCE(u.display_name,'')), lower($2)) > 0",
+		"strpos(lower(target), lower($3)) > 0",
+		"created_at >= $4",
+		"created_at <= $5",
+		"id < $6",
+		"ORDER BY id DESC LIMIT $7",
+	} {
+		if !strings.Contains(auditQuerySQL, want) {
+			t.Errorf("auditQuerySQL missing %q:\n%s", want, auditQuerySQL)
+		}
+	}
+}
+
+func TestSessionSelectIncludesUserAndPeerDetails(t *testing.T) {
+	for _, want := range []string{
+		"COALESCE(u.display_name,'')",
+		"u.status::text",
+		"s.revoked_at",
+		"FROM peers pp LEFT JOIN gateways g ON g.id = pp.gateway_id",
+		"pp.session_id = s.id",
+		"GatewayName",
+		"GatewayStatus",
+	} {
+		if !strings.Contains(sessionSelect, want) {
+			t.Errorf("sessionSelect missing %q:\n%s", want, sessionSelect)
+		}
+	}
+}
+
 func TestValidGroupSource(t *testing.T) {
 	cases := []struct {
 		in      string

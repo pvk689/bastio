@@ -73,6 +73,7 @@ type Store interface {
 	RecordAudit(ctx context.Context, actor *string, action, target string, metadata map[string]any) error
 	Audit(ctx context.Context, limit int) ([]store.AuditRow, error)
 	AuditByAction(ctx context.Context, action string, limit int) ([]store.AuditRow, error)
+	AuditQuery(ctx context.Context, f store.AuditFilter) ([]store.AuditRow, error)
 	SessionIDByTokenHash(ctx context.Context, hash string) (string, error)
 	PeersBySessionID(ctx context.Context, sessionID string) ([]store.SessionPeer, error)
 	InsertPeer(ctx context.Context, publicKey, ip, sessionID, gatewayID string, version int) (string, error)
@@ -706,6 +707,11 @@ func (s *Server) createSession(w http.ResponseWriter, r *http.Request) {
 		"ip": primaryIP, "policy_version": decision.Version,
 		"subnet": primarySubnet, "profiles": len(profiles),
 	}
+	for k, v := range s.auditRequestMeta(r) {
+		if _, exists := auditMeta[k]; !exists {
+			auditMeta[k] = v
+		}
+	}
 	if profiles[0].GatewayID != "" {
 		auditMeta["gateway"] = profiles[0].GatewayName
 	}
@@ -820,7 +826,7 @@ func (s *Server) deleteSession(w http.ResponseWriter, r *http.Request) {
 				"could not remove every peer; the session was kept: "+teardownErr.Error())
 			return
 		}
-		_ = s.store.RecordAudit(r.Context(), &id.UserID, "session.replace", sessionID, nil)
+		_ = s.store.RecordAudit(r.Context(), &id.UserID, "session.replace", sessionID, s.auditRequestMeta(r))
 		writeJSON(w, http.StatusOK, map[string]string{"status": "disconnected"})
 		return
 	}
@@ -828,7 +834,7 @@ func (s *Server) deleteSession(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusBadGateway, "revoke_error", err.Error())
 		return
 	}
-	_ = s.store.RecordAudit(r.Context(), &id.UserID, "session.delete", "", nil)
+	_ = s.store.RecordAudit(r.Context(), &id.UserID, "session.delete", sessionID, s.auditRequestMeta(r))
 	writeJSON(w, http.StatusOK, map[string]string{"status": "revoked"})
 }
 
@@ -1279,19 +1285,55 @@ func adminPathID(r *http.Request, prefix string) (string, bool) {
 	return rest, true
 }
 
+// parseAuditTime accepts RFC3339 timestamps (what the admin UI sends) and
+// plain YYYY-MM-DD dates (interpreted as midnight UTC) for API callers.
+func parseAuditTime(raw string) (time.Time, bool) {
+	if raw == "" {
+		return time.Time{}, true
+	}
+	if t, err := time.Parse(time.RFC3339, raw); err == nil {
+		return t, true
+	}
+	if t, err := time.Parse("2006-01-02", raw); err == nil {
+		return t, true
+	}
+	return time.Time{}, false
+}
+
 func (s *Server) adminAudit(w http.ResponseWriter, r *http.Request) {
 	if !s.requireAdmin(w, r) {
 		return
 	}
-	limit, _ := strconv.Atoi(r.URL.Query().Get("limit"))
-	action := r.URL.Query().Get("action")
-	var events []store.AuditRow
-	var err error
-	if action == "" {
-		events, err = s.store.Audit(r.Context(), limit)
-	} else {
-		events, err = s.store.AuditByAction(r.Context(), action, limit)
+	q := r.URL.Query()
+	limit, _ := strconv.Atoi(q.Get("limit"))
+	filter := store.AuditFilter{
+		Action: strings.TrimSpace(q.Get("action")),
+		Actor:  strings.TrimSpace(q.Get("actor")),
+		Target: strings.TrimSpace(q.Get("target")),
+		Limit:  limit,
 	}
+	var ok bool
+	if filter.From, ok = parseAuditTime(strings.TrimSpace(q.Get("from"))); !ok {
+		writeErr(w, http.StatusBadRequest, "invalid_request", "from must be RFC3339 or YYYY-MM-DD")
+		return
+	}
+	if filter.To, ok = parseAuditTime(strings.TrimSpace(q.Get("to"))); !ok {
+		writeErr(w, http.StatusBadRequest, "invalid_request", "to must be RFC3339 or YYYY-MM-DD")
+		return
+	}
+	if filter.From.After(filter.To) && !filter.From.IsZero() && !filter.To.IsZero() {
+		writeErr(w, http.StatusBadRequest, "invalid_request", "from must not be after to")
+		return
+	}
+	if raw := strings.TrimSpace(q.Get("before")); raw != "" {
+		before, err := strconv.ParseInt(raw, 10, 64)
+		if err != nil || before <= 0 {
+			writeErr(w, http.StatusBadRequest, "invalid_request", "before must be a positive event id")
+			return
+		}
+		filter.Before = before
+	}
+	events, err := s.store.AuditQuery(r.Context(), filter)
 	if err != nil {
 		writeErr(w, http.StatusInternalServerError, "store_error", err.Error())
 		return

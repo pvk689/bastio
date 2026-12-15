@@ -261,10 +261,15 @@ tunnel). An admin JWT issued earlier is also rejected immediately (`403 user_dis
 even if it has not expired, and a disabled user cannot exchange an access token for an admin JWT.
 `users enable` only changes the status; the user must sign in again to get a new session. Every admin mutation writes `audit_events` with the actions
 `rule.create|update|delete`, `group.create|update|delete|members.set`,
-`user.status`, `session.revoke`, `gateway.delete`; filter with
-`GET /admin/audit?action=<action>`. With an admin JWT, `actor_id` is the **real user ID**
-from the JWT subject and the metadata has `via=admin_jwt`. Events never have
-`actor_id=NULL` or `via=admin_token`.
+`user.status`, `session.revoke`, `gateway.delete`; session lifecycle events are
+`session.create|replace|delete`. With an admin JWT, `actor_id` is the **real user ID**
+from the JWT subject and the metadata has `via=admin_jwt` plus `source_ip` and
+`user_agent` when available. Session lifecycle events carry the user's ID as
+`actor_id` and `source_ip`/`user_agent` without `via=admin_jwt`. `GET /admin/audit`
+returns `ActorEmail` and `ActorName` resolved from `users` (empty when the user
+row was deleted or the event has no actor; the UI labels those as "Deleted user"
+and "System" while keeping `Actor` as the stored user ID). Events never have
+`actor_id=NULL` or `via=admin_token` for admin mutations.
 
 Example rule (`deploy/example-rule.json`):
 
@@ -336,8 +341,8 @@ Admin (header `Authorization: Bearer <admin JWT>`; missing/invalid JWT → `401`
 - users: `GET /admin/users`, `GET /admin/users/{id}`, `PUT /admin/users/{id}` (`{"status":"active"|"disabled"}`)
 - groups: `GET|POST /admin/groups`, `GET|PUT|DELETE /admin/groups/{id}`, `GET|PUT /admin/groups/{id}/members`
 - rules: `GET|POST /admin/rules`, `GET|PUT /admin/rules/{id}`, `DELETE /admin/rules/{id}`, `POST /admin/policy/test`
-- sessions: `GET /admin/sessions`, `POST /admin/sessions/revoke` (idempotent: calling again returns `200 already_revoked`)
-- audit: `GET /admin/audit?action=<action>&limit=N`
+- sessions: `GET /admin/sessions` (each row includes `UserEmail`, `UserDisplayName`, `UserStatus`, `IssuedAt`, `ExpiresAt`, `Revoked`, `RevokedAt`, `PeerIP`, `PolicyVersion` and `Peers[]` with each profile's `AssignedIP`, derived `AssignedIPv6`, gateway `GatewayID/Name/Region/Status` and `PublicKey`), `POST /admin/sessions/revoke` (idempotent: calling again returns `200 already_revoked`)
+- audit: `GET /admin/audit?action=<action>&actor=<id|email|name>&target=<substring>&from=<RFC3339|YYYY-MM-DD>&to=<RFC3339|YYYY-MM-DD>&before=<event-id>&limit=N` (newest first; `before` loads older pages; response stays a JSON array of `AuditRow` with `Actor`, `ActorEmail`, `ActorName`, `Action`, `Target`, `Metadata`, `CreatedAt`)
 - gateway dead letters (read-only): `GET /admin/gateways/{id}/failed-commands?limit=&before=`. The Gateways screen shows a "Failed" column (red badge when >0, click to see id/type/target/error/created/failed, paginated with "Load more"); the raw payload is not shown; there is no retry/delete yet. Details in `docs/gateways.md`
 - gateways: `GET /admin/gateways`, `PUT /admin/gateways/{id}` (`{"auto_connect":true|false}`, audited as `gateway.auto_connect`), `DELETE /admin/gateways/{id}` (returns `409 gateway_has_peers` if the gateway still has peers). The Gateways screen has an "Auto connect" toggle; agent re-registration never changes the flag.
 

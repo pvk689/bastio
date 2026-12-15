@@ -232,13 +232,38 @@ func (s *Server) requireAdmin(w http.ResponseWriter, r *http.Request) bool {
 	return true
 }
 
+const maxAuditUserAgent = 256
+
+// auditRequestMeta captures the request source for audit events without ever
+// storing credentials. It is safe to reuse for both admin and session events.
+func (s *Server) auditRequestMeta(r *http.Request) map[string]any {
+	meta := map[string]any{}
+	if ip := s.requestIP(r); ip != "" {
+		meta["source_ip"] = ip
+	}
+	if ua := strings.TrimSpace(r.Header.Get("User-Agent")); ua != "" {
+		runes := []rune(ua)
+		if len(runes) > maxAuditUserAgent {
+			ua = string(runes[:maxAuditUserAgent]) + "…"
+		}
+		meta["user_agent"] = ua
+	}
+	return meta
+}
+
 // adminAuditEvent records an admin mutation with the real JWT subject as
-// actor_id. Metadata keeps the same fields as before plus via=admin_jwt.
+// actor_id. Metadata keeps the same fields as before plus via=admin_jwt and
+// the request source (source_ip, user_agent) when available.
 func (s *Server) adminAuditEvent(r *http.Request, action, target string, metadata map[string]any) {
 	if metadata == nil {
 		metadata = map[string]any{}
 	}
 	metadata["via"] = "admin_jwt"
+	for k, v := range s.auditRequestMeta(r) {
+		if _, exists := metadata[k]; !exists {
+			metadata[k] = v
+		}
+	}
 	var actor *string
 	if userID, ok := adminActorFrom(r.Context()); ok {
 		actor = &userID

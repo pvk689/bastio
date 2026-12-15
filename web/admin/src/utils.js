@@ -43,6 +43,58 @@ export function formatTime(value, { withTime = true } = {}) {
   return d.toLocaleString(undefined, { dateStyle: 'medium', timeStyle: 'short' })
 }
 
+// Compact date + time for dense tables (year omitted); use title/full helpers
+// alongside it when the exact date matters.
+export function formatCompactTime(value) {
+  if (!value) return '-'
+  const d = value instanceof Date ? value : new Date(value)
+  if (Number.isNaN(d.getTime())) return String(value)
+  try {
+    return d.toLocaleString(undefined, { month: 'short', day: 'numeric', hour: 'numeric', minute: '2-digit' })
+  } catch {
+    return formatTime(value)
+  }
+}
+
+// Full timestamp with seconds and timezone, used for precise audit/session facts.
+export function formatFullTime(value) {
+  if (!value) return '-'
+  const d = value instanceof Date ? value : new Date(value)
+  if (Number.isNaN(d.getTime())) return String(value)
+  try {
+    return d.toLocaleString(undefined, { dateStyle: 'medium', timeStyle: 'long' })
+  } catch {
+    return d.toLocaleString()
+  }
+}
+
+// Relative distance to a timestamp, e.g. "in 7 hours" or "5 minutes ago".
+export function formatRelative(value, now = Date.now()) {
+  if (!value) return ''
+  const t = (value instanceof Date ? value : new Date(value)).getTime()
+  if (Number.isNaN(t)) return ''
+  const diff = t - now
+  const abs = Math.abs(diff)
+  try {
+    const rtf = new Intl.RelativeTimeFormat(undefined, { numeric: 'auto' })
+    if (abs < 45 * 1000) return rtf.format(0, 'second')
+    if (abs < 45 * 60 * 1000) return rtf.format(Math.round(diff / 60000), 'minute')
+    if (abs < 22 * 3600 * 1000) return rtf.format(Math.round(diff / 3600000), 'hour')
+    if (abs < 26 * 86400 * 1000) return rtf.format(Math.round(diff / 86400000), 'day')
+    return rtf.format(Math.round(diff / (30 * 86400000)), 'month')
+  } catch {
+    return ''
+  }
+}
+
+// Peer addresses are stored as inet values such as 10.42.0.2/32; show the
+// address without its host prefix in compact admin views.
+export function formatIP(value) {
+  const raw = String(value || '').trim()
+  if (!raw) return '-'
+  return raw.replace(/\/(32|128)$/, '')
+}
+
 export function initials(name) {
   const parts = String(name || '').split(/[\s@._-]+/).filter(Boolean)
   if (!parts.length) return '?'

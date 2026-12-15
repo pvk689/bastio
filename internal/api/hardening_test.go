@@ -53,6 +53,10 @@ type memStore struct {
 	emails      map[string]string
 	auditActors []string
 	auditMetas  []map[string]any
+	sessionList []store.SessionRow
+	auditRows   []store.AuditRow
+	auditFilter *store.AuditFilter
+	limitSeen   int
 }
 
 func newMemStore() *memStore {
@@ -146,7 +150,10 @@ func (m *memStore) SessionUserStatus(_ context.Context, _ string) (string, error
 func (m *memStore) SessionsByUser(_ context.Context, id string) ([]store.SessionRow, error) {
 	return m.sessionsUser[id], nil
 }
-func (m *memStore) Sessions(context.Context, int) ([]store.SessionRow, error) { return nil, nil }
+func (m *memStore) Sessions(_ context.Context, limit int) ([]store.SessionRow, error) {
+	m.limitSeen = limit
+	return m.sessionList, nil
+}
 func (m *memStore) ActivePeers(context.Context) ([]store.ActivePeer, error) {
 	out := make([]store.ActivePeer, len(m.activePeers))
 	copy(out, m.activePeers)
@@ -186,6 +193,11 @@ func (m *memStore) AuditByAction(_ context.Context, action string, _ int) ([]sto
 		}
 	}
 	return out, nil
+}
+func (m *memStore) AuditQuery(_ context.Context, f store.AuditFilter) ([]store.AuditRow, error) {
+	copyFilter := f
+	m.auditFilter = &copyFilter
+	return m.auditRows, nil
 }
 func (m *memStore) SessionIDByTokenHash(_ context.Context, hash string) (string, error) {
 	id, ok := m.sessionByHash[hash]

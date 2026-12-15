@@ -215,8 +215,10 @@ func TestAdminAuditRecordsJWTActor(t *testing.T) {
 	ts := newHardenedServer(&fakeAuth{}, ps, &recordingIPAM{})
 	t.Cleanup(ts.Close)
 
+	headers := testAdminHeaders(t)
+	headers["User-Agent"] = "bastio-admin-test/1.0"
 	resp, out := doWithHeaders(t, http.MethodPost, ts.URL+"/admin/rules",
-		`{"name":"audit","effect":"allow","subjects":{"users":["*"]}}`, "", testAdminHeaders(t))
+		`{"name":"audit","effect":"allow","subjects":{"users":["*"]}}`, "", headers)
 	if resp.StatusCode != http.StatusCreated {
 		t.Fatalf("create status = %d: %v", resp.StatusCode, out)
 	}
@@ -225,5 +227,11 @@ func TestAdminAuditRecordsJWTActor(t *testing.T) {
 	}
 	if ps.auditMetas[0]["via"] != "admin_jwt" {
 		t.Fatalf("audit metadata = %v, want via=admin_jwt", ps.auditMetas[0])
+	}
+	if ps.auditMetas[0]["source_ip"] != "127.0.0.1" {
+		t.Fatalf("audit metadata source_ip = %v, want 127.0.0.1", ps.auditMetas[0]["source_ip"])
+	}
+	if ps.auditMetas[0]["user_agent"] != "bastio-admin-test/1.0" {
+		t.Fatalf("audit metadata user_agent = %v", ps.auditMetas[0]["user_agent"])
 	}
 }

@@ -5,10 +5,13 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net"
+	"strings"
 	"time"
 
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
+	"github.com/pvk689/bastio/internal/peer"
 	"github.com/pvk689/bastio/internal/policy"
 )
 
@@ -435,30 +438,97 @@ func (s *PolicyStore) SetGroupMembers(ctx context.Context, groupID string, userI
 	return tx.Commit(ctx)
 }
 
+// SessionPeerInfo is one WireGuard profile of a session: a peer row plus the
+// gateway it belongs to (empty gateway fields mean the embedded local gateway).
+// AssignedIPv6 is derived from AssignedIP with the fixed peer ULA prefix.
+type SessionPeerInfo struct {
+	ID            string
+	PublicKey     string
+	AssignedIP    string
+	AssignedIPv6  string
+	GatewayID     string
+	GatewayName   string
+	GatewayRegion string
+	GatewayStatus string
+	CreatedAt     time.Time
+}
+
 type SessionRow struct {
 	ID, UserID, UserEmail string
+	UserDisplayName       string
+	UserStatus            string
 	IssuedAt, ExpiresAt   time.Time
 	Revoked               bool
+	RevokedAt             *time.Time
 	PeerIP                string
 	PolicyVersion         int
+	Peers                 []SessionPeerInfo
 }
 
 // sessionSelect is shared by Sessions and SessionsByUser so both return the
-// same columns in the same order.
+// same columns in the same order. Peers are aggregated per session in one
+// query so multi-gateway sessions show every profile instead of only the
+// legacy sessions.peer_id pointer.
 const sessionSelect = `
-	SELECT s.id::text, s.user_id::text, u.email, s.issued_at, s.expires_at,
-	       s.revoked_at IS NOT NULL, COALESCE(p.assigned_ip::text,''), s.policy_version
+	SELECT s.id::text, s.user_id::text, u.email, COALESCE(u.display_name,''),
+	       u.status::text, s.issued_at, s.expires_at,
+	       s.revoked_at IS NOT NULL, s.revoked_at,
+	       COALESCE(p.assigned_ip::text,''), s.policy_version,
+	       COALESCE((
+	         SELECT json_agg(json_build_object(
+	           'ID', pp.id::text,
+	           'PublicKey', pp.public_key,
+	           'AssignedIP', pp.assigned_ip::text,
+	           'GatewayID', COALESCE(pp.gateway_id::text,''),
+	           'GatewayName', COALESCE(g.name,''),
+	           'GatewayRegion', COALESCE(g.region,''),
+	           'GatewayStatus', COALESCE(g.status,''),
+	           'CreatedAt', pp.created_at
+	         ) ORDER BY pp.created_at, pp.id)
+	         FROM peers pp LEFT JOIN gateways g ON g.id = pp.gateway_id
+	         WHERE pp.session_id = s.id
+	       ), '[]'::json)::text
 	FROM sessions s JOIN users u ON u.id = s.user_id
 	LEFT JOIN peers p ON p.id = s.peer_id`
+
+// peerIPv6For returns the derived ULA IPv6 for an IPv4 inet string such as
+// "10.42.0.2" or "10.42.0.2/32".
+func peerIPv6For(inet string) string {
+	host := strings.TrimSpace(inet)
+	if i := strings.IndexByte(host, '/'); i >= 0 {
+		host = host[:i]
+	}
+	v4 := net.ParseIP(host).To4()
+	if v4 == nil {
+		return ""
+	}
+	if v6 := peer.PeerIPv6(v4); v6 != nil {
+		return v6.String()
+	}
+	return ""
+}
 
 func scanSessions(rows pgx.Rows) ([]SessionRow, error) {
 	defer rows.Close()
 	var out []SessionRow
 	for rows.Next() {
 		var r SessionRow
-		if err := rows.Scan(&r.ID, &r.UserID, &r.UserEmail, &r.IssuedAt, &r.ExpiresAt,
-			&r.Revoked, &r.PeerIP, &r.PolicyVersion); err != nil {
+		var peersJSON []byte
+		if err := rows.Scan(&r.ID, &r.UserID, &r.UserEmail, &r.UserDisplayName, &r.UserStatus,
+			&r.IssuedAt, &r.ExpiresAt, &r.Revoked, &r.RevokedAt, &r.PeerIP, &r.PolicyVersion,
+			&peersJSON); err != nil {
 			return nil, err
+		}
+		if len(peersJSON) > 0 {
+			if err := json.Unmarshal(peersJSON, &r.Peers); err != nil {
+				return nil, fmt.Errorf("session %s peers: %w", r.ID, err)
+			}
+		}
+		if r.Peers == nil {
+			r.Peers = []SessionPeerInfo{}
+		}
+		for i := range r.Peers {
+			r.Peers[i].AssignedIPv6 = peerIPv6For(r.Peers[i].AssignedIP)
 		}
 		out = append(out, r)
 	}
@@ -605,23 +675,44 @@ func (s *PolicyStore) ActivePeers(ctx context.Context) ([]ActivePeer, error) {
 }
 
 type AuditRow struct {
-	ID                    int64
-	Actor, Action, Target string
-	Metadata              json.RawMessage
-	CreatedAt             time.Time
+	ID                           int64
+	Actor, ActorEmail, ActorName string
+	Action, Target               string
+	Metadata                     json.RawMessage
+	CreatedAt                    time.Time
 }
 
-// auditSelect is shared by Audit and AuditByAction.
+// AuditFilter narrows the admin audit listing. Zero values mean "unset"; From
+// and To bound created_at (inclusive), Before is an exclusive id cursor for
+// loading older events.
+type AuditFilter struct {
+	Action string
+	Actor  string
+	Target string
+	From   time.Time
+	To     time.Time
+	Before int64
+	Limit  int
+}
+
+// auditSelect is shared by Audit, AuditByAction and AuditQuery. The actor is
+// joined to users without aliasing audit_events so the action/id filters stay
+// readable and unambiguous.
 const auditSelect = `
-	SELECT id, COALESCE(actor_id::text,''), action, target, metadata, created_at
-	FROM audit_events`
+	SELECT audit_events.id, COALESCE(audit_events.actor_id::text,''),
+	       COALESCE(u.email,''), COALESCE(u.display_name,''),
+	       audit_events.action, audit_events.target, audit_events.metadata, audit_events.created_at
+	FROM audit_events
+	LEFT JOIN (SELECT id AS user_id, email, display_name FROM users) u
+	  ON u.user_id = audit_events.actor_id`
 
 func scanAudit(rows pgx.Rows) ([]AuditRow, error) {
 	defer rows.Close()
 	var out []AuditRow
 	for rows.Next() {
 		var a AuditRow
-		if err := rows.Scan(&a.ID, &a.Actor, &a.Action, &a.Target, &a.Metadata, &a.CreatedAt); err != nil {
+		if err := rows.Scan(&a.ID, &a.Actor, &a.ActorEmail, &a.ActorName,
+			&a.Action, &a.Target, &a.Metadata, &a.CreatedAt); err != nil {
 			return nil, err
 		}
 		out = append(out, a)
@@ -653,6 +744,44 @@ func (s *PolicyStore) AuditByAction(ctx context.Context, action string, limit in
 		limit = 50
 	}
 	rows, err := s.db.Query(ctx, auditByActionSQL, action, limit)
+	if err != nil {
+		return nil, err
+	}
+	return scanAudit(rows)
+}
+
+// auditQuerySQL supports optional action/actor/target/time filters and keyset
+// pagination. Actor matches an exact user id or a case-insensitive substring of
+// the actor's email/display name; target is a case-insensitive substring.
+const auditQuerySQL = auditSelect + `
+	WHERE ($1 = '' OR action = $1)
+	  AND ($2 = '' OR actor_id::text = $2
+	       OR strpos(lower(COALESCE(u.email,'')), lower($2)) > 0
+	       OR strpos(lower(COALESCE(u.display_name,'')), lower($2)) > 0
+	       OR strpos(actor_id::text, lower($2)) > 0)
+	  AND ($3 = '' OR strpos(lower(target), lower($3)) > 0)
+	  AND ($4::timestamptz IS NULL OR created_at >= $4)
+	  AND ($5::timestamptz IS NULL OR created_at <= $5)
+	  AND ($6::bigint IS NULL OR id < $6)
+	ORDER BY id DESC LIMIT $7`
+
+// AuditQuery lists audit events matching f, newest first.
+func (s *PolicyStore) AuditQuery(ctx context.Context, f AuditFilter) ([]AuditRow, error) {
+	if f.Limit <= 0 || f.Limit > 500 {
+		f.Limit = 50
+	}
+	var from, to, before any
+	if !f.From.IsZero() {
+		from = f.From
+	}
+	if !f.To.IsZero() {
+		to = f.To
+	}
+	if f.Before > 0 {
+		before = f.Before
+	}
+	rows, err := s.db.Query(ctx, auditQuerySQL,
+		f.Action, f.Actor, f.Target, from, to, before, f.Limit)
 	if err != nil {
 		return nil, err
 	}

@@ -162,16 +162,34 @@ export function normalizeGroup(raw) {
   }
 }
 
+export function normalizeSessionPeer(raw) {
+  return {
+    id: String(pick(raw, 'id', 'ID') || ''),
+    publicKey: String(pick(raw, 'publicKey', 'PublicKey', 'public_key') || ''),
+    assignedIP: String(pick(raw, 'assignedIP', 'assignedIp', 'assigned_ip', 'AssignedIP') || ''),
+    assignedIPv6: String(pick(raw, 'assignedIPv6', 'assigned_ipv6', 'AssignedIPv6') || ''),
+    gatewayID: String(pick(raw, 'gatewayID', 'gatewayId', 'gateway_id', 'GatewayID') || ''),
+    gatewayName: String(pick(raw, 'gatewayName', 'gateway_name', 'GatewayName') || ''),
+    gatewayRegion: String(pick(raw, 'gatewayRegion', 'gateway_region', 'GatewayRegion') || ''),
+    gatewayStatus: String(pick(raw, 'gatewayStatus', 'gateway_status', 'GatewayStatus') || ''),
+    createdAt: pick(raw, 'createdAt', 'CreatedAt', 'created_at'),
+  }
+}
+
 export function normalizeSession(raw) {
   return {
     id: String(pick(raw, 'id', 'ID') || ''),
     userID: String(pick(raw, 'userID', 'UserID', 'user_id') || ''),
     userEmail: String(pick(raw, 'userEmail', 'UserEmail', 'user_email') || ''),
+    userDisplayName: String(pick(raw, 'userDisplayName', 'UserDisplayName', 'user_display_name', 'displayName') || ''),
+    userStatus: String(pick(raw, 'userStatus', 'UserStatus', 'user_status') || ''),
     issuedAt: pick(raw, 'issuedAt', 'IssuedAt', 'issued_at'),
     expiresAt: pick(raw, 'expiresAt', 'ExpiresAt', 'expires_at'),
     revoked: Boolean(pick(raw, 'revoked', 'Revoked')),
+    revokedAt: pick(raw, 'revokedAt', 'RevokedAt', 'revoked_at'),
     peerIP: String(pick(raw, 'peerIP', 'PeerIP', 'peer_ip') || ''),
     policyVersion: Number(pick(raw, 'policyVersion', 'PolicyVersion', 'policy_version') || 0),
+    peers: asArray(pick(raw, 'peers', 'Peers')).map(normalizeSessionPeer),
   }
 }
 
@@ -179,6 +197,8 @@ export function normalizeAudit(raw) {
   return {
     id: pick(raw, 'id', 'ID'),
     actor: String(pick(raw, 'actor', 'Actor') || ''),
+    actorEmail: String(pick(raw, 'actorEmail', 'ActorEmail', 'actor_email') || ''),
+    actorName: String(pick(raw, 'actorName', 'ActorName', 'actor_name') || ''),
     action: String(pick(raw, 'action', 'Action') || ''),
     target: String(pick(raw, 'target', 'Target') || ''),
     metadata: pick(raw, 'metadata', 'Metadata'),

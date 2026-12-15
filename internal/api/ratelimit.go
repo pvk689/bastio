@@ -65,14 +65,9 @@ func rateKey(a netip.Addr) string {
 	return a.String()
 }
 
-// clientIP is the address the limiter counts. Behind a reverse proxy
-// RemoteAddr is the proxy for every client, so one abusive host would exhaust
-// the shared bucket for the whole organisation; the real client is the
-// right-most X-Forwarded-For entry that is not itself a trusted proxy. The
-// header is believed ONLY when the TCP peer is a configured trusted proxy
-// (BASTIO_TRUSTED_PROXIES): from anyone else it is client-controlled and would
-// let a direct caller pick its own key.
-func (s *Server) clientIP(r *http.Request) string {
+// requestIP resolves the client address using the same trusted-proxy rules as
+// the limiter and returns the exact address (needed for the audit log).
+func (s *Server) requestIP(r *http.Request) string {
 	host, _, err := net.SplitHostPort(r.RemoteAddr)
 	if err != nil {
 		host = r.RemoteAddr
@@ -83,7 +78,7 @@ func (s *Server) clientIP(r *http.Request) string {
 	}
 	peer = peer.Unmap()
 	if !s.isTrustedProxy(peer) {
-		return rateKey(peer)
+		return peer.String()
 	}
 	var chain []string
 	for _, v := range r.Header.Values("X-Forwarded-For") {
@@ -95,15 +90,31 @@ func (s *Server) clientIP(r *http.Request) string {
 			continue
 		}
 		if a = a.Unmap(); !s.isTrustedProxy(a) {
-			return rateKey(a)
+			return a.String()
 		}
 	}
 	if a, err := netip.ParseAddr(strings.TrimSpace(r.Header.Get("X-Real-IP"))); err == nil {
 		if a = a.Unmap(); !s.isTrustedProxy(a) {
-			return rateKey(a)
+			return a.String()
 		}
 	}
-	return rateKey(peer)
+	return peer.String()
+}
+
+// clientIP is the address the limiter counts. Behind a reverse proxy
+// RemoteAddr is the proxy for every client, so one abusive host would exhaust
+// the shared bucket for the whole organisation; the real client is the
+// right-most X-Forwarded-For entry that is not itself a trusted proxy. The
+// header is believed ONLY when the TCP peer is a configured trusted proxy
+// (BASTIO_TRUSTED_PROXIES): from anyone else it is client-controlled and would
+// let a direct caller pick its own key.
+func (s *Server) clientIP(r *http.Request) string {
+	ip := s.requestIP(r)
+	a, err := netip.ParseAddr(ip)
+	if err != nil {
+		return ip
+	}
+	return rateKey(a)
 }
 
 // allowRate returns false when the caller has exceeded the window. Redis
