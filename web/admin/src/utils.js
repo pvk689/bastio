@@ -43,14 +43,16 @@ export function formatTime(value, { withTime = true } = {}) {
   return d.toLocaleString(undefined, { dateStyle: 'medium', timeStyle: 'short' })
 }
 
-// Compact date + time for dense tables (year omitted); use title/full helpers
-// alongside it when the exact date matters.
+// Compact date + time for dense tables; the year is included when it differs
+// from the current year. title/full helpers still carry the exact timestamp.
 export function formatCompactTime(value) {
   if (!value) return '-'
   const d = value instanceof Date ? value : new Date(value)
   if (Number.isNaN(d.getTime())) return String(value)
   try {
-    return d.toLocaleString(undefined, { month: 'short', day: 'numeric', hour: 'numeric', minute: '2-digit' })
+    const options = { month: 'short', day: 'numeric', hour: 'numeric', minute: '2-digit' }
+    if (d.getFullYear() !== new Date().getFullYear()) options.year = 'numeric'
+    return d.toLocaleString(undefined, options)
   } catch {
     return formatTime(value)
   }

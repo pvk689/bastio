@@ -82,6 +82,14 @@ function outcomeTone(outcome) {
   return 'neutral'
 }
 
+function hasMoreFromResponse(response, list, limit) {
+  const header = response?.headers?.get?.('X-Audit-Has-More')
+  if (header === 'true') return true
+  if (header === 'false') return false
+  // Backward compatibility with older servers that do not send the header.
+  return list.length > 0 && list.length === limit
+}
+
 function AuditDetail({ event }) {
   const meta = event.meta || {}
   const entries = Object.entries(meta)
@@ -187,11 +195,12 @@ export default function Audit() {
     setLoadingMore(false)
     setError(null)
     try {
-      const data = await api.get(`/admin/audit?${buildParams(applied)}`)
+      const response = await api.getWithResponse(`/admin/audit?${buildParams(applied)}`)
       if (seq !== requestSeq.current) return
+      const data = response?.data
       const list = (Array.isArray(data) ? data : []).map(normalizeAudit)
       setEvents(list)
-      setHasMore(list.length > 0 && list.length === limit)
+      setHasMore(hasMoreFromResponse(response, list, limit))
     } catch (err) {
       if (seq === requestSeq.current) setError(err)
     } finally {
@@ -210,8 +219,9 @@ export default function Audit() {
     setLoadingMore(true)
     setError(null)
     try {
-      const data = await api.get(`/admin/audit?${buildParams(applied, lastID)}`)
+      const response = await api.getWithResponse(`/admin/audit?${buildParams(applied, lastID)}`)
       if (seq !== requestSeq.current) return
+      const data = response?.data
       const incoming = (Array.isArray(data) ? data : []).map(normalizeAudit)
       setEvents((prev) => {
         const seen = new Set(prev.map((e) => String(e.id ?? '')))
@@ -225,7 +235,7 @@ export default function Audit() {
         }
         return merged
       })
-      setHasMore(incoming.length > 0 && incoming.length === limit)
+      setHasMore(hasMoreFromResponse(response, incoming, limit))
     } catch (err) {
       if (seq === requestSeq.current) setError(err)
     } finally {
@@ -239,10 +249,12 @@ export default function Audit() {
   }
 
   const applyQuickAction = (action) => {
-    const next = { ...draft, action: applied.action === action ? '' : action }
-    setDraft(next)
+    // Quick actions only change the action filter on the applied query; unsaved
+    // actor/target/date drafts are not pulled in until the user clicks Apply.
+    const nextAction = applied.action === action ? '' : action
+    setDraft((d) => ({ ...d, action: nextAction }))
     setExpanded(null)
-    setApplied(next)
+    setApplied((prev) => ({ ...prev, action: nextAction }))
   }
 
   const clearFilters = () => {
@@ -252,8 +264,8 @@ export default function Audit() {
   }
 
   const activeFilters = useMemo(() => (
-    Object.values(draft).filter((value) => value.trim()).length
-  ), [draft])
+    Object.values(applied).filter((value) => value.trim()).length
+  ), [applied])
 
   const rows = useMemo(() => events.map((e, index) => {
     const meta = parseMetadata(e.metadata)
@@ -291,7 +303,7 @@ export default function Audit() {
   }), [events])
 
   const adminCount = rows.filter((e) => e.admin).length
-  const actorCount = new Set(rows.filter((e) => e.actor).map((e) => e.actorLabel)).size
+  const actorCount = new Set(rows.filter((e) => e.actor).map((e) => e.actor)).size
   const limitOptions = LIMITS.map((n) => ({ value: String(n), label: String(n) }))
   const shownDetail = useLast(detail)
 

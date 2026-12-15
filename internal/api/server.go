@@ -1286,8 +1286,10 @@ func adminPathID(r *http.Request, prefix string) (string, bool) {
 }
 
 // parseAuditTime accepts RFC3339 timestamps (what the admin UI sends) and
-// plain YYYY-MM-DD dates (interpreted as midnight UTC) for API callers.
-func parseAuditTime(raw string) (time.Time, bool) {
+// plain YYYY-MM-DD dates for API callers. A date-only lower bound starts at
+// 00:00:00 UTC; a date-only upper bound covers the entire UTC day through
+// 23:59:59.999999999 UTC so events on that date are included.
+func parseAuditTime(raw string, endOfDay bool) (time.Time, bool) {
 	if raw == "" {
 		return time.Time{}, true
 	}
@@ -1295,6 +1297,9 @@ func parseAuditTime(raw string) (time.Time, bool) {
 		return t, true
 	}
 	if t, err := time.Parse("2006-01-02", raw); err == nil {
+		if endOfDay {
+			return t.Add(24*time.Hour - time.Nanosecond), true
+		}
 		return t, true
 	}
 	return time.Time{}, false
@@ -1306,6 +1311,9 @@ func (s *Server) adminAudit(w http.ResponseWriter, r *http.Request) {
 	}
 	q := r.URL.Query()
 	limit, _ := strconv.Atoi(q.Get("limit"))
+	if limit <= 0 || limit > 500 {
+		limit = 50
+	}
 	filter := store.AuditFilter{
 		Action: strings.TrimSpace(q.Get("action")),
 		Actor:  strings.TrimSpace(q.Get("actor")),
@@ -1313,11 +1321,11 @@ func (s *Server) adminAudit(w http.ResponseWriter, r *http.Request) {
 		Limit:  limit,
 	}
 	var ok bool
-	if filter.From, ok = parseAuditTime(strings.TrimSpace(q.Get("from"))); !ok {
+	if filter.From, ok = parseAuditTime(strings.TrimSpace(q.Get("from")), false); !ok {
 		writeErr(w, http.StatusBadRequest, "invalid_request", "from must be RFC3339 or YYYY-MM-DD")
 		return
 	}
-	if filter.To, ok = parseAuditTime(strings.TrimSpace(q.Get("to"))); !ok {
+	if filter.To, ok = parseAuditTime(strings.TrimSpace(q.Get("to")), true); !ok {
 		writeErr(w, http.StatusBadRequest, "invalid_request", "to must be RFC3339 or YYYY-MM-DD")
 		return
 	}
@@ -1333,11 +1341,22 @@ func (s *Server) adminAudit(w http.ResponseWriter, r *http.Request) {
 		}
 		filter.Before = before
 	}
-	events, err := s.store.AuditQuery(r.Context(), filter)
+	// Fetch one extra row so the response can report has_more accurately even
+	// when the total happens to be an exact multiple of limit. The response
+	// body stays a plain array for backward compatibility; the flag travels in
+	// a response header.
+	probe := filter
+	probe.Limit = limit + 1
+	events, err := s.store.AuditQuery(r.Context(), probe)
 	if err != nil {
 		writeErr(w, http.StatusInternalServerError, "store_error", err.Error())
 		return
 	}
+	hasMore := len(events) > limit
+	if hasMore {
+		events = events[:limit]
+	}
+	w.Header().Set("X-Audit-Has-More", strconv.FormatBool(hasMore))
 	writeJSON(w, http.StatusOK, events)
 }
 

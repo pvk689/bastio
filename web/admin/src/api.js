@@ -70,7 +70,7 @@ function needsAdminJWT(path) {
   return path.startsWith('/admin/') && path !== '/admin/login'
 }
 
-async function request(path, { method = 'GET', body, auth = true, signal } = {}) {
+async function request(path, { method = 'GET', body, auth = true, signal, withResponse = false } = {}) {
   const headers = {}
   let payload
   if (body !== undefined) {
@@ -116,11 +116,15 @@ async function request(path, { method = 'GET', body, auth = true, signal } = {})
     }
     throw new ApiError(res.status, code, description)
   }
+  if (withResponse) return { data, headers: res.headers, status: res.status }
   return data
 }
 
 export const api = {
   get: (path, opts) => request(path, opts),
+  // Same as api.get but returns { data, headers, status } for endpoints that
+  // expose pagination metadata in response headers (for example audit has_more).
+  getWithResponse: (path, opts) => request(path, { ...opts, withResponse: true }),
   post: (path, body, opts) => request(path, { method: 'POST', body, ...opts }),
   put: (path, body, opts) => request(path, { method: 'PUT', body, ...opts }),
   del: (path, opts) => request(path, { method: 'DELETE', ...opts }),

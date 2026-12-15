@@ -765,10 +765,14 @@ const auditQuerySQL = auditSelect + `
 	  AND ($6::bigint IS NULL OR id < $6)
 	ORDER BY id DESC LIMIT $7`
 
-// AuditQuery lists audit events matching f, newest first.
+// AuditQuery lists audit events matching f, newest first. The API asks for one
+// extra row (limit+1) to detect whether older pages exist without a count
+// query, so this method allows that 501-row probe while clamping larger limits.
 func (s *PolicyStore) AuditQuery(ctx context.Context, f AuditFilter) ([]AuditRow, error) {
-	if f.Limit <= 0 || f.Limit > 500 {
+	if f.Limit <= 0 {
 		f.Limit = 50
+	} else if f.Limit > 501 {
+		f.Limit = 501
 	}
 	var from, to, before any
 	if !f.From.IsZero() {

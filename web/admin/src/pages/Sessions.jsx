@@ -54,6 +54,15 @@ function sessionPeers(session) {
   return []
 }
 
+function revokeMessage(session) {
+  const name = session.userDisplayName || session.userEmail || session.id
+  const count = session.peerCount ?? 0
+  if (count > 0) {
+    return `${name} will be disconnected now. Its ${count} peer profile${count === 1 ? '' : 's'}, firewall rules and IP leases will be removed.`
+  }
+  return `${name} will be disconnected now. This session has no peer profiles; the session will be revoked.`
+}
+
 function SessionDetail({ session, onRevoke }) {
   const peers = session.peersResolved || sessionPeers(session)
   const state = session.state || sessionState(session)
@@ -546,9 +555,7 @@ export default function Sessions() {
         confirmLabel="Revoke session"
         tone="danger"
         busy={busy}
-        message={pending
-          ? `${pending.userDisplayName || pending.userEmail || pending.id} will be disconnected now. Its ${pending.peerCount || 1} peer profile${(pending.peerCount || 1) === 1 ? '' : 's'}, firewall rules and IP leases will be removed.`
-          : ''}
+        message={pending ? revokeMessage(pending) : ''}
       />
     </>
   )

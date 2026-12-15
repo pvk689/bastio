@@ -135,3 +135,31 @@ func TestSessionsAndAuditQueries(t *testing.T) {
 		t.Fatalf("audit page2 = %+v err=%v", page2, err)
 	}
 }
+
+func TestAuditQueryInclusiveDateBoundary(t *testing.T) {
+	pool := pgTestPool(t)
+	ctx := context.Background()
+	ps := NewPolicyStore(pool)
+	if _, err := pool.Exec(ctx, `
+		INSERT INTO audit_events (action, target, created_at)
+		VALUES ('boundary.start', 'in-start', '2026-12-15T00:00:00Z'::timestamptz),
+		       ('boundary.end', 'in-end', '2026-12-15T23:59:59.999999Z'::timestamptz),
+		       ('boundary.next', 'out-next', '2026-12-16T00:00:00Z'::timestamptz)`); err != nil {
+		t.Fatal(err)
+	}
+	from := time.Date(2026, 12, 15, 0, 0, 0, 0, time.UTC)
+	to := from.Add(24*time.Hour - time.Nanosecond) // same inclusive UTC day end the API uses
+	rows, err := ps.AuditQuery(ctx, AuditFilter{From: from, To: to, Limit: 10})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(rows) != 2 || rows[0].Action != "boundary.end" || rows[1].Action != "boundary.start" {
+		t.Fatalf("date-only boundaries = %+v, want start and end inclusive, next day excluded", rows)
+	}
+	// An exact RFC3339 upper bound still excludes later events on the same day.
+	noon := time.Date(2026, 12, 15, 12, 0, 0, 0, time.UTC)
+	rows, err = ps.AuditQuery(ctx, AuditFilter{From: from, To: noon, Limit: 10})
+	if err != nil || len(rows) != 1 || rows[0].Action != "boundary.start" {
+		t.Fatalf("exact RFC3339 upper bound = %+v err=%v", rows, err)
+	}
+}
