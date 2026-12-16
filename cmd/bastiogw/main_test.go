@@ -18,6 +18,19 @@ type telemetryTestSource struct {
 	samples []peer.Telemetry
 }
 
+type telemetrySteppingSource struct {
+	*peer.FakeManager
+	samples []peer.Telemetry
+	index   int
+}
+
+func (s *telemetrySteppingSource) Telemetry(_ context.Context, limit int) ([]peer.Telemetry, error) {
+	end := min(s.index+limit, len(s.samples))
+	page := s.samples[s.index:end]
+	s.index = end
+	return page, nil
+}
+
 func (s telemetryTestSource) Telemetry(context.Context, int) ([]peer.Telemetry, error) {
 	return s.samples, nil
 }
@@ -47,7 +60,7 @@ func TestGatewayTelemetrySendsAllBatchesAfterFailure(t *testing.T) {
 	for i := range samples {
 		samples[i].PeerID = fmt.Sprintf("peer-%d", i)
 	}
-	source := telemetryTestSource{FakeManager: peer.NewFakeManager(), samples: samples}
+	source := &telemetrySteppingSource{FakeManager: peer.NewFakeManager(), samples: samples}
 	reportGatewayTelemetryWithClient(context.Background(), reporter, "identity", source, source)
 	if len(reporter.sizes) != 3 || reporter.sizes[0] != 256 || reporter.sizes[1] != 256 || reporter.sizes[2] != 18 {
 		t.Fatalf("batch sizes = %v", reporter.sizes)
@@ -55,6 +68,50 @@ func TestGatewayTelemetrySendsAllBatchesAfterFailure(t *testing.T) {
 	if reporter.received != 530 {
 		t.Fatalf("samples reported after injected failure = %d, want 530", reporter.received)
 	}
+}
+
+func TestGatewayTelemetryDeadlineAcrossPassesDoesNotStarveTail(t *testing.T) {
+	const count = 530
+	samples := make([]peer.Telemetry, count)
+	for i := range samples {
+		samples[i].PeerID = fmt.Sprintf("peer-%d", i)
+	}
+	seen := map[string]bool{}
+	for pass := 0; pass < 4; pass++ {
+		source := &telemetrySteppingSource{FakeManager: peer.NewFakeManager(), samples: samples}
+		reporter := &deadlineBatchReporter{cancelAfterFirst: pass < 2}
+		reportGatewayTelemetryWithClient(context.Background(), reporter, "identity", source, source)
+		for _, batch := range reporter.batches {
+			for _, sample := range batch {
+				seen[sample.PeerID] = true
+			}
+		}
+		if pass < 2 {
+			// Model a deadline between batch one and batch two: the next pass
+			// starts at the first sample after the one batch actually attempted.
+			samples = samples[min(256, len(samples)):]
+		} else {
+			for _, batch := range reporter.batches {
+				samples = samples[len(batch):]
+			}
+		}
+	}
+	if len(seen) != count {
+		t.Fatalf("deadline-truncated passes covered %d/%d", len(seen), count)
+	}
+	if !seen["peer-529"] {
+		t.Fatal("last peer was starved across repeated deadlines")
+	}
+}
+
+type deadlineBatchReporter struct {
+	batches          [][]client.GatewayPeerTelemetry
+	cancelAfterFirst bool
+}
+
+func (r *deadlineBatchReporter) GatewayReportTelemetry(_ context.Context, _ string, report client.GatewayTelemetry) error {
+	r.batches = append(r.batches, append([]client.GatewayPeerTelemetry(nil), report.Peers...))
+	return nil
 }
 
 type batchTelemetryReporter struct {

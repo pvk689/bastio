@@ -350,6 +350,7 @@ func (m *wgctrlManager) Telemetry(ctx context.Context, limit int) ([]Telemetry, 
 	}
 	start := cursor % len(identifiedPeers)
 	result := telemetryPage(identifiedPeers, ids, limit, start)
+	tried := len(result)
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	if m.closed {
@@ -368,7 +369,9 @@ func (m *wgctrlManager) Telemetry(ctx context.Context, limit int) ([]Telemetry, 
 			filtered = append(filtered, sample)
 		}
 	}
-	m.telemetryCursor = (start + min(limit, len(identifiedPeers))) % len(identifiedPeers)
+	// Advance only across peers whose samples were returned for an attempted
+	// report batch; a cancelled later batch must not skip the unvisited tail.
+	m.telemetryCursor = (start + tried) % len(identifiedPeers)
 	return filtered, nil
 }
 

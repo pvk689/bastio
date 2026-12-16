@@ -621,28 +621,30 @@ func reportGatewayTelemetryWithClient(ctx context.Context, c gatewayTelemetryRep
 	_ peer.Manager, source peer.TelemetrySource) {
 	reportCtx, cancel := context.WithTimeout(ctx, telemetryTimeout)
 	defer cancel()
-	samples, err := source.Telemetry(reportCtx, maxTelemetryPeers)
-	if err != nil || len(samples) == 0 {
-		return
-	}
-	peers := make([]client.GatewayPeerTelemetry, 0, len(samples))
-	for _, sample := range samples {
-		if sample.PeerID == "" {
+	for attempted := 0; attempted < maxTelemetryPeers && reportCtx.Err() == nil; {
+		limit := min(client.MaxGatewayTelemetryPeers, maxTelemetryPeers-attempted)
+		samples, err := source.Telemetry(reportCtx, limit)
+		if err != nil || len(samples) == 0 {
+			return
+		}
+		batch := client.GatewayTelemetry{ProtocolVersion: 1}
+		for _, sample := range samples {
+			if sample.PeerID == "" {
+				continue
+			}
+			batch.Peers = append(batch.Peers, client.GatewayPeerTelemetry{PeerID: sample.PeerID,
+				ReceiveBytes: sample.ReceiveBytes, TransmitBytes: sample.TransmitBytes,
+				LastHandshakeTime: sample.LastHandshakeTime})
+		}
+		attempted += limit
+		if len(batch.Peers) == 0 {
 			continue
 		}
-		peers = append(peers, client.GatewayPeerTelemetry{PeerID: sample.PeerID,
-			ReceiveBytes: sample.ReceiveBytes, TransmitBytes: sample.TransmitBytes,
-			LastHandshakeTime: sample.LastHandshakeTime})
-	}
-	for len(peers) > 0 && reportCtx.Err() == nil {
-		n := min(client.MaxGatewayTelemetryPeers, len(peers))
-		batch := client.GatewayTelemetry{ProtocolVersion: 1, Peers: peers[:n]}
 		if batchClient, ok := c.(gatewayTelemetryBatchReporter); ok {
 			_ = batchClient.GatewayReportTelemetryBatch(reportCtx, token, batch)
 		} else {
 			_ = c.GatewayReportTelemetry(reportCtx, token, batch)
 		}
-		peers = peers[n:]
 	}
 }
 

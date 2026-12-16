@@ -95,6 +95,53 @@ func TestProductionTelemetryCursorPrioritizesUnvisitedTail(t *testing.T) {
 	}
 }
 
+func TestProductionTelemetryCursorAdvancesOnlyByTriedBatch(t *testing.T) {
+	const peerCount = 530
+	peers := make([]wgtypes.Peer, peerCount)
+	ids := make(map[wgtypes.Key]string, peerCount)
+	for i := range peers {
+		b := make([]byte, wgtypes.KeyLen)
+		b[0], b[1] = byte(i>>8), byte(i)
+		key, err := wgtypes.NewKey(b)
+		if err != nil {
+			t.Fatal(err)
+		}
+		peers[i] = wgtypes.Peer{PublicKey: key}
+		ids[key] = fmt.Sprintf("peer-%d", i)
+	}
+	m := &wgctrlManager{iface: "wg-test", client: &telemetryWGClient{peers: peers}, peerIDs: ids}
+	last := fmt.Sprintf("peer-%d", peerCount-1)
+	for pass := 0; pass < 3; pass++ {
+		batch, err := m.Telemetry(context.Background(), 256)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(batch) != 256 {
+			t.Fatalf("pass %d batch size=%d", pass, len(batch))
+		}
+		if pass == 2 {
+			for _, sample := range batch {
+				if sample.PeerID == last {
+					return
+				}
+			}
+		}
+	}
+	// A 3-second report deadline can prevent a second batch attempt each pass.
+	// Cursor must advance by tried samples (256), not by the 65,536 requested
+	// snapshot limit, so the end of the peer list gets its turn on pass four.
+	fourth, err := m.Telemetry(context.Background(), 256)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, sample := range fourth {
+		if sample.PeerID == last {
+			return
+		}
+	}
+	t.Fatalf("peer %q was starved after three deadline-truncated passes; cursor=%d", last, m.telemetryCursor)
+}
+
 // roundTripHook counts client commands, not the redis.call() invocations made
 // inside a Lua script: the latter are server-side and cost no extra RTT.
 type roundTripHook struct{ n int }
