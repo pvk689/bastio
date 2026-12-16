@@ -5,7 +5,6 @@ import (
 	"crypto/subtle"
 	"encoding/base64"
 	"errors"
-	"log"
 	"net"
 	"net/http"
 	"regexp"
@@ -119,7 +118,7 @@ func (s *Server) gatewayRegister(w http.ResponseWriter, r *http.Request) {
 	if bootstrap {
 		identityToken, err = newGatewayToken()
 		if err != nil {
-			log.Printf("api token_error: %v", err)
+			logSafeError("api token_error", err)
 			writeErr(w, http.StatusInternalServerError, "token_error", "token operation failed")
 			return
 		}
@@ -171,7 +170,7 @@ func (s *Server) gatewayRegister(w http.ResponseWriter, r *http.Request) {
 	if bootstrap {
 		existing, err := s.gateways.List(r.Context())
 		if err != nil {
-			log.Printf("api store_error: %v", err)
+			logSafeError("api store_error", err)
 			writeErr(w, http.StatusBadGateway, "store_error", "could not load gateways")
 			return
 		}
@@ -223,7 +222,7 @@ func (s *Server) gatewayRegister(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if err != nil {
-		log.Printf("api store_error: %v", err)
+		logSafeError("api store_error", err)
 		writeErr(w, http.StatusBadGateway, "store_error", "could not register gateway")
 		return
 	}
@@ -241,7 +240,7 @@ func (s *Server) gatewayHeartbeat(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if err := s.gateways.Heartbeat(r.Context(), g.ID); err != nil {
-		log.Printf("api store_error: %v", err)
+		logSafeError("api store_error", err)
 		writeErr(w, http.StatusBadGateway, "store_error", "could not update gateway heartbeat")
 		return
 	}
@@ -261,7 +260,7 @@ func (s *Server) gatewayState(w http.ResponseWriter, r *http.Request) {
 	}
 	peers, err := s.evaluatePeers(r.Context())
 	if err != nil {
-		log.Printf("api store_error: %v", err)
+		logSafeError("api store_error", err)
 		writeErr(w, http.StatusInternalServerError, "store_error", "could not load gateway state")
 		return
 	}
@@ -299,7 +298,7 @@ func (s *Server) gatewayCommands(w http.ResponseWriter, r *http.Request) {
 	since, _ := strconv.ParseInt(r.URL.Query().Get("since"), 10, 64)
 	commands, err := s.gateways.Commands(r.Context(), g.ID, since, 100)
 	if err != nil {
-		log.Printf("api store_error: %v", err)
+		logSafeError("api store_error", err)
 		writeErr(w, http.StatusInternalServerError, "store_error", "could not load gateway commands")
 		return
 	}
@@ -320,7 +319,7 @@ func (s *Server) gatewayAck(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if err := s.gateways.Ack(r.Context(), g.ID, req.IDs); err != nil {
-		log.Printf("api store_error: %v", err)
+		logSafeError("api store_error", err)
 		writeErr(w, http.StatusBadGateway, "store_error", "could not acknowledge gateway commands")
 		return
 	}
@@ -352,7 +351,7 @@ func (s *Server) gatewayNack(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if err := s.gateways.Nack(r.Context(), g.ID, req.IDs, req.Reason, req.Attempts); err != nil {
-		log.Printf("api store_error: %v", err)
+		logSafeError("api store_error", err)
 		writeErr(w, http.StatusBadGateway, "store_error", "could not reject gateway commands")
 		return
 	}
@@ -384,7 +383,7 @@ func (s *Server) adminGatewayAction(w http.ResponseWriter, r *http.Request) {
 	case errors.Is(err, store.ErrGatewayNotFound):
 		writeErr(w, http.StatusNotFound, "not_found", "gateway not found")
 	case err != nil:
-		log.Printf("api store_error: %v", err)
+		logSafeError("api store_error", err)
 		writeErr(w, http.StatusBadGateway, "store_error", "could not arm gateway rebind")
 	default:
 		auditOK := s.adminAuditEvent(r, "gateway.rebind_armed", id, map[string]any{"minutes": int(rebindWindow.Minutes())})
@@ -402,7 +401,7 @@ func (s *Server) adminGateways(w http.ResponseWriter, r *http.Request) {
 	}
 	gateways, err := s.gateways.List(r.Context())
 	if err != nil {
-		log.Printf("api store_error: %v", err)
+		logSafeError("api store_error", err)
 		writeErr(w, http.StatusInternalServerError, "store_error", "could not load gateways")
 		return
 	}
@@ -436,7 +435,7 @@ func (s *Server) adminSetGatewayAutoConnect(w http.ResponseWriter, r *http.Reque
 	case errors.Is(err, store.ErrGatewayNotFound):
 		writeErr(w, http.StatusNotFound, "not_found", "gateway not found")
 	case err != nil:
-		log.Printf("api store_error: %v", err)
+		logSafeError("api store_error", err)
 		writeErr(w, http.StatusBadGateway, "store_error", "could not update gateway")
 	default:
 		auditOK := s.adminAuditEvent(r, "gateway.auto_connect", id, map[string]any{"auto_connect": *req.AutoConnect})
@@ -494,7 +493,7 @@ func (s *Server) adminGatewayFailedCommands(w http.ResponseWriter, r *http.Reque
 	// Fetch one extra row to know whether another page exists.
 	cmds, err := s.gateways.FailedCommands(r.Context(), id, before, limit+1)
 	if err != nil {
-		log.Printf("api store_error: %v", err)
+		logSafeError("api store_error", err)
 		writeErr(w, http.StatusInternalServerError, "store_error", "could not load failed commands")
 		return
 	}
@@ -533,7 +532,7 @@ func (s *Server) adminDeleteGateway(w http.ResponseWriter, r *http.Request) {
 	case errors.Is(err, store.ErrGatewayNotFound):
 		writeErr(w, http.StatusNotFound, "not_found", "gateway not found")
 	case err != nil:
-		log.Printf("api store_error: %v", err)
+		logSafeError("api store_error", err)
 		writeErr(w, http.StatusBadGateway, "store_error", "could not delete gateway")
 	default:
 		auditOK := s.adminAuditEvent(r, "gateway.delete", id, nil)

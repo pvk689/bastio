@@ -81,7 +81,7 @@ type Tokens struct {
 // and must return an error when the user does not exist.
 type Store interface {
 	UpsertUser(ctx context.Context, sub, email, name string) (string, error)
-	CreateSession(ctx context.Context, userID string, expiresAt time.Time) (string, error)
+	CreateSessionIfActive(ctx context.Context, userID string, expiresAt time.Time, hash string) (string, error)
 	GetSession(ctx context.Context, sessionID string) (userID string, expiresAt time.Time, revoked bool, err error)
 	RevokeSession(ctx context.Context, sessionID string) error
 	RevokeAllSessions(ctx context.Context, userID string) error
@@ -481,7 +481,7 @@ func (s *Service) ConsumeLoginCode(ctx context.Context, code string) (*Identity,
 	}
 	if status, err := s.store.UserStatus(ctx, state.UserID); err != nil {
 		return nil, "", fmt.Errorf("auth: user status: %w", err)
-	} else if status == "disabled" {
+	} else if status != "active" {
 		return nil, "", ErrUserDisabled
 	}
 	return identity, LoginContext(state.Context), nil
@@ -499,21 +499,23 @@ func (s *Service) Login(ctx context.Context, code string) (*Tokens, error) {
 	if err != nil {
 		return nil, fmt.Errorf("auth: load identity: %w", err)
 	}
-	// A disabled account can still complete the IdP flow. Never turn that
-	// into a session or tokens.
 	if status, err := s.store.UserStatus(ctx, state.UserID); err != nil {
 		return nil, fmt.Errorf("auth: user status: %w", err)
-	} else if status == "disabled" {
+	} else if status != "active" {
 		return nil, ErrUserDisabled
 	}
-
+	// A disabled account can still complete the IdP flow. Never turn that
+	// into a session or tokens.
 	access, refresh, err := newTokenPair()
 	if err != nil {
 		return nil, err
 	}
 	expiresAt := s.now().Add(s.sessionTTL)
-	sessionID, err := s.store.CreateSession(withTokenHash(ctx, hashToken(access)), state.UserID, expiresAt)
+	sessionID, err := s.store.CreateSessionIfActive(ctx, state.UserID, expiresAt, hashToken(access))
 	if err != nil {
+		if errors.Is(err, ErrUserDisabled) {
+			return nil, ErrUserDisabled
+		}
 		return nil, fmt.Errorf("auth: create session: %w", err)
 	}
 	tokens := &Tokens{
@@ -867,6 +869,13 @@ func (s *Service) Validate(ctx context.Context, token string) (*Identity, error)
 	identity, err := s.store.Identity(ctx, userID)
 	if err != nil {
 		return nil, ErrInvalidToken
+	}
+	status, err := s.store.UserStatus(ctx, userID)
+	if err != nil {
+		return nil, ErrInvalidToken
+	}
+	if status != "active" {
+		return nil, ErrUserDisabled
 	}
 	return identity, nil
 }

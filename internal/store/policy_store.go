@@ -34,6 +34,15 @@ type PolicyStore struct {
 	db *pgxpool.Pool
 }
 
+func (s *PolicyStore) GroupByID(ctx context.Context, id string) (GroupRow, error) {
+	var row GroupRow
+	err := s.db.QueryRow(ctx, `SELECT id::text,name,source FROM "groups" WHERE id=$1::uuid`, id).Scan(&row.ID, &row.Name, &row.Source)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return GroupRow{}, ErrGroupNotFound
+	}
+	return row, err
+}
+
 func NewPolicyStore(db *pgxpool.Pool) *PolicyStore { return &PolicyStore{db: db} }
 
 // ruleColumns is shared by ListRules and GetRule so both decode the same
@@ -224,15 +233,57 @@ func (s *PolicyStore) SetUserStatus(ctx context.Context, id, status string) erro
 	if status != "active" && status != "disabled" {
 		return fmt.Errorf("status must be active or disabled")
 	}
-	tag, err := s.db.Exec(ctx,
-		`UPDATE users SET status = $2::text::user_status WHERE id = $1::uuid`, id, status)
+	_, err := s.SetUserStatusAndRevokeSessions(ctx, id, status)
+	return err
+}
+
+func (s *PolicyStore) SetUserStatusAndRevokeSessions(ctx context.Context, id, status string) ([]SessionRow, error) {
+	if status != "active" && status != "disabled" {
+		return nil, fmt.Errorf("status must be active or disabled")
+	}
+	tx, err := s.db.Begin(ctx)
 	if err != nil {
-		return err
+		return nil, err
+	}
+	defer tx.Rollback(ctx)
+	if status == "disabled" {
+		var exists bool
+		if err := tx.QueryRow(ctx, `SELECT true FROM users WHERE id=$1::uuid FOR UPDATE`, id).Scan(&exists); err != nil {
+			if errors.Is(err, pgx.ErrNoRows) {
+				return nil, ErrUserNotFound
+			}
+			return nil, err
+		}
+		rows, err := tx.Query(ctx, strings.TrimSuffix(sessionsByUserSQL, ` ORDER BY s.issued_at DESC`)+` AND s.revoked_at IS NULL ORDER BY s.issued_at DESC FOR UPDATE OF s`, id)
+		if err != nil {
+			return nil, err
+		}
+		sessions, err := scanSessions(rows)
+		if err != nil {
+			return nil, err
+		}
+		if _, err := tx.Exec(ctx, `UPDATE users SET status='disabled' WHERE id=$1::uuid`, id); err != nil {
+			return nil, err
+		}
+		if _, err := tx.Exec(ctx, `UPDATE sessions SET revoked_at=now() WHERE user_id=$1::uuid AND revoked_at IS NULL`, id); err != nil {
+			return nil, err
+		}
+		if err := tx.Commit(ctx); err != nil {
+			return nil, err
+		}
+		return sessions, nil
+	}
+	tag, err := tx.Exec(ctx, `UPDATE users SET status='active' WHERE id=$1::uuid`, id)
+	if err != nil {
+		return nil, err
 	}
 	if tag.RowsAffected() == 0 {
-		return ErrUserNotFound
+		return nil, ErrUserNotFound
 	}
-	return nil
+	if err := tx.Commit(ctx); err != nil {
+		return nil, err
+	}
+	return nil, nil
 }
 
 // UserStatus returns the active/disabled status of a user.

@@ -3,7 +3,6 @@ package api
 import (
 	"context"
 	"fmt"
-	"log"
 	"net/http"
 	"sort"
 
@@ -308,7 +307,7 @@ func (s *Server) sessionGateways(w http.ResponseWriter, r *http.Request) {
 	}
 	rules, err := s.rules(r.Context())
 	if err != nil {
-		log.Printf("api store_error: %v", err)
+		logSafeError("api store_error", err)
 		writeErr(w, http.StatusInternalServerError, "store_error", "could not load policy")
 		return
 	}
@@ -317,7 +316,7 @@ func (s *Server) sessionGateways(w http.ResponseWriter, r *http.Request) {
 		Rules: rules, DefaultAction: s.cfg.Policy.DefaultAction,
 	})
 	if err != nil {
-		log.Printf("api policy_error: %v", err)
+		logSafeError("api policy_error", err)
 		writeErr(w, http.StatusInternalServerError, "policy_error", "policy evaluation failed")
 		return
 	}
@@ -330,7 +329,7 @@ func (s *Server) sessionGateways(w http.ResponseWriter, r *http.Request) {
 	if s.gateways != nil {
 		gateways, err = s.gateways.List(r.Context())
 		if err != nil {
-			log.Printf("api store_error: %v", err)
+			logSafeError("api store_error", err)
 			writeErr(w, http.StatusInternalServerError, "store_error", "could not load gateways")
 			return
 		}

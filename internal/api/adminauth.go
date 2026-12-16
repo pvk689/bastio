@@ -8,7 +8,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"log"
 	"net/http"
 	"strings"
 	"time"
@@ -173,7 +172,7 @@ func (s *Server) adminLogin(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusForbidden, "user_disabled", "user is disabled")
 		return
 	case err != nil:
-		log.Printf("api: admin login: %v", err)
+		logSafeError("api: admin login", err)
 		writeErr(w, http.StatusBadGateway, "store_error", "could not complete the admin login")
 		return
 	}
@@ -216,7 +215,7 @@ func (s *Server) requireAdmin(w http.ResponseWriter, r *http.Request) bool {
 	// for its whole TTL. Enforce the current account status on every request.
 	status, err := s.store.UserStatus(r.Context(), claims.Sub)
 	if err != nil {
-		log.Printf("admin status lookup failed: %v", err)
+		logSafeError("admin status lookup failed", err)
 		writeErr(w, http.StatusBadGateway, "store_error", "could not verify admin status")
 		return false
 	}
@@ -229,7 +228,7 @@ func (s *Server) requireAdmin(w http.ResponseWriter, r *http.Request) bool {
 	// at once instead of letting it run to its expiry.
 	email, err := s.store.UserEmail(r.Context(), claims.Sub)
 	if err != nil {
-		log.Printf("admin email lookup failed: %v", err)
+		logSafeError("admin email lookup failed", err)
 		writeErr(w, http.StatusBadGateway, "store_error", "could not verify admin access")
 		return false
 	}
@@ -265,7 +264,7 @@ func (s *Server) auditRequestMeta(r *http.Request) map[string]any {
 // the request source (source_ip, user_agent) when available.
 func (s *Server) adminAuditEvent(r *http.Request, action, target string, metadata map[string]any) bool {
 	if err := s.recordAdminAuditEvent(r, action, target, metadata); err != nil {
-		log.Printf("admin audit failed: action=%q: %v", action, err)
+		logSafeError("admin audit action="+action, err)
 		return false
 	}
 	return true

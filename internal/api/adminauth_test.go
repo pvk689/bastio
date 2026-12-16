@@ -1,7 +1,9 @@
 package api
 
 import (
+	"bytes"
 	"errors"
+	"log"
 	"net/http"
 	"strings"
 	"testing"
@@ -13,6 +15,15 @@ import (
 )
 
 const testAdminJWTSecret = "unit-test-admin-jwt-secret-0123456789"
+
+func mustAdminToken(t *testing.T, claims adminClaims) string {
+	t.Helper()
+	tok, err := encodeAdminJWT(testAdminJWTSecret, claims)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return tok
+}
 
 func testAdminConfig() config.Config {
 	cfg := config.Default()
@@ -108,6 +119,8 @@ func TestAdminJWTRejectsForgedExpiredAndWrongAudience(t *testing.T) {
 		{"wrong issuer", testAdminJWTSecret, wrongIss},
 		{"future iat", testAdminJWTSecret, futureIat},
 		{"iat after exp", testAdminJWTSecret, badOrder},
+		{"missing iat", testAdminJWTSecret, mustAdminToken(t, adminClaims{Sub: "u1", Exp: now.Add(time.Hour).Unix(), Iss: adminJWTIssuer, Aud: adminJWTAudience})},
+		{"zero iat", testAdminJWTSecret, mustAdminToken(t, adminClaims{Sub: "u1", Iat: 0, Exp: now.Add(time.Hour).Unix(), Iss: adminJWTIssuer, Aud: adminJWTAudience})},
 		{"tampered signature", testAdminJWTSecret, tampered},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -252,10 +265,17 @@ func TestInternalStoreErrorIsNotReturnedToClient(t *testing.T) {
 	ps.rulesErr = errors.New("pgx: password=secret internal-host")
 	ts := newHardenedServer(&fakeAuth{}, ps, &recordingIPAM{})
 	t.Cleanup(ts.Close)
+	var logs bytes.Buffer
+	oldWriter := log.Writer()
+	log.SetOutput(&logs)
+	t.Cleanup(func() { log.SetOutput(oldWriter) })
 	resp, body := doWithHeaders(t, http.MethodGet, ts.URL+"/admin/rules", "", "", testAdminHeaders(t))
 	description, _ := body["error_description"].(string)
 	if resp.StatusCode != http.StatusInternalServerError || strings.Contains(description, "secret") || strings.Contains(description, "pgx") || description != "could not load rules" {
 		t.Fatalf("backend detail leaked: status=%d response=%v", resp.StatusCode, body)
+	}
+	if strings.Contains(logs.String(), "secret") || strings.Contains(logs.String(), "internal-host") {
+		t.Fatalf("backend secret leaked in log: %s", logs.String())
 	}
 }
 
@@ -293,5 +313,36 @@ func TestDisableUserWarnsOnCleanupFailure(t *testing.T) {
 	warnings, _ := out["warnings"].([]any)
 	if resp.StatusCode != http.StatusOK || ps.userStatus["u1"] != "disabled" || len(warnings) == 0 {
 		t.Fatalf("disable response=%d body=%v status=%q", resp.StatusCode, out, ps.userStatus["u1"])
+	}
+}
+
+func TestDisableTransactionFailureIsNotNotFound(t *testing.T) {
+	ps := newMemStore()
+	ps.disableErr = errors.New("db secret=never-log")
+	ts := newHardenedServer(&fakeAuth{}, ps, &recordingIPAM{})
+	t.Cleanup(ts.Close)
+	resp, out := doWithHeaders(t, http.MethodPut, ts.URL+"/admin/users/u1", `{"status":"disabled"}`, "", testAdminHeaders(t))
+	if resp.StatusCode != http.StatusBadGateway || out["error"] != "store_error" || ps.userStatus["u1"] != "" {
+		t.Fatalf("disable transaction failure handling incorrect: %d %v status=%q", resp.StatusCode, out, ps.userStatus["u1"])
+	}
+}
+
+func TestGroupMemberErrorsDistinguishNotFoundFromStore(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		err    error
+		code   string
+		status int
+	}{{"missing user", store.ErrUserNotFound, "not_found", http.StatusNotFound}, {"store failure", errors.New("db secret=never-log"), "store_error", http.StatusBadGateway}} {
+		t.Run(tc.name, func(t *testing.T) {
+			ps := newMemStore()
+			ps.membershipErr = tc.err
+			ts := newHardenedServer(&fakeAuth{}, ps, &recordingIPAM{})
+			defer ts.Close()
+			resp, out := doWithHeaders(t, http.MethodPut, ts.URL+"/admin/groups/group-1/members", `{"user_ids":["u1"]}`, "", testAdminHeaders(t))
+			if resp.StatusCode != tc.status || out["error"] != tc.code {
+				t.Fatalf("got %d %v", resp.StatusCode, out)
+			}
+		})
 	}
 }

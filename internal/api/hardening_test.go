@@ -50,16 +50,21 @@ type memStore struct {
 	sessionsUser  map[string][]store.SessionRow
 	// emails is the users table's email column: admin rights come from the
 	// BASTIO_ADMIN_EMAILS allowlist, checked against this value.
-	emails      map[string]string
-	auditActors []string
-	auditMetas  []map[string]any
-	sessionList []store.SessionRow
-	auditRows   []store.AuditRow
-	auditErr    error
-	rulesErr    error
-	cleanupErr  error
-	auditFilter *store.AuditFilter
-	limitSeen   int
+	emails         map[string]string
+	auditActors    []string
+	auditMetas     []map[string]any
+	sessionList    []store.SessionRow
+	auditRows      []store.AuditRow
+	auditErr       error
+	rulesErr       error
+	cleanupErr     error
+	statusErr      error
+	statusWriteErr error
+	disableErr     error
+	membershipErr  error
+	groupLookupErr error
+	auditFilter    *store.AuditFilter
+	limitSeen      int
 }
 
 func newMemStore() *memStore {
@@ -115,6 +120,9 @@ func (m *memStore) ListUsers(context.Context) ([]store.UserRow, error) {
 	return nil, nil
 }
 func (m *memStore) ListGroups(context.Context) ([]store.GroupRow, error) {
+	if m.groupLookupErr != nil {
+		return nil, m.groupLookupErr
+	}
 	return m.groups, nil
 }
 func (m *memStore) CreateGroup(_ context.Context, name, source string) (string, error) {
@@ -131,18 +139,44 @@ func (m *memStore) GroupMembers(_ context.Context, id string) ([]store.UserRow, 
 	return out, nil
 }
 func (m *memStore) SetGroupMembers(_ context.Context, id string, ids []string) error {
+	if m.membershipErr != nil {
+		return m.membershipErr
+	}
 	m.members[id] = ids
 	return nil
 }
 func (m *memStore) SetUserStatus(_ context.Context, id, status string) error {
+	if m.statusWriteErr != nil {
+		return m.statusWriteErr
+	}
 	m.userStatus[id] = status
 	return nil
 }
+func (m *memStore) SetUserStatusAndRevokeSessions(_ context.Context, id, status string) ([]store.SessionRow, error) {
+	if m.disableErr != nil {
+		return nil, m.disableErr
+	}
+	m.userStatus[id] = status
+	if status != "disabled" {
+		return nil, nil
+	}
+	sessions := m.sessionsUser[id]
+	for _, session := range sessions {
+		m.revoked = append(m.revoked, session.ID)
+	}
+	return sessions, nil
+}
 func (m *memStore) UserStatus(_ context.Context, id string) (string, error) {
+	if m.statusErr != nil {
+		return "", m.statusErr
+	}
 	if status, ok := m.userStatus[id]; ok {
 		return status, nil
 	}
 	return "active", nil
+}
+func (m *memStore) UserStatusForAdmin(ctx context.Context, id string) (string, error) {
+	return m.UserStatus(ctx, id)
 }
 func (m *memStore) SessionUserStatus(_ context.Context, _ string) (string, error) {
 	if m.sessionStatus != "" {

@@ -62,15 +62,33 @@ func (p *pgStore) CreateSession(ctx context.Context, userID string, expiresAt ti
 		}
 		hash = hashToken(random)
 	}
-	var sessionID string
-	err := p.db.QueryRow(ctx, `
-		INSERT INTO sessions (user_id, token_hash, expires_at)
-		VALUES ($1::uuid, $2, $3)
-		RETURNING id`, userID, hash, expiresAt).Scan(&sessionID)
+	return p.CreateSessionIfActive(ctx, userID, expiresAt, hash)
+}
+
+func (p *pgStore) CreateSessionIfActive(ctx context.Context, userID string, expiresAt time.Time, hash string) (string, error) {
+	tx, err := p.db.Begin(ctx)
 	if err != nil {
-		return "", fmt.Errorf("auth: insert session: %w", err)
+		return "", err
 	}
-	return sessionID, nil
+	defer tx.Rollback(ctx)
+	var status string
+	if err := tx.QueryRow(ctx, `SELECT status::text FROM users WHERE id=$1::uuid FOR UPDATE`, userID).Scan(&status); err != nil {
+		if errors.Is(err, pgx.ErrNoRows) {
+			return "", ErrInvalidToken
+		}
+		return "", err
+	}
+	if status != "active" {
+		return "", ErrUserDisabled
+	}
+	var id string
+	if err := tx.QueryRow(ctx, `INSERT INTO sessions(user_id,token_hash,expires_at) VALUES($1::uuid,$2,$3) RETURNING id::text`, userID, hash, expiresAt).Scan(&id); err != nil {
+		return "", err
+	}
+	if err := tx.Commit(ctx); err != nil {
+		return "", err
+	}
+	return id, nil
 }
 
 // GetSession loads the user, expiry and revocation state of a session.

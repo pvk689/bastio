@@ -3,7 +3,6 @@ package api
 import (
 	"context"
 	"fmt"
-	"log"
 	"net"
 
 	"github.com/pvk689/bastio/internal/peer"
@@ -50,7 +49,7 @@ func (s *Server) releaseLease(ctx context.Context, sessionID, address string) {
 		return
 	}
 	if err := ipam.ReleaseOwned(ctx, ip, sessionID); err != nil {
-		log.Printf("api: release lease %s: %v", ip, err)
+		logSafeError("release lease", err)
 	}
 }
 
@@ -89,7 +88,7 @@ func (s *Server) teardownDataPlane(ctx context.Context, gatewayID, ip, publicKey
 	if s.manager != nil {
 		// Removing a peer that is already gone is not a failure.
 		if err := s.manager.RemovePeer(ctx, publicKey); err != nil {
-			log.Printf("api: remove embedded peer: %v", err)
+			logSafeError("remove embedded peer", err)
 		}
 	}
 	if s.firewall != nil {
@@ -118,7 +117,7 @@ func (s *Server) teardownPeers(ctx context.Context, sessionID string, peers []st
 	defer cancel()
 	var firstErr error
 	note := func(err error) {
-		log.Printf("api: peer teardown: %v", err)
+		logSafeError("peer teardown", err)
 		if firstErr == nil {
 			firstErr = err
 		}
@@ -147,7 +146,7 @@ func (s *Server) teardownPeers(ctx context.Context, sessionID string, peers []st
 func (s *Server) cleanupSessionPeer(ctx context.Context, sessionID string) error {
 	peers, err := s.store.PeersBySessionID(ctx, sessionID)
 	if err != nil {
-		log.Printf("api: list session peers: %v", err)
+		logSafeError("list session peers", err)
 		return err
 	}
 	return s.teardownPeers(ctx, sessionID, peers)
@@ -165,6 +164,6 @@ func (s *Server) repairStaleLease(ctx context.Context, ipam peer.IPAM, ip net.IP
 		return
 	}
 	if err := ipam.Reassign(ctx, ip, ours, owner, s.cfg.Policy.SessionTTL); err != nil {
-		log.Printf("api: repair lease %s: %v", ip, err)
+		logSafeError("repair lease", err)
 	}
 }

@@ -28,6 +28,15 @@ orders of gateway deletion versus peer insertion, asserting either the insert fa
 or deletion returns `gateway_has_peers` while retaining the peer's `gateway_id`. Run it with the
 dedicated database configuration described below; the full E2E scripts are not needed for this race.
 
+User disable/revoke atomicity is covered by focused API/auth tests and a gated real-PostgreSQL
+auth test, not by a separate E2E script: the transaction locks the user before selecting active
+sessions, sets disabled and revokes those sessions together, while session creation takes the same
+lock. The PostgreSQL regression races session creation against disable and asserts no unrevoked
+session remains when disabled. A teardown failure after commit is covered by API cleanup-warning
+tests; the peer row/lease is preserved by the shared cleanup ordering and the existing PostgreSQL
+reaper retry test. Re-enable does not restore revoked tokens. See the coverage matrix below and
+`AGENTS.md` invariant 12. These checks do not replace `main.sh`, `ha.sh`, or data-plane E2E.
+
 ## Admin API in E2E
 
 There is no shared admin token. Every script obtains an admin JWT through the helper
@@ -164,6 +173,8 @@ reports a skip notice when it is still missing, never a pass); otherwise it is a
 | Admin UI source contract: rules use the group name as subject, creating a group refreshes the list, legacy `source=idp` groups stay read-only, no Vietnamese left in code | `main.sh` |
 | Admin: a disabled user cannot get an admin JWT; an old admin JWT is blocked immediately; legacy `source=idp` groups stay read-only; no `source=idp` group can be created | `hardening_test.go` |
 | Admin: disabling a user revokes sessions + removes peers, blocks `POST /sessions` with 403 | `main.sh`, `hardening_test.go` |
+| Disable transaction: concurrent session creation is serialized with disabling; active sessions are revoked atomically, re-enable does not revive old access tokens; transaction failure does not report success | real PostgreSQL `internal/auth/pg_test.go:48` (`TestDisableRevokesSessionsAndSerializesConcurrentCreation`), unit `internal/auth/auth_test.go:766` (`TestDisableThenReenableDoesNotReviveOldAccessToken`), API `internal/api/adminauth_test.go:319` (`TestDisableTransactionFailureIsNotNotFound`) |
+| Disabled user login/session creation returns 403 `user_disabled`; disabled admin JWT returns 403 `user_disabled`; missing/invalid admin JWT remains 401 | `internal/auth/auth_test.go:735` (`TestDisabledUserGetsNoSession`), `internal/api/hardening_test.go:1068` (`TestAdminLoginRejectsDisabledUser`), `:1081` (`TestAdminJWTFromDisabledUserIsRejected`), `:1153` (`TestCreateSessionRejectsDisabledUser`); missing/invalid credentials 401: `internal/api/adminauth_test.go:206` (`TestAdminEndpointsRejectForgedAndExpiredJWT`) |
 | Admin revoke cleans up the peer immediately (embedded lease + gateway queue) | `main.sh`, `hardening_test.go` |
 | Gateway register/bootstrap recovery, region preference, round-robin, ack | `gateway.sh` |
 | Gateway declares `destinations` (CIDR validated at register, stored in DB + shown via the admin API); invalid CIDR rejected | `gateway.sh` |
@@ -209,6 +220,7 @@ reports a skip notice when it is still missing, never a pass); otherwise it is a
 | Peer/lease lifecycle: two parallel `POST /sessions` with the same token+key → one 200 + one 409, one row, one lease; another session using an existing key → `409 public_key_in_use` without touching the old peer; `redis DEL` of a live peer's lease → the next connect does not 500, gets a different IP, the lease is repaired for the row owner | `main.sh` (section "peer lifecycle") + unit `internal/api/lifecycle_test.go` |
 | Cleanup order: tear down data plane → delete row → release lease by owner; a teardown failure keeps row+lease; a second release does nothing; `firewall_remove` carries the owner key | unit `internal/api/lifecycle_test.go`, `internal/peer/ipam_owner_test.go` |
 | Reaper with two replicas: each peer cleaned up/released exactly once; a failed cleanup keeps the row; `(public_key, gateway)` unique, `DeletePeers` by session | PG test `internal/store/reaper_pg_test.go` (needs `BASTIO_TEST_PG_URL`, see below) + `ha.sh` (two replicas, lease released) |
+| Disable cleanup failure: committed revocation is reported with a warning; peer cleanup is retryable and teardown failure retains peer row/lease for the regular reaper retry (no rollback/reopening access) | API `internal/api/adminauth_test.go:305` (`TestDisableUserWarnsOnCleanupFailure`) + PG `internal/store/reaper_pg_test.go` (`TestReaperKeepsRowWhenCleanupFails`) |
 | Maintenance: the lease of a live peer is recreated automatically (Redis lost), time windows opening/closing are applied periodically, push only when the digest changes | `ha.sh`, unit `internal/api/maintenance_test.go` (`TestPeriodicReconcileAppliesTimeWindow`, `TestReconcileEnqueuesOnlyChangedGatewayPeers`) |
 | Changing members/renaming/deleting a group, disabling/enabling a user, and login re-apply the firewall; renaming/deleting a group referenced by a rule → `409 group_in_use`; the (user) `policy_version` changes when membership changes | `gateway.sh` (a peer via a gateway gets an empty `firewall_apply` when removed from the group) + unit `maintenance_test.go` (`TestGroupMutationsReconcile`, `TestStreamVersionChangesOnMembership`) |
 | Gateway queue: dead letter (`nack`) after 5 attempts, later commands are still delivered, the nacked command leaves `/gateway/commands`; a later command for the same target is held back when an earlier one fails | `gateway.sh` + unit `cmd/bastiogw/main_test.go` (`TestPoisonCommandsDoNotWedgeQueue`, `TestNackAttemptsReportsRealTally`; real attempts = 5 and validated 1..1000 in `gateway.sh`, `TestNackRecordsReportedAttempts`, `TestPlanBatchHoldsLaterCommandsForFailedTarget`) + PG test `gateway_pg_test.go` |

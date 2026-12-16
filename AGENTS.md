@@ -283,7 +283,22 @@ Each item has a regression assertion in `e2e/` (except where a unit test is note
     by name; the UI uses `g.name`). (`e2e/main.sh`, `internal/api/hardening_test.go`,
     `internal/store/policy_store_test.go`, `internal/auth/pg_test.go`, `internal/config/config_test.go`)
 
-12. **Multi-gateway by destination and selection** (`docs/gateways.md`, `e2e/gateway.sh`): a gateway
+12. **Disable/revoke is atomic**: `PUT /admin/users/{id}` with `status=disabled`
+    locks the PostgreSQL user row and atomically marks the account disabled and revokes
+    all active sessions. Auth session creation takes the same user-row lock: it either
+    commits first and is included in the disable transaction, or observes disabled and
+    fails. Never split status change from session enumeration/revocation or rely on a
+    handler pre-read to decide whether revocation is needed. Only sessions newly revoked
+    by that transaction are sent to peer cleanup after commit; failures warn and retain
+    peer rows/leases for the normal reaper retry. Old access and refresh tokens remain
+    unusable after re-enable because their sessions were revoked. Disabled user auth/session
+    creation returns `403 user_disabled`; a disabled account's admin JWT returns
+    `403 user_disabled`; a missing or invalid admin JWT remains `401`.
+    (`internal/auth/pg_test.go` `TestDisableRevokesSessionsAndSerializesConcurrentCreation`,
+    `internal/auth/auth_test.go` `TestDisableThenReenableDoesNotReviveOldAccessToken`,
+    `internal/api/adminauth_test.go`, `internal/api/hardening_test.go`)
+
+13. **Multi-gateway by destination and selection** (`docs/gateways.md`, `e2e/gateway.sh`): a gateway
     declares destination CIDRs (`BASTIO_GW_DESTINATIONS`, comma-separated) stored in
     `gateways.destinations TEXT[]`; `POST /gateway/register` must validate the CIDRs
     (wrong → `400`, no gateway created) and re-registering with an identity token must

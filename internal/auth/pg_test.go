@@ -2,8 +2,10 @@ package auth
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"net/url"
+	"sync"
 	"testing"
 	"time"
 
@@ -41,6 +43,75 @@ func pgTestPool(t *testing.T) *pgxpool.Pool {
 		t.Fatalf("migrate: %v", err)
 	}
 	return pool
+}
+
+func TestDisableRevokesSessionsAndSerializesConcurrentCreation(t *testing.T) {
+	pool := pgTestPool(t)
+	ctx := context.Background()
+	ps := &pgStore{db: pool}
+	uid, err := ps.UpsertUser(ctx, "disable-race", "disable@example.com", "Disable")
+	if err != nil {
+		t.Fatal(err)
+	}
+	const count = 4
+	for i := 0; i < count; i++ {
+		if _, err := ps.CreateSessionIfActive(ctx, uid, time.Now().Add(time.Hour), fmt.Sprintf("hash-%d", i)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	adminStore := store.NewPolicyStore(pool)
+	sessions, err := adminStore.SetUserStatusAndRevokeSessions(ctx, uid, "disabled")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(sessions) != count {
+		t.Fatalf("returned sessions=%d, want %d", len(sessions), count)
+	}
+	var active int
+	if err := pool.QueryRow(ctx, `SELECT count(*) FROM sessions WHERE user_id=$1::uuid AND revoked_at IS NULL`, uid).Scan(&active); err != nil || active != 0 {
+		t.Fatalf("active sessions=%d err=%v", active, err)
+	}
+	if _, err := ps.CreateSessionIfActive(ctx, uid, time.Now().Add(time.Hour), "late"); !errors.Is(err, ErrUserDisabled) {
+		t.Fatalf("new session after disable=%v", err)
+	}
+	if _, err := adminStore.SetUserStatusAndRevokeSessions(ctx, uid, "active"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := ps.CreateSessionIfActive(ctx, uid, time.Now().Add(time.Hour), "new-after-enable"); err != nil {
+		t.Fatalf("session after re-enable: %v", err)
+	}
+	var wg sync.WaitGroup
+	start := make(chan struct{})
+	var successes int
+	var mu sync.Mutex
+	for i := 0; i < 12; i++ {
+		wg.Add(1)
+		go func(i int) {
+			defer wg.Done()
+			<-start
+			_, e := ps.CreateSessionIfActive(ctx, uid, time.Now().Add(time.Hour), fmt.Sprintf("race-%d", i))
+			if e == nil {
+				mu.Lock()
+				successes++
+				mu.Unlock()
+			} else if !errors.Is(e, ErrUserDisabled) {
+				t.Errorf("concurrent create: %v", e)
+			}
+		}(i)
+	}
+	go func() {
+		<-start
+		_, e := adminStore.SetUserStatusAndRevokeSessions(ctx, uid, "disabled")
+		if e != nil {
+			t.Errorf("disable race: %v", e)
+		}
+	}()
+	close(start)
+	wg.Wait()
+	var stillActive int
+	if err := pool.QueryRow(ctx, `SELECT count(*) FROM sessions s JOIN users u ON u.id=s.user_id WHERE u.id=$1::uuid AND u.status='disabled' AND s.revoked_at IS NULL`, uid).Scan(&stillActive); err != nil || stillActive != 0 {
+		t.Fatalf("unrevoked sessions after disable race=%d err=%v creates=%d", stillActive, err, successes)
+	}
 }
 
 // A login must only refresh the profile. Local groups are assigned by an admin

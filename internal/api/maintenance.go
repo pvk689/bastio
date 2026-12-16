@@ -44,7 +44,7 @@ func (s *Server) reconcile(ctx context.Context, opts reconcileOpts) ([]enforcedP
 	defer cancel()
 	peers, err := s.evaluatePeers(ctx)
 	if err != nil {
-		log.Printf("policy reapply: %v", err)
+		logSafeError("policy reapply", err)
 		return nil, 1
 	}
 	failed := 0
@@ -71,22 +71,22 @@ func (s *Server) reconcile(ctx context.Context, opts reconcileOpts) ([]enforcedP
 		}
 		if err := s.gateways.Enqueue(ctx, ep.Peer.GatewayID, "firewall_apply",
 			firewallPayload(ep.Peer.IP, ep.Peer.PublicKey, ep.Client)); err != nil {
-			log.Printf("policy reapply: enqueue failed: %v", err)
+			logSafeError("policy reapply enqueue", err)
 			failed++
 			continue
 		}
 		if err := s.store.SetPeerFirewallDigest(ctx, peerIPText(ep.Peer.IP), digest); err != nil {
-			log.Printf("policy reapply: record digest: %v", err)
+			logSafeError("policy reapply record digest", err)
 		}
 	}
 	if s.firewall != nil && embeddedDirty {
 		if err := s.firewall.Sync(ctx, embedded); err != nil {
-			log.Printf("policy reapply: embedded firewall sync failed: %v", err)
+			logSafeError("policy reapply embedded firewall sync", err)
 			failed++
 		} else {
 			for _, d := range embeddedDigests {
 				if err := s.store.SetPeerFirewallDigest(ctx, peerIPText(d.ip), d.digest); err != nil {
-					log.Printf("policy reapply: record digest: %v", err)
+					logSafeError("policy reapply record digest", err)
 				}
 			}
 		}
@@ -119,7 +119,7 @@ func (s *Server) ensureLeases(ctx context.Context, peers []enforcedPeer) {
 		}
 		ok, err := ipam.Ensure(ctx, ip, ep.Peer.SessionID, ttl)
 		if err != nil {
-			log.Printf("maintenance: ensure lease %s: %v", ip, err)
+			logSafeError("maintenance ensure lease", err)
 			continue
 		}
 		if !ok {

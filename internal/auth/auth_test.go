@@ -300,13 +300,16 @@ func (f *fakeStore) UpsertUser(_ context.Context, sub, email, name string) (stri
 	return id, nil
 }
 
-func (f *fakeStore) CreateSession(ctx context.Context, userID string, expiresAt time.Time) (string, error) {
+func (f *fakeStore) CreateSessionIfActive(_ context.Context, userID string, expiresAt time.Time, hash string) (string, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
+	u := f.usersByID[userID]
+	if u == nil || u.disabled {
+		return "", ErrUserDisabled
+	}
 	f.nextSession++
 	id := fmt.Sprintf("session-%d", f.nextSession)
-	f.sessions[id] = &memSession{id: id, userID: userID, expiresAt: expiresAt,
-		tokenHash: tokenHashFromContext(ctx)}
+	f.sessions[id] = &memSession{id: id, userID: userID, expiresAt: expiresAt, tokenHash: hash}
 	return id, nil
 }
 
@@ -757,6 +760,23 @@ func TestDisabledUserGetsNoSession(t *testing.T) {
 	}
 	if _, _, err := svc.ConsumeLoginCode(ctx, result.Code); !errors.Is(err, ErrUserDisabled) {
 		t.Fatalf("admin code for a disabled user = %v, want ErrUserDisabled", err)
+	}
+}
+
+func TestDisableThenReenableDoesNotReviveOldAccessToken(t *testing.T) {
+	ctx := context.Background()
+	svc, st, idp, _ := newTestService(t)
+	tokens := login(t, svc, idp)
+	st.setDisabled(tokens.User.UserID, true)
+	if _, err := svc.Validate(ctx, tokens.AccessToken); !errors.Is(err, ErrUserDisabled) {
+		t.Fatalf("Validate while disabled = %v", err)
+	}
+	if err := st.RevokeAllSessions(ctx, tokens.User.UserID); err != nil {
+		t.Fatal(err)
+	}
+	st.setDisabled(tokens.User.UserID, false)
+	if _, err := svc.Validate(ctx, tokens.AccessToken); !errors.Is(err, ErrInvalidToken) {
+		t.Fatalf("old token after re-enable = %v", err)
 	}
 }
 

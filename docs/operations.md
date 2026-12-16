@@ -263,11 +263,14 @@ Admin rights cannot be granted through a group at all; they come only from
 `admin.emails`. When creating a rule, the group subject is the group **name**
 (e.g. `engineering`), not a UUID. The UI uses the name and the engine matches by name.
 
-`users disable` sets `users.status=disabled`, revokes all of the user's active
-sessions, releases IP leases/removes peers immediately, and blocks subsequent `POST /sessions` with
-`403 user_disabled` (an old access token can still read the policy but cannot open a
-tunnel). An admin JWT issued earlier is also rejected immediately (`403 user_disabled`)
-even if it has not expired, and a disabled user cannot exchange an access token for an admin JWT.
+`users disable` atomically sets `users.status=disabled` and revokes all of the user's
+sessions in PostgreSQL while holding the same user-row lock used by session creation.
+Thus a concurrent login either commits before disable and is included in revocation, or
+fails closed. Peer/lease cleanup follows after commit; failures are reported as warnings
+and retried without reopening access. Disabled users cannot validate or refresh old access
+tokens (`403 user_disabled`); re-enabling does not revive those revoked sessions. An
+admin JWT issued earlier is also rejected immediately, and a disabled user cannot exchange
+a login code for an admin JWT.
 `users enable` only changes the status; the user must sign in again to get a new session. Every admin mutation writes `audit_events` with the actions
 `rule.create|update|delete`, `group.create|update|delete|members.set`,
 `user.status`, `session.revoke`, `gateway.delete`; session lifecycle events are
