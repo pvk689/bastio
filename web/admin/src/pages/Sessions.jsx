@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { Activity, Power, RefreshCw } from 'lucide-react'
-import { api, normalizeSessionPage } from '../api'
+import { api, normalizeGateway, normalizeSessionPage } from '../api'
 import {
   Button, ConfirmDialog, KeyValue, LoadingBlock, PageHeader, SearchInput, useLast, useToast,
 } from '../components'
@@ -190,11 +190,13 @@ export default function Sessions() {
   const [hasMore, setHasMore] = useState(false)
   const [counts, setCounts] = useState({ total: 0, filtered: 0, counts: {}, filteredCounts: {} })
   const [gatewayChoices, setGatewayChoices] = useState([{ value: 'all', label: 'All gateways' }, { value: 'embedded', label: 'Embedded gateway' }])
+  const [gatewayListError, setGatewayListError] = useState(null)
   const [stale, setStale] = useState(false)
   const sequence = useRef(0)
   const sessionsCount = useRef(0)
   const current = useRef({ query, stateFilter, gatewayFilter })
   const didMount = useRef(false)
+  const gatewayRequest = useRef(0)
   sessionsCount.current = sessions.length
   current.current = { query, stateFilter, gatewayFilter }
 
@@ -204,7 +206,6 @@ export default function Sessions() {
       setSessions([])
       setCursor(null)
       setHasMore(false)
-      setGatewayChoices([{ value: 'all', label: 'All gateways' }, { value: 'embedded', label: 'Embedded gateway' }])
     }
     setLoading(true)
     if (reset || !append) setRefreshing(true)
@@ -226,11 +227,6 @@ export default function Sessions() {
       setHasMore(data.hasMore)
       setCounts({ total: data.total, filtered: data.filtered, counts: data.counts, filteredCounts: data.filteredCounts })
       setStale(false)
-      if (!filters.query.trim() && filters.stateFilter === 'all' && filters.gatewayFilter === 'all') {
-        const gateways = new Map()
-        (append ? sessions : []).concat(data.items).flatMap((session) => session.peers).forEach((peer) => gateways.set(peer.gatewayID || 'embedded', peer.gatewayName || (peer.gatewayID ? shortID(peer.gatewayID, 8) : 'embedded')))
-        setGatewayChoices([{ value: 'all', label: 'All gateways' }, { value: 'embedded', label: 'Embedded gateway' }, ...[...gateways].filter(([value]) => value !== 'embedded').map(([value, label]) => ({ value, label }))])
-      }
     } catch (err) {
       if (id === sequence.current) { setError(err); setStale(sessionsCount.current > 0) }
     } finally {
@@ -238,15 +234,32 @@ export default function Sessions() {
     }
   }, [cursor])
 
+  const loadGatewayChoices = useCallback(async () => {
+    const id = ++gatewayRequest.current
+    try {
+      const data = await api.get('/admin/gateways')
+      if (id !== gatewayRequest.current) return
+      const gateways = (Array.isArray(data) ? data : []).map(normalizeGateway)
+        .filter((gateway) => gateway.id)
+        .map((gateway) => ({ value: gateway.id, label: gateway.name || shortID(gateway.id, 8) }))
+      setGatewayChoices([{ value: 'all', label: 'All gateways' }, { value: 'embedded', label: 'Embedded gateway' }, ...gateways])
+      setGatewayListError(null)
+    } catch (err) {
+      if (id === gatewayRequest.current) setGatewayListError(err)
+    }
+  }, [])
+
+  useEffect(() => { void loadGatewayChoices() }, [loadGatewayChoices])
+
   useEffect(() => {
     if (!didMount.current) { didMount.current = true; void load({ reset: true }); return }
     const timer = window.setTimeout(() => { setCursor(null); setHasMore(false); void load({ reset: true }) }, 0)
     return () => window.clearTimeout(timer)
   }, [query, stateFilter, gatewayFilter])
-  useEffect(() => { if (gatewayFilter !== 'all' && !gatewayChoices.some((choice) => choice.value === gatewayFilter)) setGatewayFilter('all') }, [gatewayChoices, gatewayFilter])
-  useEffect(() => () => { sequence.current++ }, [])
+  useEffect(() => () => { sequence.current++; gatewayRequest.current++ }, [])
 
   const resetFilters = () => { setQuery(''); setStateFilter('all'); setGatewayFilter('all') }
+  const refresh = () => { void load({ reset: true, preserve: true }); void loadGatewayChoices() }
 
   const rows = useMemo(() => {
     const now = Date.now()
@@ -494,7 +507,7 @@ export default function Sessions() {
         title="Sessions"
         description="Search and filter all Bastio sessions on the server. Results load newest first; each session includes every peer profile and gateway."
         actions={(
-          <Button icon={<RefreshCw size={16} strokeWidth={1.75} />} onClick={() => load({ reset: true, preserve: true })} disabled={refreshing} aria-busy={refreshing}>
+          <Button icon={<RefreshCw size={16} strokeWidth={1.75} />} onClick={refresh} disabled={refreshing} aria-busy={refreshing}>
             {refreshing ? 'Refreshing…' : 'Refresh'}
           </Button>
         )}
@@ -505,6 +518,7 @@ export default function Sessions() {
           {errorMessage(error)}
         </Alert>
       )}
+      {gatewayListError && <Alert tone="warning" title="Gateway options unavailable">{errorMessage(gatewayListError)} Sessions are still available; gateway filtering may be incomplete.</Alert>}
 
       <div className="metric-grid">
         <MetricCard label="Matching" value={counts.filtered} context={`${counts.total} total sessions · server-side filters`} />
