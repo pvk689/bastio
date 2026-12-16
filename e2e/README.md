@@ -161,6 +161,7 @@ reports a skip notice when it is still missing, never a pass); otherwise it is a
 | `bastio status --json` | `main.sh` |
 | Admin UI at `/ui/` returns HTML; `/admin/users` without a Bearer returns 401; a user outside `BASTIO_ADMIN_EMAILS` is denied an admin JWT (403) | `main.sh` |
 | Dashboard is JWT-protected; aggregate response separates active sessions from peer rows and reports fresh, stale, admin-offline gateways and failed commands | `internal/api/dashboard_test.go`, `internal/store/dashboard_test.go`; `node web/admin/scripts/smoke-dashboard.mjs` |
+| Sessions paging: >500 rows, stable timestamp/ID ties, no duplicates/misses, historical IPv4/derived-IPv6 and gateway search, server filters/counts before limit, embedded/remote filters, all peer profiles retained, invalid inputs rejected, legacy array retained | `internal/store/admin_reads_pg_test.go` (`TestSessionsPagePGKeysetFiltersAndProfiles`), `internal/api/dashboard_test.go` |
 | Rate limit on `/auth/google/start` returns 429 on flood | `main.sh` |
 | Malformed rules rejected, `enabled:false` kept | `main.sh` |
 | A `device_posture` rule is rejected with `400 invalid_rule`; client posture headers change nothing | `main.sh`, `hardening_test.go` |

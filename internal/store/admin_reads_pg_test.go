@@ -2,6 +2,8 @@ package store
 
 import (
 	"context"
+	"fmt"
+	"strings"
 	"testing"
 	"time"
 )
@@ -177,6 +179,164 @@ func TestDashboardCountsPGIncludesExpiredDisabledAndPeerRows(t *testing.T) {
 	want := DashboardCounts{UsersTotal: 2, UsersActive: 1, UsersDisabled: 1, SessionsActive: 1, PeersActive: 2, RulesEnabled: 1}
 	if got != want {
 		t.Fatalf("DashboardCounts = %+v, want %+v", got, want)
+	}
+}
+
+func TestSessionsPagePGKeysetFiltersAndProfiles(t *testing.T) {
+	pool := pgTestPool(t)
+	ctx := context.Background()
+	ps := NewPolicyStore(pool)
+	var userID, searchUserID, gwA, gwB string
+	if err := pool.QueryRow(ctx, `INSERT INTO users(email) VALUES ('history@example.com') RETURNING id::text`).Scan(&userID); err != nil {
+		t.Fatal(err)
+	}
+	for _, item := range []struct {
+		name, key string
+		out       *string
+	}{{"page-gw-a", "pg-a", &gwA}, {"page-gw-b", "pg-b", &gwB}} {
+		if err := pool.QueryRow(ctx, `INSERT INTO gateways(name,region,endpoint,public_key,subnet,interface,token_hash) VALUES ($1,'test','localhost:51820',$2,'10.43.0.0/24','wg0',$2) RETURNING id::text`, item.name, item.key).Scan(item.out); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, err := pool.Exec(ctx, `UPDATE gateways SET name='old-gateway-search' WHERE id=$1::uuid`, gwA); err != nil {
+		t.Fatal(err)
+	}
+	const count = 530
+	if err := pool.QueryRow(ctx, `INSERT INTO users(email) VALUES ('old-search-target@example.com') RETURNING id::text`).Scan(&searchUserID); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := pool.Exec(ctx, `INSERT INTO "groups"(name,source) VALUES ('history-search-group','local')`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := pool.Exec(ctx, `INSERT INTO user_groups(user_id,group_id) SELECT $1::uuid,id FROM "groups" WHERE name='history-search-group'`, searchUserID); err != nil {
+		t.Fatal(err)
+	}
+	for i := 0; i < count; i++ {
+		var sid string
+		issued := time.Date(2026, 12, 1, 0, 0, 0, 0, time.UTC).Add(time.Duration(i/2) * time.Second)
+		uID := userID
+		if i == count-1 {
+			uID = searchUserID
+		}
+		if err := pool.QueryRow(ctx, `INSERT INTO sessions(user_id,token_hash,expires_at,issued_at) VALUES($1::uuid,$2,now()+interval '1 hour',$3) RETURNING id::text`, uID, fmt.Sprintf("page-token-%d", i), issued).Scan(&sid); err != nil {
+			t.Fatal(err)
+		}
+		if i == count-1 {
+			if _, err := pool.Exec(ctx, `UPDATE sessions SET revoked_at=now() WHERE id=$1::uuid`, sid); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if i == 0 {
+			for j, gid := range []string{gwA, gwB} {
+				ip := fmt.Sprintf("10.42.0.%d", j+2)
+				key := fmt.Sprintf("multi-key-%d", j)
+				if _, err := pool.Exec(ctx, `INSERT INTO peers(public_key,assigned_ip,session_id,gateway_id) VALUES($1,$2::inet,$3::uuid,$4::uuid)`, key, ip, sid, gid); err != nil {
+					t.Fatal(err)
+				}
+			}
+		}
+	}
+	seen := map[string]bool{}
+	var before time.Time
+	beforeID := ""
+	pages := 0
+	for {
+		page, err := ps.SessionsPage(ctx, SessionPageFilter{Limit: 100, BeforeIssuedAt: before, BeforeID: beforeID})
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, row := range page.Items {
+			if seen[row.ID] {
+				t.Fatalf("duplicate session %s", row.ID)
+			}
+			seen[row.ID] = true
+		}
+		pages++
+		if !page.HasMore {
+			break
+		}
+		before, beforeID = page.NextIssuedAt, page.NextID
+	}
+	if len(seen) != count || pages < 6 {
+		t.Fatalf("seen=%d pages=%d", len(seen), pages)
+	}
+	filteredCounts, err := ps.SessionsPage(ctx, SessionPageFilter{Limit: 10, State: "active"})
+	if err != nil || filteredCounts.Filtered != count-1 || filteredCounts.FilteredActive != count-1 || filteredCounts.FilteredRevoked != 0 {
+		t.Fatalf("active-state filter=%d err=%v", filteredCounts.Filtered, err)
+	}
+	revokedCounts, err := ps.SessionsPage(ctx, SessionPageFilter{Limit: 10, State: "revoked"})
+	if err != nil || revokedCounts.Filtered != 1 || revokedCounts.FilteredRevoked != 1 {
+		t.Fatalf("revoked-state counts=%+v err=%v", revokedCounts, err)
+	}
+	embedded, err := ps.SessionsPage(ctx, SessionPageFilter{Limit: 10, Embedded: true})
+	if err != nil || embedded.Filtered != 0 {
+		t.Fatalf("embedded filter=%d err=%v", embedded.Filtered, err)
+	}
+	if _, err := ps.SessionsPage(ctx, SessionPageFilter{Limit: 10, State: "invalid"}); err == nil || !strings.Contains(err.Error(), "invalid") {
+		t.Fatalf("invalid state err=%v", err)
+	}
+	if _, err := ps.SessionsPage(ctx, SessionPageFilter{Limit: 10, GatewayID: "invalid"}); err == nil || !strings.Contains(err.Error(), "invalid") {
+		t.Fatalf("invalid gateway err=%v", err)
+	}
+	search, err := ps.SessionsPage(ctx, SessionPageFilter{Limit: 10, Search: "old-search-target"})
+	if err != nil || search.Filtered != 1 || len(search.Items) != 1 || !search.Items[0].Revoked || search.FilteredRevoked != 1 {
+		t.Fatalf("search filtered=%d err=%v", search.Filtered, err)
+	}
+	if _, err := ps.SessionsPage(ctx, SessionPageFilter{Limit: 10, Search: strings.Repeat("x", 201)}); err == nil {
+		t.Fatal("accepted overlong search")
+	}
+	if _, err := ps.SessionsPage(ctx, SessionPageFilter{Limit: 10, Search: string([]byte{0xff})}); err == nil {
+		t.Fatal("accepted invalid UTF-8 search")
+	}
+	groupSearch, err := ps.SessionsPage(ctx, SessionPageFilter{Limit: 10, Search: "history-search-group"})
+	if err != nil || groupSearch.Filtered != 1 {
+		t.Fatalf("group search filtered=%d err=%v", groupSearch.Filtered, err)
+	}
+	oldGatewaySearch, err := ps.SessionsPage(ctx, SessionPageFilter{Limit: 10, Search: "old-gateway-search", BeforeIssuedAt: time.Date(2026, 12, 1, 0, 4, 0, 0, time.UTC), BeforeID: "ffffffff-ffff-ffff-ffff-ffffffffffff"})
+	if err != nil || oldGatewaySearch.Filtered != 1 || len(oldGatewaySearch.Items) != 1 || len(oldGatewaySearch.Items[0].Peers) != 2 {
+		t.Fatalf("old multi-gateway search page=%+v err=%v", oldGatewaySearch, err)
+	}
+	for _, query := range []string{"old-gateway-search", "multi-key-0", "10.42.0.2", "fd00:7670:6e00::a2a:2", "fd00:7670:6e00:0:0:0:a2a:2", "fd00:7670:6e00::a2a:3"} {
+		result, err := ps.SessionsPage(ctx, SessionPageFilter{Limit: 10, Search: query})
+		if err != nil || result.Filtered != 1 {
+			t.Errorf("search %q filtered=%d err=%v", query, result.Filtered, err)
+		}
+		if strings.HasPrefix(query, "fd00:") && (len(result.Items) != 1 || result.Items[0].IssuedAt.After(time.Date(2026, 12, 1, 0, 5, 0, 0, time.UTC))) {
+			t.Errorf("historical IPv6 search %q returned unexpected page", query)
+		}
+	}
+	oldIPv6Page, err := ps.SessionsPage(ctx, SessionPageFilter{Limit: 10, Search: "fd00:7670:6e00::a2a:2", BeforeIssuedAt: time.Date(2026, 12, 1, 0, 4, 0, 0, time.UTC), BeforeID: "ffffffff-ffff-ffff-ffff-ffffffffffff"})
+	if err != nil || oldIPv6Page.Filtered != 1 || len(oldIPv6Page.Items) != 1 || oldIPv6Page.Items[0].IssuedAt.After(time.Date(2026, 12, 1, 0, 2, 0, 0, time.UTC)) {
+		t.Fatalf("historical IPv6 keyset search page=%+v err=%v", oldIPv6Page, err)
+	}
+	wrongPrefix, err := ps.SessionsPage(ctx, SessionPageFilter{Limit: 10, Search: "fd00:7670:6e01::a2a:2"})
+	if err != nil || wrongPrefix.Filtered != 0 {
+		t.Fatalf("wrong IPv6 prefix matched %d sessions, err=%v", wrongPrefix.Filtered, err)
+	}
+	wrongPrefixCompressed, err := ps.SessionsPage(ctx, SessionPageFilter{Limit: 10, Search: "fd00:7670:6e01:0:0:0:a2a:2"})
+	if err != nil || wrongPrefixCompressed.Filtered != 0 {
+		t.Fatalf("expanded wrong IPv6 prefix matched %d, err=%v", wrongPrefixCompressed.Filtered, err)
+	}
+	wrongAddress, err := ps.SessionsPage(ctx, SessionPageFilter{Limit: 10, Search: "fd00:7670:6e00::a2a:3"})
+	if err != nil || wrongAddress.Filtered != 1 {
+		t.Fatalf("other valid derived IPv6 expected one matching peer/session, got %d err=%v", wrongAddress.Filtered, err)
+	}
+	matchingActive, err := ps.SessionsPage(ctx, SessionPageFilter{Limit: 10, Search: "old-search-target", State: "active"})
+	if err != nil || matchingActive.Filtered != 0 || matchingActive.FilteredRevoked != 0 {
+		t.Fatalf("search+state filtered=%d err=%v", matchingActive.Filtered, err)
+	}
+	filtered, err := ps.SessionsPage(ctx, SessionPageFilter{Limit: 10, GatewayID: gwA})
+	if err != nil || filtered.Filtered != 1 || len(filtered.Items) != 1 || len(filtered.Items[0].Peers) != 2 {
+		t.Fatalf("gateway filtered=%d items=%d err=%v", filtered.Filtered, len(filtered.Items), err)
+	}
+	embedded, err = ps.SessionsPage(ctx, SessionPageFilter{Limit: 10, GatewayID: gwA, Embedded: true})
+	if err != nil || embedded.Filtered != 0 {
+		t.Fatalf("intersecting gateway filters filtered=%d err=%v", embedded.Filtered, err)
+	}
+	for _, tc := range []SessionPageFilter{{Limit: 10, BeforeIssuedAt: time.Date(2026, 12, 1, 0, 0, 0, 0, time.UTC)}, {Limit: 10, BeforeID: "11111111-1111-1111-1111-111111111111"}} {
+		if _, err := ps.SessionsPage(ctx, tc); err == nil {
+			t.Errorf("accepted partial cursor %+v", tc)
+		}
 	}
 }
 

@@ -1,6 +1,6 @@
-import { useCallback, useEffect, useMemo, useState } from 'react'
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { Activity, Power, RefreshCw } from 'lucide-react'
-import { api, normalizeSession } from '../api'
+import { api, normalizeSessionPage } from '../api'
 import {
   Button, ConfirmDialog, KeyValue, LoadingBlock, PageHeader, SearchInput, useLast, useToast,
 } from '../components'
@@ -14,7 +14,7 @@ import { Select } from '../components/arc/select/select'
 import { SortableDataTable } from '../components/arc/sortable-data-table/sortable-data-table'
 import { errorMessage, formatCompactTime, formatFullTime, formatIP, formatRelative, shortID } from '../utils'
 
-const LIMITS = [50, 100, 200, 500]
+const LIMIT = 50
 const STATE_OPTIONS = [
   { value: 'all', label: 'All states' },
   { value: 'active', label: 'Active' },
@@ -28,6 +28,12 @@ function sessionState(session, now = Date.now()) {
   const expires = session.expiresAt ? new Date(session.expiresAt).getTime() : Number.NaN
   if (!Number.isNaN(expires) && expires <= now) return 'expired'
   return 'active'
+}
+
+function pendingMatchesFilters(session, filters) {
+  if (filters.stateFilter !== 'all' && sessionState(session) !== filters.stateFilter) return false
+  if (filters.gatewayFilter === 'all') return true
+  return sessionPeers(session).some((peer) => (peer.gatewayID || 'embedded') === filters.gatewayFilter)
 }
 
 function gatewayLabel(peer) {
@@ -171,8 +177,8 @@ function SessionDetail({ session, onRevoke }) {
 export default function Sessions() {
   const notify = useToast()
   const [sessions, setSessions] = useState([])
-  const [limit, setLimit] = useState(50)
   const [loading, setLoading] = useState(true)
+  const [refreshing, setRefreshing] = useState(false)
   const [error, setError] = useState(null)
   const [query, setQuery] = useState('')
   const [stateFilter, setStateFilter] = useState('all')
@@ -180,21 +186,67 @@ export default function Sessions() {
   const [pending, setPending] = useState(null)
   const [busy, setBusy] = useState(false)
   const [detailID, setDetailID] = useState('')
+  const [cursor, setCursor] = useState(null)
+  const [hasMore, setHasMore] = useState(false)
+  const [counts, setCounts] = useState({ total: 0, filtered: 0, counts: {}, filteredCounts: {} })
+  const [gatewayChoices, setGatewayChoices] = useState([{ value: 'all', label: 'All gateways' }, { value: 'embedded', label: 'Embedded gateway' }])
+  const [stale, setStale] = useState(false)
+  const sequence = useRef(0)
+  const sessionsCount = useRef(0)
+  const current = useRef({ query, stateFilter, gatewayFilter })
+  const didMount = useRef(false)
+  sessionsCount.current = sessions.length
+  current.current = { query, stateFilter, gatewayFilter }
 
-  const load = useCallback(async () => {
-    setLoading(true)
-    setError(null)
-    try {
-      const data = await api.get(`/admin/sessions?limit=${limit}`)
-      setSessions((Array.isArray(data) ? data : []).map(normalizeSession))
-    } catch (err) {
-      setError(err)
-    } finally {
-      setLoading(false)
+  const load = useCallback(async ({ append = false, reset = false, preserve = false } = {}) => {
+    const id = ++sequence.current
+    if (reset && !preserve) {
+      setSessions([])
+      setCursor(null)
+      setHasMore(false)
+      setGatewayChoices([{ value: 'all', label: 'All gateways' }, { value: 'embedded', label: 'Embedded gateway' }])
     }
-  }, [limit])
+    setLoading(true)
+    if (reset || !append) setRefreshing(true)
+    setError(null)
+    const filters = current.current
+    const params = new URLSearchParams({ limit: String(LIMIT), q: filters.query.trim(), state: filters.stateFilter })
+    if (filters.gatewayFilter !== 'all') params.set('gateway_id', filters.gatewayFilter)
+    const next = reset ? null : append ? cursor : null
+    if (next) { params.set('before', next.issuedAt); params.set('before_id', next.id) }
+    try {
+      const data = normalizeSessionPage(await api.get(`/admin/sessions/page?${params}`))
+      if (id !== sequence.current) return
+      setSessions((old) => {
+        if (!append) return data.items
+        const seen = new Set(old.map((item) => item.id))
+        return [...old, ...data.items.filter((item) => !seen.has(item.id))]
+      })
+      setCursor(data.hasMore && data.items.length ? { issuedAt: data.nextBefore, id: data.nextBeforeID } : null)
+      setHasMore(data.hasMore)
+      setCounts({ total: data.total, filtered: data.filtered, counts: data.counts, filteredCounts: data.filteredCounts })
+      setStale(false)
+      if (!filters.query.trim() && filters.stateFilter === 'all' && filters.gatewayFilter === 'all') {
+        const gateways = new Map()
+        (append ? sessions : []).concat(data.items).flatMap((session) => session.peers).forEach((peer) => gateways.set(peer.gatewayID || 'embedded', peer.gatewayName || (peer.gatewayID ? shortID(peer.gatewayID, 8) : 'embedded')))
+        setGatewayChoices([{ value: 'all', label: 'All gateways' }, { value: 'embedded', label: 'Embedded gateway' }, ...[...gateways].filter(([value]) => value !== 'embedded').map(([value, label]) => ({ value, label }))])
+      }
+    } catch (err) {
+      if (id === sequence.current) { setError(err); setStale(sessionsCount.current > 0) }
+    } finally {
+      if (id === sequence.current) { setLoading(false); setRefreshing(false) }
+    }
+  }, [cursor])
 
-  useEffect(() => { load() }, [load])
+  useEffect(() => {
+    if (!didMount.current) { didMount.current = true; void load({ reset: true }); return }
+    const timer = window.setTimeout(() => { setCursor(null); setHasMore(false); void load({ reset: true }) }, 0)
+    return () => window.clearTimeout(timer)
+  }, [query, stateFilter, gatewayFilter])
+  useEffect(() => { if (gatewayFilter !== 'all' && !gatewayChoices.some((choice) => choice.value === gatewayFilter)) setGatewayFilter('all') }, [gatewayChoices, gatewayFilter])
+  useEffect(() => () => { sequence.current++ }, [])
+
+  const resetFilters = () => { setQuery(''); setStateFilter('all'); setGatewayFilter('all') }
 
   const rows = useMemo(() => {
     const now = Date.now()
@@ -205,7 +257,7 @@ export default function Sessions() {
         const name = gatewayLabel(peer)
         if (!gatewayMap.has(name)) gatewayMap.set(name, peer.gatewayStatus || '')
       }
-      const gateways = [...gatewayMap.entries()].map(([name, status]) => ({ name, status }))
+      const gateways = [...gatewayMap.entries()].map(([name, status]) => ({ name, status, id: peers.find((peer) => gatewayLabel(peer) === name)?.gatewayID || '' }))
       const primary = peers[0]
       const primaryIP = session.peerIP || primary?.assignedIP || ''
       const primaryIPv6 = primary?.assignedIPv6 || ''
@@ -243,33 +295,9 @@ export default function Sessions() {
     })
   }, [sessions])
 
-  const gatewayOptions = useMemo(() => {
-    const names = new Set()
-    for (const row of rows) {
-      for (const gateway of row.gateways) names.add(gateway.name)
-    }
-    return [
-      { value: 'all', label: 'All gateways' },
-      ...[...names]
-        .sort((a, b) => a.localeCompare(b))
-        .map((name) => ({ value: name, label: name === 'embedded' ? 'Embedded gateway' : name })),
-    ]
-  }, [rows])
+  const gatewayOptions = gatewayChoices
 
-  useEffect(() => {
-    if (gatewayFilter !== 'all' && !gatewayOptions.some((option) => option.value === gatewayFilter)) {
-      setGatewayFilter('all')
-    }
-  }, [gatewayFilter, gatewayOptions])
-
-  const filtered = useMemo(() => {
-    const q = query.trim().toLowerCase()
-    return rows.filter((row) => {
-      if (stateFilter !== 'all' && row.state !== stateFilter) return false
-      if (gatewayFilter !== 'all' && !row.gateways.some((gateway) => gateway.name === gatewayFilter)) return false
-      return !q || row.searchText.includes(q)
-    })
-  }, [gatewayFilter, query, rows, stateFilter])
+  const filtered = rows
 
   const revoke = async () => {
     if (!pending) return
@@ -278,11 +306,28 @@ export default function Sessions() {
       const res = await api.post('/admin/sessions/revoke', { session_id: pending.id })
       const status = res?.status || 'revoked'
       const revokedAt = new Date().toISOString()
-      setSessions((list) => list.map((session) => (
-        session.id === pending.id
-          ? { ...session, revoked: true, revokedAt: session.revokedAt || revokedAt }
-          : session
-      )))
+      setSessions((list) => list.map((session) => session.id === pending.id
+        ? { ...session, revoked: true, revokedAt: session.revokedAt || revokedAt }
+        : session))
+      if (status !== 'already_revoked') setCounts((value) => {
+        const activeDelta = sessionState(pending) === 'active' ? 1 : 0
+        const matches = pendingMatchesFilters(pending, current.current)
+        const filtered = matches && (current.current.stateFilter === 'all' || current.current.stateFilter === sessionState(pending))
+        const filteredDelta = filtered && (current.current.stateFilter === 'active' || current.current.stateFilter === 'expired') ? -1 : 0
+        const activeFilteredDelta = filtered && activeDelta && current.current.stateFilter !== 'revoked' ? 1 : 0
+        const expiredFilteredDelta = filtered && sessionState(pending) === 'expired' && current.current.stateFilter !== 'revoked' ? 1 : 0
+        return {
+          ...value,
+          counts: { ...value.counts, active: Math.max(0, (value.counts.active || 0) - activeDelta), revoked: (value.counts.revoked || 0) + 1 },
+          filtered: value.filtered + filteredDelta,
+          filteredCounts: {
+            ...value.filteredCounts,
+            active: Math.max(0, (value.filteredCounts.active || 0) - activeFilteredDelta),
+            expired: Math.max(0, (value.filteredCounts.expired || 0) - expiredFilteredDelta),
+            revoked: (value.filteredCounts.revoked || 0) + (filtered && current.current.stateFilter !== 'active' && current.current.stateFilter !== 'expired' ? 1 : 0),
+          },
+        }
+      })
       const label = pending.userDisplayName || pending.userEmail || shortID(pending.userID, 8)
       notify({
         tone: status === 'already_revoked' ? 'info' : 'success',
@@ -297,19 +342,13 @@ export default function Sessions() {
     }
   }
 
-  const active = rows.filter((row) => row.state === 'active').length
-  const expired = rows.filter((row) => row.state === 'expired').length
-  const revoked = rows.filter((row) => row.state === 'revoked').length
-  const limitOptions = LIMITS.map((n) => ({ value: String(n), label: String(n) }))
+  const hasFilters = Boolean(query.trim()) || stateFilter !== 'all' || gatewayFilter !== 'all'
+  const summaryCounts = hasFilters ? counts.filteredCounts : counts.counts
+  const active = summaryCounts.active || 0
+  const expired = summaryCounts.expired || 0
+  const revoked = summaryCounts.revoked || 0
   const selected = useMemo(() => rows.find((row) => row.id === detailID) || null, [detailID, rows])
   const shownDetail = useLast(selected)
-  const hasFilters = Boolean(query.trim()) || stateFilter !== 'all' || gatewayFilter !== 'all'
-
-  const clearFilters = () => {
-    setQuery('')
-    setStateFilter('all')
-    setGatewayFilter('all')
-  }
 
   const columns = [
     {
@@ -453,28 +492,28 @@ export default function Sessions() {
     <>
       <PageHeader
         title="Sessions"
-        description="Active, expired and revoked Bastio sessions with their peer profiles and gateways. Revoking one tears down every peer and releases its IP leases immediately."
+        description="Search and filter all Bastio sessions on the server. Results load newest first; each session includes every peer profile and gateway."
         actions={(
-          <Button icon={<RefreshCw size={16} strokeWidth={1.75} />} onClick={load} disabled={loading}>
-            Refresh
+          <Button icon={<RefreshCw size={16} strokeWidth={1.75} />} onClick={() => load({ reset: true, preserve: true })} disabled={refreshing} aria-busy={refreshing}>
+            {refreshing ? 'Refreshing…' : 'Refresh'}
           </Button>
         )}
       />
 
       {error && (
-        <Alert tone="danger" title="Could not load sessions" onDismiss={() => setError(null)}>
+        <Alert tone={stale ? 'warning' : 'danger'} title={stale ? 'Sessions may be out of date' : 'Could not load sessions'} onDismiss={() => setError(null)}>
           {errorMessage(error)}
         </Alert>
       )}
 
       <div className="metric-grid">
-        <MetricCard label="Shown" value={rows.length} context="Most recent sessions" />
-        <MetricCard label="Active" value={active} context="Not revoked or expired" />
-        <MetricCard label="Expired" value={expired} context="Awaiting cleanup" />
-        <MetricCard label="Revoked" value={revoked} context="Access removed" />
+        <MetricCard label="Matching" value={counts.filtered} context={`${counts.total} total sessions · server-side filters`} />
+        <MetricCard label="Active" value={active} context="All sessions · not limited to loaded rows" />
+        <MetricCard label="Expired" value={expired} context="All sessions · not limited to loaded rows" />
+        <MetricCard label="Revoked" value={revoked} context="All sessions · not limited to loaded rows" />
       </div>
 
-      <div className="toolbar">
+      <div className="toolbar" aria-busy={loading}>
         <SearchInput
           value={query}
           onChange={setQuery}
@@ -497,27 +536,19 @@ export default function Sessions() {
             options={gatewayOptions}
           />
         </div>
-        <div className="toolbar-select">
-          <Select
-            label="Limit"
-            value={String(limit)}
-            onValueChange={(value) => setLimit(Number(value))}
-            options={limitOptions}
-          />
-        </div>
         {hasFilters && (
-          <Button variant="ghost" onClick={clearFilters}>Clear filters</Button>
+          <Button variant="ghost" onClick={resetFilters}>Clear filters</Button>
         )}
-        <span className="result-count">{filtered.length} of {rows.length}</span>
+        <span className="result-count">{rows.length} loaded · {counts.filtered} matching</span>
       </div>
 
-      {loading ? <LoadingBlock label="Loading sessions..." lines={4} /> : filtered.length === 0 ? (
+      {loading && sessions.length === 0 ? <LoadingBlock label="Loading sessions..." lines={4} /> : filtered.length === 0 ? (
         <div className="empty-wrap">
           <EmptyState
             icon={<Activity size={24} strokeWidth={1.5} />}
             title={hasFilters ? 'No matching sessions' : 'No sessions'}
             description={hasFilters ? 'Try a different search or clear the filters.' : 'Sessions appear here when users connect.'}
-            action={hasFilters ? <Button variant="secondary" onClick={clearFilters}>Clear filters</Button> : undefined}
+            action={hasFilters ? <Button variant="secondary" onClick={resetFilters}>Clear filters</Button> : undefined}
             label="Sessions"
           />
         </div>
@@ -531,6 +562,8 @@ export default function Sessions() {
           emptyMessage="No sessions to show"
         />
       )}
+
+      {hasMore && <div className="load-older"><Button onClick={() => load({ append: true })} disabled={loading}>{loading ? 'Loading…' : 'Load older sessions'}</Button></div>}
 
       <Alert tone="info" title="Session revocation">
         Revoking a session tears down every peer profile (embedded and remote gateways), removes firewall

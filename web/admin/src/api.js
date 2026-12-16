@@ -197,6 +197,19 @@ export function normalizeSession(raw) {
   }
 }
 
+export function normalizeSessionPage(raw) {
+  return {
+    items: asArray(pick(raw, 'items', 'Items')).map(normalizeSession),
+    hasMore: Boolean(pick(raw, 'hasMore', 'HasMore', 'has_more')),
+    nextBefore: pick(raw, 'nextBefore', 'NextBefore', 'next_before') || '',
+    nextBeforeID: pick(raw, 'nextBeforeID', 'NextBeforeID', 'next_before_id') || '',
+    total: Number(pick(raw, 'total', 'Total') || 0),
+    filtered: Number(pick(raw, 'filtered', 'Filtered') || 0),
+    counts: pick(raw, 'counts', 'Counts') || {},
+    filteredCounts: pick(raw, 'filteredCounts', 'FilteredCounts', 'filtered_counts') || {},
+  }
+}
+
 export function normalizeAudit(raw) {
   return {
     id: pick(raw, 'id', 'ID'),

@@ -2,12 +2,15 @@ package store
 
 import (
 	"context"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"net"
+	"net/netip"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
@@ -516,6 +519,33 @@ type SessionRow struct {
 	Peers                 []SessionPeerInfo
 }
 
+type SessionPageFilter struct {
+	Limit          int
+	BeforeIssuedAt time.Time
+	BeforeID       string
+	Search         string
+	State          string
+	GatewayID      string
+	Embedded       bool
+}
+
+type SessionPage struct {
+	Items           []SessionRow
+	NextIssuedAt    time.Time
+	NextID          string
+	HasMore         bool
+	Total           int
+	Filtered        int
+	Active          int
+	Expired         int
+	Revoked         int
+	FilteredActive  int
+	FilteredExpired int
+	FilteredRevoked int
+}
+
+func (p SessionPage) Cursor() (time.Time, string) { return p.NextIssuedAt, p.NextID }
+
 // DashboardCounts is an unbounded database snapshot; it is not derived from
 // the paged admin sessions response.
 type DashboardCounts struct {
@@ -620,6 +650,118 @@ func (s *PolicyStore) Sessions(ctx context.Context, limit int) ([]SessionRow, er
 		return nil, err
 	}
 	return scanSessions(rows)
+}
+
+func (s *PolicyStore) SessionsPage(ctx context.Context, f SessionPageFilter) (SessionPage, error) {
+	if f.Limit <= 0 || f.Limit > 200 {
+		f.Limit = 50
+	}
+	if !utf8.ValidString(f.Search) || len(f.Search) > 200 {
+		return SessionPage{}, fmt.Errorf("invalid session search")
+	}
+	if f.State == "all" {
+		f.State = ""
+	}
+	if f.State != "" && f.State != "active" && f.State != "expired" && f.State != "revoked" {
+		return SessionPage{}, fmt.Errorf("invalid session state")
+	}
+	if f.GatewayID != "" && !validStoreUUID(f.GatewayID) {
+		return SessionPage{}, fmt.Errorf("invalid gateway id")
+	}
+	if f.GatewayID != "" {
+		f.GatewayID = strings.ToLower(f.GatewayID)
+	}
+	if f.BeforeIssuedAt.IsZero() != (f.BeforeID == "") || (f.BeforeID != "" && !validStoreUUID(f.BeforeID)) {
+		return SessionPage{}, fmt.Errorf("invalid session cursor")
+	}
+	if f.BeforeID != "" {
+		f.BeforeID = strings.ToLower(f.BeforeID)
+	}
+	if !f.BeforeIssuedAt.IsZero() && f.BeforeIssuedAt.After(time.Now()) {
+		return SessionPage{}, fmt.Errorf("invalid session cursor timestamp")
+	}
+	ipv4Search := derivedIPv4Search(f.Search)
+	where := ` WHERE (($1 = '' OR s.id::text ILIKE '%'||$1||'%' OR u.email ILIKE '%'||$1||'%' OR u.display_name ILIKE '%'||$1||'%' OR EXISTS (
+		SELECT 1 FROM peers pp LEFT JOIN gateways gg ON gg.id=pp.gateway_id
+		WHERE pp.session_id=s.id AND (pp.public_key ILIKE '%'||$1||'%' OR pp.assigned_ip::text ILIKE '%'||$1||'%' OR COALESCE(gg.name,'') ILIKE '%'||$1||'%' OR COALESCE(gg.region,'') ILIKE '%'||$1||'%' OR COALESCE(gg.status,'') ILIKE '%'||$1||'%')) OR EXISTS (
+		SELECT 1 FROM user_groups ug JOIN "groups" gr ON gr.id=ug.group_id WHERE ug.user_id=s.user_id AND gr.name ILIKE '%'||$1||'%') OR ($5::inet IS NOT NULL AND EXISTS (SELECT 1 FROM peers pp WHERE pp.session_id=s.id AND pp.assigned_ip=$5::inet))) )
+	 AND ($2 = '' OR EXISTS (SELECT 1 FROM peers pp WHERE pp.session_id=s.id AND pp.gateway_id=NULLIF($2,'')::uuid))
+	 AND ($3 = '' OR ($3='active' AND s.revoked_at IS NULL AND s.expires_at>now()) OR ($3='expired' AND s.revoked_at IS NULL AND s.expires_at<=now()) OR ($3='revoked' AND s.revoked_at IS NOT NULL))
+	 AND (NOT $4 OR EXISTS (SELECT 1 FROM peers pp WHERE pp.session_id=s.id AND pp.gateway_id IS NULL))`
+	var page SessionPage
+	if err := s.db.QueryRow(ctx, `SELECT count(*), count(*) FILTER (WHERE revoked_at IS NULL AND expires_at>now()), count(*) FILTER (WHERE revoked_at IS NULL AND expires_at<=now()), count(*) FILTER (WHERE revoked_at IS NOT NULL) FROM sessions`).Scan(&page.Total, &page.Active, &page.Expired, &page.Revoked); err != nil {
+		return page, err
+	}
+	countSQL := `SELECT count(*) FROM sessions s JOIN users u ON u.id=s.user_id` + where
+	if err := s.db.QueryRow(ctx, countSQL, f.Search, f.GatewayID, f.State, f.Embedded, optionalIPv4(ipv4Search)).Scan(&page.Filtered); err != nil {
+		return page, err
+	}
+	filteredSQL := `SELECT count(*) FILTER (WHERE s.revoked_at IS NULL AND s.expires_at>now()), count(*) FILTER (WHERE s.revoked_at IS NULL AND s.expires_at<=now()), count(*) FILTER (WHERE s.revoked_at IS NOT NULL) FROM sessions s JOIN users u ON u.id=s.user_id` + where
+	if err := s.db.QueryRow(ctx, filteredSQL, f.Search, f.GatewayID, f.State, f.Embedded, optionalIPv4(ipv4Search)).Scan(&page.FilteredActive, &page.FilteredExpired, &page.FilteredRevoked); err != nil {
+		return page, err
+	}
+	query := `SELECT s.id::text, s.user_id::text, u.email, COALESCE(u.display_name,''),
+	 u.status::text, s.issued_at, s.expires_at, s.revoked_at IS NOT NULL, s.revoked_at,
+	 COALESCE(p.assigned_ip::text,''), s.policy_version,
+	 COALESCE((SELECT json_agg(json_build_object('ID',pp.id::text,'PublicKey',pp.public_key,'AssignedIP',pp.assigned_ip::text,'GatewayID',COALESCE(g.id::text,''),'GatewayName',COALESCE(g.name,''),'GatewayRegion',COALESCE(g.region,''),'GatewayStatus',COALESCE(g.status,''),'CreatedAt',pp.created_at) ORDER BY pp.created_at,pp.id) FROM peers pp LEFT JOIN gateways g ON g.id=pp.gateway_id WHERE pp.session_id=s.id),'[]'::json)::text
+		 FROM sessions s JOIN users u ON u.id=s.user_id LEFT JOIN peers p ON p.id=s.peer_id` + where + ` AND ($6::timestamptz IS NULL OR (s.issued_at,s.id)<($6::timestamptz,NULLIF($7,'')::uuid)) ORDER BY s.issued_at DESC,s.id DESC LIMIT $8`
+	var cursor any
+	if !f.BeforeIssuedAt.IsZero() {
+		cursor = f.BeforeIssuedAt
+	}
+	rows, err := s.db.Query(ctx, query, f.Search, f.GatewayID, f.State, f.Embedded, optionalIPv4(ipv4Search), cursor, f.BeforeID, f.Limit+1)
+	if err != nil {
+		return page, err
+	}
+	items, err := scanSessions(rows)
+	if err != nil {
+		return page, err
+	}
+	page.HasMore = len(items) > f.Limit
+	if page.HasMore {
+		items = items[:f.Limit]
+	}
+	page.Items = items
+	if len(items) > 0 {
+		last := items[len(items)-1]
+		page.NextIssuedAt = last.IssuedAt
+		page.NextID = last.ID
+	}
+	return page, nil
+}
+
+// derivedIPv4Search maps only a canonical peer IPv6 back to its IPv4 lease.
+// Rechecking through PeerIPv6 prevents arbitrary IPv6 values from becoming a
+// second interpretation of the search string.
+func derivedIPv4Search(search string) string {
+	ip, err := netip.ParseAddr(strings.TrimSpace(search))
+	if err != nil || !ip.Is6() || ip.Is4In6() {
+		return ""
+	}
+	b := ip.As16()
+	var v4 [4]byte
+	copy(v4[:], b[12:])
+	derived := peer.PeerIPv6(net.IP(v4[:]))
+	if derived == nil || netip.AddrFrom16([16]byte(derived)) != ip {
+		return ""
+	}
+	return netip.AddrFrom4(v4).String()
+}
+
+func optionalIPv4(ip string) any {
+	if ip == "" {
+		return nil
+	}
+	return ip
+}
+
+func validStoreUUID(v string) bool {
+	v = strings.ReplaceAll(v, "-", "")
+	if len(v) != 32 {
+		return false
+	}
+	_, err := hex.DecodeString(v)
+	return err == nil
 }
 
 // sessionsByUserSQL lists every session of one user, newest first.

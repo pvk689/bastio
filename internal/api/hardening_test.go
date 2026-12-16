@@ -191,6 +191,9 @@ func (m *memStore) Sessions(_ context.Context, limit int) ([]store.SessionRow, e
 	m.limitSeen = limit
 	return m.sessionList, nil
 }
+func (m *memStore) SessionsPage(context.Context, store.SessionPageFilter) (store.SessionPage, error) {
+	return store.SessionPage{}, nil
+}
 func (m *memStore) ActivePeers(context.Context) ([]store.ActivePeer, error) {
 	out := make([]store.ActivePeer, len(m.activePeers))
 	copy(out, m.activePeers)
@@ -221,6 +224,12 @@ func (m *memStore) RecordAudit(_ context.Context, actor *string, action, _ strin
 func (m *memStore) UserEmail(_ context.Context, userID string) (string, error) {
 	if email, ok := m.emails[userID]; ok {
 		return email, nil
+	}
+	if userID == "u1" {
+		return "u1@example.com", nil
+	}
+	if userID == "admin-user" {
+		return "admin@example.com", nil
 	}
 	return userID + "@example.com", nil
 }

@@ -19,6 +19,7 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unicode/utf8"
 
 	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/pvk689/bastio/internal/auth"
@@ -91,6 +92,10 @@ type userStatusStore interface {
 
 type dashboardStore interface {
 	DashboardCounts(context.Context) (store.DashboardCounts, error)
+}
+
+type sessionPageStore interface {
+	SessionsPage(context.Context, store.SessionPageFilter) (store.SessionPage, error)
 }
 
 var _ dashboardStore = (*store.PolicyStore)(nil)
@@ -254,6 +259,7 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("DELETE /admin/rules/", s.adminDeleteRule)
 	mux.HandleFunc("POST /admin/policy/test", s.adminPolicyTest)
 	mux.HandleFunc("GET /admin/sessions", s.adminSessions)
+	mux.HandleFunc("GET /admin/sessions/page", s.adminSessionsPage)
 	mux.HandleFunc("GET /admin/dashboard", s.adminDashboard)
 	mux.HandleFunc("POST /admin/sessions/revoke", s.adminRevokeSession)
 	mux.HandleFunc("GET /admin/audit", s.adminAudit)
@@ -1393,6 +1399,84 @@ func (s *Server) adminSessions(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, http.StatusOK, sessions)
+}
+
+func (s *Server) adminSessionsPage(w http.ResponseWriter, r *http.Request) {
+	if !s.requireAdmin(w, r) {
+		return
+	}
+	ps, ok := s.store.(sessionPageStore)
+	if !ok {
+		writeErr(w, http.StatusInternalServerError, "store_error", "could not load sessions")
+		return
+	}
+	q := r.URL.Query()
+	limit := 50
+	if raw := q.Get("limit"); raw != "" {
+		n, err := strconv.Atoi(raw)
+		if err != nil || n < 1 || n > 200 {
+			writeErr(w, http.StatusBadRequest, "invalid_request", "limit must be between 1 and 200")
+			return
+		}
+		limit = n
+	}
+	state := q.Get("state")
+	if state != "" && state != "all" && state != "active" && state != "expired" && state != "revoked" {
+		writeErr(w, http.StatusBadRequest, "invalid_request", "state must be all, active, expired or revoked")
+		return
+	}
+	if state == "all" {
+		state = ""
+	}
+	search := strings.TrimSpace(q.Get("q"))
+	if len(search) > 200 || !utf8.ValidString(search) {
+		writeErr(w, http.StatusBadRequest, "invalid_request", "search is too long")
+		return
+	}
+	var before time.Time
+	var beforeID string
+	if q.Get("before") != "" || q.Get("before_id") != "" {
+		var err error
+		before, err = time.Parse(time.RFC3339Nano, q.Get("before"))
+		if err != nil || q.Get("before_id") == "" || strings.TrimSpace(q.Get("before")) == "" {
+			writeErr(w, http.StatusBadRequest, "invalid_request", "before and before_id must be a valid cursor pair")
+			return
+		}
+		if !validUUID(q.Get("before_id")) || strings.ToLower(q.Get("before_id")) != q.Get("before_id") {
+			writeErr(w, http.StatusBadRequest, "invalid_request", "before_id must be a UUID")
+			return
+		}
+		beforeID = q.Get("before_id")
+	}
+	if !before.IsZero() && before.After(time.Now()) {
+		writeErr(w, http.StatusBadRequest, "invalid_request", "cursor timestamp is outside the accepted range")
+		return
+	}
+	gatewayID := q.Get("gateway_id")
+	embedded := gatewayID == "embedded"
+	if gatewayID == "embedded" {
+		gatewayID = ""
+	}
+	if gatewayID != "" && !validUUID(gatewayID) {
+		writeErr(w, http.StatusBadRequest, "invalid_request", "gateway_id must be a UUID")
+		return
+	}
+	page, err := ps.SessionsPage(r.Context(), store.SessionPageFilter{Limit: limit, BeforeIssuedAt: before, BeforeID: beforeID, Search: search, State: state, GatewayID: gatewayID, Embedded: embedded})
+	if err != nil {
+		logSafeError("api store_error", err)
+		writeErr(w, http.StatusInternalServerError, "store_error", "could not load sessions")
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"items": page.Items, "has_more": page.HasMore, "next_before": page.NextIssuedAt, "next_before_id": page.NextID, "total": page.Total, "filtered": page.Filtered, "counts": map[string]int{"active": page.Active, "expired": page.Expired, "revoked": page.Revoked}, "filtered_counts": map[string]int{"active": page.FilteredActive, "expired": page.FilteredExpired, "revoked": page.FilteredRevoked}})
+}
+
+func validUUID(v string) bool {
+	v = strings.ReplaceAll(v, "-", "")
+	if len(v) != 32 {
+		return false
+	}
+	_, err := hex.DecodeString(v)
+	return err == nil
 }
 
 func (s *Server) adminDashboard(w http.ResponseWriter, r *http.Request) {

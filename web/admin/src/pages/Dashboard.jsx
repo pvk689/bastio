@@ -11,6 +11,7 @@ const REFRESH_MS = 30_000
 export default function Dashboard() {
   const [snapshot, setSnapshot] = useState(null)
   const [loading, setLoading] = useState(true)
+  const [refreshing, setRefreshing] = useState(false)
   const [error, setError] = useState(null)
   const busy = useRef(false)
   const alive = useRef(true)
@@ -18,6 +19,7 @@ export default function Dashboard() {
   const load = useCallback(async () => {
     if (busy.current) return
     busy.current = true
+    if (alive.current) setRefreshing(true)
     const requestID = ++sequence.current
     setError(null)
     try {
@@ -28,7 +30,7 @@ export default function Dashboard() {
     } finally {
       if (requestID === sequence.current) {
         busy.current = false
-        if (alive.current) setLoading(false)
+        if (alive.current) { setLoading(false); setRefreshing(false) }
       }
     }
   }, [])
@@ -48,8 +50,8 @@ export default function Dashboard() {
   const sessions = snapshot?.sessions || {}
   const gateways = snapshot?.gateways || { total: 0, healthy: 0, stale: 0, offline: 0, failed_commands: 0 }
   return <>
-    <PageHeader title="Dashboard" description="A current overview of Bastio access and gateway health."
-      actions={<Button icon={<RefreshCw size={16} />} onClick={load} disabled={loading}>Refresh</Button>} />
+      <PageHeader title="Dashboard" description="A current overview of Bastio access and gateway health."
+      actions={<Button icon={<RefreshCw size={16} />} onClick={load} disabled={refreshing} aria-busy={refreshing}>{refreshing ? 'Refreshing…' : 'Refresh'}</Button>} />
     {error && <Alert tone="danger" title={snapshot ? 'Dashboard may be out of date' : 'Could not load dashboard'}>
       {errorMessage(error)} <button className="dashboard-link" onClick={load}>Try again</button>
     </Alert>}
