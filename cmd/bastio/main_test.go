@@ -10,6 +10,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"reflect"
 	"runtime"
@@ -78,7 +79,7 @@ func testPrivState(t *testing.T, st state) {
 	interfaceExists = func(string) bool { return true }
 }
 
-func TestSessionLockExclusiveAndStale(t *testing.T) {
+func TestSessionLockExclusiveAndCrashRelease(t *testing.T) {
 	cliEnv(t)
 	oldTimeout := refreshLockTimeout
 	refreshLockTimeout = 150 * time.Millisecond
@@ -88,8 +89,15 @@ func TestSessionLockExclusiveAndStale(t *testing.T) {
 	if err != nil {
 		t.Fatalf("first acquire: %v", err)
 	}
+	lockPath := filepath.Join(configDir(), refreshLockName)
+	old := time.Now().Add(-3 * time.Minute)
+	if err := os.Chtimes(lockPath, old, old); err != nil {
+		t.Fatal(err)
+	}
 	if _, err := acquireSessionLock(); err == nil {
 		t.Fatal("second acquire succeeded while the lock was held")
+	} else if !strings.Contains(err.Error(), "timed out") {
+		t.Fatalf("second acquire error = %v, want bounded timeout", err)
 	}
 	first.release()
 	second, err := acquireSessionLock()
@@ -98,20 +106,95 @@ func TestSessionLockExclusiveAndStale(t *testing.T) {
 	}
 	second.release()
 
-	// A lock left behind by a crashed process is cleaned up by mtime.
+	// Old O_EXCL marker files remain compatible after upgrade; the lock is
+	// acquired on the existing inode and release never unlinks it.
 	path := filepath.Join(configDir(), refreshLockName)
 	if err := os.WriteFile(path, []byte("999999\n"), 0600); err != nil {
 		t.Fatal(err)
 	}
-	stale := time.Now().Add(-3 * refreshLockStaleAfter)
+	stale := time.Now().Add(-3 * time.Minute)
 	if err := os.Chtimes(path, stale, stale); err != nil {
 		t.Fatal(err)
 	}
 	third, err := acquireSessionLock()
 	if err != nil {
-		t.Fatalf("acquire with stale lock: %v", err)
+		t.Fatalf("acquire old marker lock: %v", err)
 	}
 	third.release()
+	if _, err := os.Stat(path); err != nil {
+		t.Fatalf("lock file was unlinked on release: %v", err)
+	}
+	child := exec.Command(os.Args[0], "-test.run=^TestSessionLockHelper$")
+	child.Env = append(os.Environ(), "BASTIO_LOCK_HELPER="+path)
+	if err := child.Run(); err != nil {
+		t.Fatalf("child could not lock after parent release: %v", err)
+	}
+	crash := exec.Command(os.Args[0], "-test.run=^TestSessionLockCrashHelper$")
+	crash.Env = append(os.Environ(), "BASTIO_LOCK_HELPER="+path)
+	if err := crash.Run(); err != nil {
+		t.Fatalf("crash helper: %v", err)
+	}
+	afterCrash, err := acquireSessionLock()
+	if err != nil {
+		t.Fatalf("OS did not release lock on process exit: %v", err)
+	}
+	afterCrash.release()
+}
+
+func TestSessionLockHelper(t *testing.T) {
+	path := os.Getenv("BASTIO_LOCK_HELPER")
+	if path == "" {
+		return
+	}
+	f, err := openNoFollow(path, os.O_RDWR, 0600)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer f.Close()
+	if err := lockFile(f); err != nil {
+		t.Fatal(err)
+	}
+	if err := unlockFile(f); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestSessionLockCrashHelper(t *testing.T) {
+	path := os.Getenv("BASTIO_LOCK_HELPER")
+	if path == "" {
+		return
+	}
+	f, err := openNoFollow(path, os.O_RDWR, 0600)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := lockFile(f); err != nil {
+		t.Fatal(err)
+	}
+	// Simulate abrupt process termination: descriptor close is done by the OS.
+	os.Exit(0)
+}
+
+func TestSessionLockRejectsSymlink(t *testing.T) {
+	cliEnv(t)
+	if err := os.MkdirAll(configDir(), 0700); err != nil {
+		t.Fatal(err)
+	}
+	path := filepath.Join(configDir(), refreshLockName)
+	target := filepath.Join(t.TempDir(), "target")
+	if err := os.WriteFile(target, []byte("leave untouched"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(target, path); err != nil {
+		t.Skipf("symlink unavailable: %v", err)
+	}
+	if _, err := acquireSessionLock(); err == nil {
+		t.Fatal("accepted symlink lock")
+	}
+	got, err := os.ReadFile(target)
+	if err != nil || string(got) != "leave untouched" {
+		t.Fatalf("symlink target changed: %q, %v", got, err)
+	}
 }
 
 func TestConcurrentEnsureAccessDoesNotReuseToken(t *testing.T) {

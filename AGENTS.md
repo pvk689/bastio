@@ -80,8 +80,12 @@ Each item has a regression assertion in `e2e/` (except where a unit test is note
    code is hashed, lives 5 minutes and is bound to `context=cli|ui`). The code is rejected
    **before** a peer is created. Refresh rotation + reuse detection is an atomic Redis Lua
    operation (`consumeRefreshLua`); a rotated/stale token is rejected **before** a peer is created.
-   The client locks the refresh file across processes (two `bastio status` calls must not revoke
-   each other). Refresh **extends the session** (per the 8h/30d design): `expires_at =
+   The client locks persistent `refresh.lock` and `state.lock` files with OS locks held on their
+   open descriptors; files are never unlinked, preserving inode identity. Old marker files remain
+   compatible, crashes release kernel locks automatically, and waiting remains bounded at 5s.
+   Under sudo, lock opening checks the config path, rejects symlink/non-regular files and assigns
+   ownership to the invoking user. Two `bastio status` calls must not revoke each other. Refresh
+   **extends the session** (per the 8h/30d design): `expires_at =
    now + session_ttl`, capped by `family_expires_at` fixed at login (login +
    refresh_ttl, stored in the refresh state), so an active user stays for at most 30
    days and then must sign in with Google again; a session already `revoked` (admin, logout, reaper) cannot

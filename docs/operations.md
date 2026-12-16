@@ -109,6 +109,15 @@ up, `disconnect` and `logout` need root: a non-root run fails with
 `sudo bastio disconnect` / `sudo bastio logout` before revoking the session or
 clearing state.
 
+`state.lock` and `refresh.lock` are persistent files locked through OS locks
+held on open file descriptors (Unix `flock`, Windows `LockFileEx`). Files are
+never removed on release, avoiding locking a new inode while another process
+holds the old one. Existing marker files from earlier clients remain compatible;
+process exit releases the lock automatically. Waiting still times out after
+five seconds. Under sudo, path safety is checked before open; symlinks and
+non-regular files are refused, and Unix lock files are secured to mode 0600 and
+the invoking user's ownership.
+
 A desktop keyring belongs to the user's session and root cannot open it. A
 system install therefore uses the 0600 file backend:
 `BASTIO_KEYCHAIN=file bastio login` records that choice in a small

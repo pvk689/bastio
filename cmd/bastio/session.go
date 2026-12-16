@@ -21,14 +21,12 @@ var (
 	// Bounded wait for another CLI process refreshing the same session.
 	refreshLockTimeout = 5 * time.Second
 	refreshLockRetry   = 25 * time.Millisecond
-	// A lock left behind by a crashed process is safe to remove after this.
-	refreshLockStaleAfter = 2 * time.Minute
 )
 
-// sessionLock is an advisory, cross-platform lock file. Exclusive creation
-// works on Linux, macOS and Windows without OS-specific APIs.
+// sessionLock holds an OS lock on a persistent file. The file is deliberately
+// never unlinked: unlinking a locked inode lets another process lock a new one.
 type sessionLock struct {
-	path string
+	file *os.File
 }
 
 // acquireSessionLock serialises refresh-token rotation across CLI processes.
@@ -46,23 +44,50 @@ func acquireLock(name string) (*sessionLock, error) {
 	path := filepath.Join(dir, name)
 	deadline := time.Now().Add(refreshLockTimeout)
 	for {
-		f, err := os.OpenFile(path, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0600)
+		if err := invoker.Active().CheckPath(path); err != nil {
+			return nil, err
+		}
+		_, beforeErr := os.Lstat(path)
+		created := os.IsNotExist(beforeErr)
+		if beforeErr != nil && !created {
+			return nil, fmt.Errorf("inspect session lock %s: %w", path, beforeErr)
+		}
+		f, err := openNoFollow(path, os.O_CREATE|os.O_RDWR, 0600)
 		if err == nil {
-			_, _ = fmt.Fprintf(f, "%d\n", os.Getpid())
+			fi, statErr := f.Stat()
+			pathInfo, pathErr := os.Lstat(path)
+			if statErr != nil || pathErr != nil || !fi.Mode().IsRegular() || !os.SameFile(fi, pathInfo) {
+				_ = f.Close()
+				return nil, fmt.Errorf("refusing unsafe session lock %s", path)
+			}
+			if err := secureLockFile(f); err != nil {
+				_ = f.Close()
+				return nil, fmt.Errorf("secure session lock: %w", err)
+			}
+			if inv := invoker.Active(); inv != nil {
+				if uid, _, ok := fileOwner(fi); ok && uid != inv.UID && uid != 0 {
+					_ = f.Close()
+					return nil, fmt.Errorf("refusing session lock %s owned by uid %d", path, uid)
+				}
+			}
+			if err := lockFile(f); err == nil {
+				if inv := invoker.Active(); inv != nil {
+					if uid, _, ok := fileOwner(fi); ok && (created || uid == 0) {
+						if err := chownLockFile(f, inv.UID, inv.GID); err != nil {
+							_ = unlockFile(f)
+							_ = f.Close()
+							return nil, fmt.Errorf("set session lock ownership: %w", err)
+						}
+					}
+				}
+				return &sessionLock{file: f}, nil
+			} else if !isLockBusy(err) {
+				_ = f.Close()
+				return nil, fmt.Errorf("lock session file: %w", err)
+			}
 			_ = f.Close()
-			if err := invoker.Adopt(path); err != nil {
-				_ = os.Remove(path)
-				return nil, err
-			}
-			return &sessionLock{path: path}, nil
-		}
-		if !os.IsExist(err) {
-			return nil, fmt.Errorf("create session lock: %w", err)
-		}
-		if info, statErr := os.Stat(path); statErr == nil && time.Since(info.ModTime()) > refreshLockStaleAfter {
-			if rmErr := os.Remove(path); rmErr == nil || os.IsNotExist(rmErr) {
-				continue
-			}
+		} else {
+			return nil, fmt.Errorf("open session lock: %w", err)
 		}
 		if time.Now().After(deadline) {
 			return nil, fmt.Errorf("timed out waiting for another bastio process to refresh the session; retry shortly")
@@ -72,8 +97,10 @@ func acquireLock(name string) (*sessionLock, error) {
 }
 
 func (l *sessionLock) release() {
-	if l != nil && l.path != "" {
-		_ = os.Remove(l.path)
+	if l != nil && l.file != nil {
+		_ = unlockFile(l.file)
+		_ = l.file.Close()
+		l.file = nil
 	}
 }
 
