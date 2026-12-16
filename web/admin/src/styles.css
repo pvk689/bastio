@@ -1297,6 +1297,22 @@ textarea {
   grid-template-columns: 130px minmax(0, 1fr);
 }
 
+.peer-telemetry-note,
+.peer-telemetry-empty {
+  margin: var(--space-2) 0 0;
+  color: var(--text-muted);
+  font-size: var(--text-xs);
+  line-height: var(--leading-body);
+}
+
+.peer-telemetry-note { font-variant-numeric: tabular-nums; }
+
+@media (max-width: 640px) {
+  .detail-card .kv { grid-template-columns: minmax(0, 1fr); gap: var(--space-1); }
+  .peer-telemetry-note,
+  .peer-telemetry-empty { overflow-wrap: anywhere; }
+}
+
 .detail-actions {
   display: flex;
   justify-content: flex-end;

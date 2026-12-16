@@ -167,6 +167,7 @@ export function normalizeGroup(raw) {
 }
 
 export function normalizeSessionPeer(raw) {
+  const telemetry = pick(raw, 'telemetry', 'Telemetry')
   return {
     id: String(pick(raw, 'id', 'ID') || ''),
     publicKey: String(pick(raw, 'publicKey', 'PublicKey', 'public_key') || ''),
@@ -177,6 +178,12 @@ export function normalizeSessionPeer(raw) {
     gatewayRegion: String(pick(raw, 'gatewayRegion', 'gateway_region', 'GatewayRegion') || ''),
     gatewayStatus: String(pick(raw, 'gatewayStatus', 'gateway_status', 'GatewayStatus') || ''),
     createdAt: pick(raw, 'createdAt', 'CreatedAt', 'created_at'),
+    telemetry: telemetry && typeof telemetry === 'object' ? {
+      rxBytes: pick(telemetry, 'rxBytes', 'RXBytes', 'rx_bytes'),
+      txBytes: pick(telemetry, 'txBytes', 'TXBytes', 'tx_bytes'),
+      lastHandshakeAt: pick(telemetry, 'lastHandshakeAt', 'LastHandshakeAt', 'last_handshake_at') || null,
+      observedAt: pick(telemetry, 'observedAt', 'ObservedAt', 'observed_at') || null,
+    } : null,
   }
 }
 

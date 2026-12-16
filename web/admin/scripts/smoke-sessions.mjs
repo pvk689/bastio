@@ -14,6 +14,7 @@ for (const source of [page, bundle]) {
   assert.match(source, /Active|All states/)
 }
 assert.match(api, /normalizeSessionPage/)
+assert.match(api, /lastHandshakeAt/)
 assert.match(page, /admin\/sessions\/page/)
 assert.match(page, /before_id/)
 assert.match(page, /gateway_id/)

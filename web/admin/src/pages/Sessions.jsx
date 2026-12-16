@@ -23,6 +23,30 @@ const STATE_OPTIONS = [
 ]
 const STATE_TONE = { active: 'success', expired: 'warning', revoked: 'neutral' }
 
+function formatBytesExact(value) {
+  if (value === null || value === undefined || value === '') return '-'
+  if (typeof value === 'number' && !Number.isSafeInteger(value)) return '-'
+  let bytes
+  try { bytes = BigInt(value) } catch { return '-' }
+  if (bytes < 0n) return '-'
+  const grouped = bytes.toString().replace(/\B(?=(\d{3})+(?!\d))/g, ',')
+  const units = ['B', 'KiB', 'MiB', 'GiB', 'TiB', 'PiB', 'EiB']
+  let unit = 0
+  let divisor = 1n
+  while (unit < units.length - 1 && bytes >= divisor * 1024n) { divisor *= 1024n; unit++ }
+  if (!unit) return `${grouped} B`
+  const tenths = (bytes * 10n + divisor / 2n) / divisor
+  return `${grouped} B (${tenths / 10n}.${tenths % 10n} ${units[unit]})`
+}
+
+function peerTelemetry(peer) {
+  const telemetry = peer.telemetry
+  if (!telemetry || telemetry.rxBytes === undefined || telemetry.txBytes === undefined || !telemetry.observedAt) return null
+  const observed = new Date(telemetry.observedAt).getTime()
+  if (!Number.isFinite(observed) || observed > Date.now() || Date.now() - observed > 90_000) return null
+  return telemetry
+}
+
 function sessionState(session, now = Date.now()) {
   if (session.revoked) return 'revoked'
   const expires = session.expiresAt ? new Date(session.expiresAt).getTime() : Number.NaN
@@ -146,7 +170,16 @@ function SessionDetail({ session, onRevoke }) {
                     <KeyValue k="Assigned IPv6" v={peer.assignedIPv6 ? formatIP(peer.assignedIPv6) : '-'} mono />
                     {peer.publicKey && <KeyValue k="Public key" v={peer.publicKey} mono />}
                     <KeyValue k="Peer created" v={formatFullTime(peer.createdAt)} />
+                    {peerTelemetry(peer) ? (
+                      <>
+                        <KeyValue k="Received by gateway (RX)" v={formatBytesExact(peer.telemetry.rxBytes)} mono />
+                        <KeyValue k="Sent by gateway (TX)" v={formatBytesExact(peer.telemetry.txBytes)} mono />
+                        <KeyValue k="Last handshake" v={peer.telemetry.lastHandshakeAt ? formatFullTime(peer.telemetry.lastHandshakeAt) : 'Never observed'} />
+                        <KeyValue k="Sample observed" v={peer.telemetry.observedAt ? <span>{formatFullTime(peer.telemetry.observedAt)}{formatRelative(peer.telemetry.observedAt) && <span className="cell-sub">{formatRelative(peer.telemetry.observedAt)}</span>}</span> : 'Timestamp unavailable'} />
+                      </>
+                    ) : <p className="peer-telemetry-empty">{peer.telemetry ? 'Traffic sample is older than 90 seconds or its timestamp is invalid.' : 'Traffic telemetry unavailable or expired.'}</p>}
                   </dl>
+                  {peerTelemetry(peer) && <p className="peer-telemetry-note">Cumulative gateway counters, not rates. Snapshot may be up to 90 seconds old.</p>}
                 </article>
               )
             })}
@@ -259,7 +292,7 @@ export default function Sessions() {
   useEffect(() => () => { sequence.current++; gatewayRequest.current++ }, [])
 
   const resetFilters = () => { setQuery(''); setStateFilter('all'); setGatewayFilter('all') }
-  const refresh = () => { void load({ reset: true, preserve: true }); void loadGatewayChoices() }
+  const refresh = () => { setDetailID(''); setSessions([]); setLoading(true); setRefreshing(true); void load({ reset: true, preserve: true }); void loadGatewayChoices() }
 
   const rows = useMemo(() => {
     const now = Date.now()
@@ -556,7 +589,7 @@ export default function Sessions() {
         <span className="result-count">{rows.length} loaded · {counts.filtered} matching</span>
       </div>
 
-      {loading && sessions.length === 0 ? <LoadingBlock label="Loading sessions..." lines={4} /> : filtered.length === 0 ? (
+      {loading || refreshing ? <LoadingBlock label="Loading sessions..." lines={4} /> : filtered.length === 0 ? (
         <div className="empty-wrap">
           <EmptyState
             icon={<Activity size={24} strokeWidth={1.5} />}
