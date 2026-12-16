@@ -327,12 +327,47 @@ type GatewayCommand struct {
 	Payload json.RawMessage `json:"payload"`
 }
 
+const MaxGatewayTelemetryPeers = 256
+
+// GatewayPeerTelemetry is a counter sample keyed only by the control-plane
+// peer-row ID. Endpoint addresses are excluded to avoid exposing client network
+// locations to telemetry consumers.
+type GatewayPeerTelemetry struct {
+	PeerID            string    `json:"peer_id"`
+	ReceiveBytes      int64     `json:"rx_bytes"`
+	TransmitBytes     int64     `json:"tx_bytes"`
+	LastHandshakeTime time.Time `json:"last_handshake_at,omitempty"`
+}
+
+// GatewayTelemetry is a bounded point-in-time report from one authenticated
+// gateway. Older control planes remain unaffected until agents invoke the
+// report endpoint introduced with this contract.
+type GatewayTelemetry struct {
+	ProtocolVersion int                    `json:"v"`
+	Peers           []GatewayPeerTelemetry `json:"peers"`
+}
+
 func (c *Client) GatewayRegister(ctx context.Context, token string, body any, out any) error {
 	return c.do(ctx, http.MethodPost, "/gateway/register", token, body, out)
 }
 
 func (c *Client) GatewayHeartbeat(ctx context.Context, token string) error {
 	return c.do(ctx, http.MethodPost, "/gateway/heartbeat", token, map[string]any{}, nil)
+}
+
+func (c *Client) GatewayReportTelemetry(ctx context.Context, token string, report GatewayTelemetry) error {
+	if len(report.Peers) > MaxGatewayTelemetryPeers {
+		return fmt.Errorf("gateway telemetry has %d peers; maximum is %d", len(report.Peers), MaxGatewayTelemetryPeers)
+	}
+	for _, sample := range report.Peers {
+		if sample.PeerID == "" || len(sample.PeerID) > 64 || sample.ReceiveBytes < 0 || sample.TransmitBytes < 0 {
+			return fmt.Errorf("invalid gateway telemetry sample")
+		}
+	}
+	if report.ProtocolVersion != 1 {
+		return fmt.Errorf("unsupported gateway telemetry version %d", report.ProtocolVersion)
+	}
+	return c.do(ctx, http.MethodPost, "/gateway/telemetry", token, report, nil)
 }
 
 func (c *Client) GatewayCommands(ctx context.Context, token string, since int64) ([]GatewayCommand, error) {
@@ -358,6 +393,7 @@ func (c *Client) GatewayAck(ctx context.Context, token string, ids []int64) erro
 
 // GatewayStatePeer is one WireGuard peer a gateway must carry.
 type GatewayStatePeer struct {
+	PeerID     string   `json:"peer_id,omitempty"`
 	PublicKey  string   `json:"public_key"`
 	AssignedIP string   `json:"assigned_ip"`
 	AllowedIPs []string `json:"allowed_ips"`

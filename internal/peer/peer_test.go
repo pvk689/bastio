@@ -10,9 +10,29 @@ import (
 	"testing"
 	"time"
 
+	"golang.zx2c4.com/wireguard/wgctrl/wgtypes"
+
 	"github.com/alicebob/miniredis/v2"
 	"github.com/redis/go-redis/v9"
 )
+
+func TestTelemetryForPeersRequiresServerIDAndBoundsBatch(t *testing.T) {
+	k1, _ := wgtypes.ParseKey("AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=")
+	k2, _ := wgtypes.ParseKey("AQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQE=")
+	now := time.Now().UTC().Truncate(time.Second)
+	peers := []wgtypes.Peer{
+		{PublicKey: k1, ReceiveBytes: 12, TransmitBytes: 34, LastHandshakeTime: now},
+		{PublicKey: k2, ReceiveBytes: 56, TransmitBytes: 78},
+	}
+	got := telemetryForPeers(peers, map[wgtypes.Key]string{k1: "peer-row-1"}, 1)
+	if len(got) != 1 || got[0].PeerID != "peer-row-1" || got[0].ReceiveBytes != 12 ||
+		got[0].TransmitBytes != 34 || !got[0].LastHandshakeTime.Equal(now) {
+		t.Fatalf("telemetry = %+v", got)
+	}
+	if got := telemetryForPeers(peers, nil, 5); len(got) != 0 {
+		t.Fatalf("unidentified peers were reported: %+v", got)
+	}
+}
 
 // roundTripHook counts client commands, not the redis.call() invocations made
 // inside a Lua script: the latter are server-side and cost no extra RTT.

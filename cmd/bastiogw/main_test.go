@@ -1,14 +1,45 @@
 package main
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"testing"
+	"time"
 
+	"github.com/pvk689/bastio/internal/peer"
 	"github.com/pvk689/bastio/pkg/client"
 	"golang.zx2c4.com/wireguard/wgctrl/wgtypes"
 )
+
+type telemetryTestSource struct {
+	*peer.FakeManager
+	samples []peer.Telemetry
+}
+
+func (s telemetryTestSource) Telemetry(context.Context, int) ([]peer.Telemetry, error) {
+	return s.samples, nil
+}
+
+type telemetryTestReporter struct{ got client.GatewayTelemetry }
+
+func (r *telemetryTestReporter) GatewayReportTelemetry(_ context.Context, _ string, got client.GatewayTelemetry) error {
+	r.got = got
+	return nil
+}
+
+func TestGatewayTelemetryReportUsesOnlyIdentifiedSamples(t *testing.T) {
+	reporter := &telemetryTestReporter{}
+	source := telemetryTestSource{FakeManager: peer.NewFakeManager(), samples: []peer.Telemetry{
+		{PeerID: "row-1", ReceiveBytes: 10, TransmitBytes: 20, LastHandshakeTime: time.Unix(100, 0)},
+		{ReceiveBytes: 30, TransmitBytes: 40},
+	}}
+	reportGatewayTelemetryWithClient(context.Background(), reporter, "identity", source, source)
+	if reporter.got.ProtocolVersion != 1 || len(reporter.got.Peers) != 1 || reporter.got.Peers[0].PeerID != "row-1" {
+		t.Fatalf("reported telemetry = %+v", reporter.got)
+	}
+}
 
 func TestGatewayDeviceConfigUsesRegisteredKey(t *testing.T) {
 	key, err := wgtypes.GeneratePrivateKey()
@@ -182,7 +213,7 @@ func TestFirewallPayloadVersionRequired(t *testing.T) {
 
 func TestDesiredStateConvertsPeersAndPolicies(t *testing.T) {
 	st := client.GatewayState{
-		Peers: []client.GatewayStatePeer{{PublicKey: "k1", AssignedIP: "10.43.0.2", AllowedIPs: []string{"10.43.0.2/32"}}},
+		Peers: []client.GatewayStatePeer{{PeerID: "row-1", PublicKey: "k1", AssignedIP: "10.43.0.2", AllowedIPs: []string{"10.43.0.2/32"}}},
 		Firewall: []client.GatewayStateFirewall{{IP: "10.43.0.2", PublicKey: "k1", Version: 2,
 			Grants: json.RawMessage(`[{"priority":10,"destinations":["10.10.0.0/16"],"ports":[443],"protocols":["tcp"]}]`),
 			Denies: json.RawMessage(`[]`)}},
@@ -191,12 +222,31 @@ func TestDesiredStateConvertsPeersAndPolicies(t *testing.T) {
 	if err != nil || len(peers) != 1 || len(policies) != 1 {
 		t.Fatalf("desiredState = %v %v %v", peers, policies, err)
 	}
+	if peers[0].ID != "row-1" {
+		t.Fatalf("peer ID = %q, want server row ID", peers[0].ID)
+	}
 	if policies[0].Owner != "k1" || len(policies[0].Grants) != 1 || policies[0].Grants[0].Ports[0] != 443 {
 		t.Fatalf("policy = %+v", policies[0])
 	}
 	st.Firewall[0].Version = 1
 	if _, _, err := desiredState(st); err == nil {
 		t.Fatal("state with an unsupported firewall version must be refused")
+	}
+}
+
+func TestRemovePeerWithoutServerIDDoesNotRemoveTelemetryIdentity(t *testing.T) {
+	m := peer.NewFakeManager()
+	key := "pub"
+	if err := m.AddPeer(context.Background(), peer.Peer{ID: "new-row", PublicKey: key}); err != nil {
+		t.Fatal(err)
+	}
+	cmd := client.GatewayCommand{Kind: "peer_remove", Payload: json.RawMessage(`{"public_key":"pub","peer_id":"old-row"}`)}
+	if err := apply(context.Background(), cmd, m, peer.NewNoopFirewall()); err != nil {
+		t.Fatal(err)
+	}
+	got := m.Peers()
+	if len(got) != 1 || got[0].ID != "new-row" {
+		t.Fatalf("stale remove changed current peer identity: %+v", got)
 	}
 }
 

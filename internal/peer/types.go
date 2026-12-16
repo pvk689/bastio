@@ -6,15 +6,37 @@ import (
 	"fmt"
 	"net"
 	"sync"
+	"time"
 )
 
 // Peer describes a single WireGuard peer from the control plane's point of
 // view. AssignedIP is the tunnel address leased to the peer; AllowedIPs are
 // the destinations the peer is allowed to reach.
 type Peer struct {
+	// ID is the server-assigned peer-row identity. Empty IDs are deliberately
+	// excluded from telemetry; public keys and tunnel IPs can be reused.
+	ID         string
 	PublicKey  string
 	AssignedIP net.IP
 	AllowedIPs []string
+}
+
+// Telemetry is one bounded WireGuard counter snapshot for a server-identified
+// peer. Endpoint addresses are intentionally omitted.
+type Telemetry struct {
+	PeerID            string
+	ReceiveBytes      int64
+	TransmitBytes     int64
+	LastHandshakeTime time.Time
+}
+
+// TelemetrySource returns snapshots only for peers with a server-assigned ID.
+type TelemetrySource interface {
+	Telemetry(ctx context.Context, limit int) ([]Telemetry, error)
+}
+
+type IdentifiedPeerRemover interface {
+	RemovePeerByID(ctx context.Context, publicKey, peerID string) error
 }
 
 // Manager registers and unregisters WireGuard peers on the tunnel interface.
@@ -87,6 +109,21 @@ func (f *FakeManager) RemovePeer(ctx context.Context, publicKey string) error {
 	return nil
 }
 
+func (f *FakeManager) RemovePeerByID(ctx context.Context, publicKey, peerID string) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if err := ctx.Err(); err != nil {
+		f.LastError = err
+		return err
+	}
+	current, exists := f.peers[publicKey]
+	if !exists || (peerID != "" && current.ID != peerID) {
+		return nil
+	}
+	delete(f.peers, publicKey)
+	return nil
+}
+
 // SyncPeers replaces the whole peer set (PeerSyncer).
 func (f *FakeManager) SyncPeers(ctx context.Context, peers []Peer) error {
 	f.mu.Lock()
@@ -103,6 +140,27 @@ func (f *FakeManager) SyncPeers(ctx context.Context, peers []Peer) error {
 	f.peers = next
 	f.LastError = nil
 	return nil
+}
+
+func (f *FakeManager) Telemetry(ctx context.Context, limit int) ([]Telemetry, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	if limit <= 0 {
+		return []Telemetry{}, nil
+	}
+	out := make([]Telemetry, 0, min(limit, len(f.peers)))
+	for _, p := range f.peers {
+		if len(out) == limit {
+			break
+		}
+		if p.ID != "" {
+			out = append(out, Telemetry{PeerID: p.ID})
+		}
+	}
+	return out, nil
 }
 
 func (f *FakeManager) Close() error {
@@ -131,7 +189,7 @@ func (f *FakeManager) Ops() []string {
 }
 
 func clonePeer(p Peer) Peer {
-	out := Peer{PublicKey: p.PublicKey, AllowedIPs: append([]string(nil), p.AllowedIPs...)}
+	out := Peer{ID: p.ID, PublicKey: p.PublicKey, AllowedIPs: append([]string(nil), p.AllowedIPs...)}
 	if p.AssignedIP != nil {
 		out.AssignedIP = append(net.IP(nil), p.AssignedIP...)
 	}

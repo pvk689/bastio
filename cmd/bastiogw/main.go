@@ -53,6 +53,8 @@ func gatewayDestinations(value string) ([]string, error) {
 const (
 	maxApplyAttempts   = 5
 	maxRecoverAttempts = 3
+	telemetryInterval  = 30 * time.Second
+	telemetryTimeout   = 3 * time.Second
 )
 
 // apiStatus extracts the HTTP status from the shared client's error type.
@@ -358,12 +360,23 @@ func main() {
 	needSync := true
 	ticker := time.NewTicker(2 * time.Second)
 	defer ticker.Stop()
+	lastTelemetry := time.Now()
+	telemetryInFlight := make(chan struct{}, 1)
 	wait := func() bool {
 		select {
 		case <-ctx.Done():
 			log.Printf("gateway shutting down")
 			return false
 		case <-ticker.C:
+			if time.Since(lastTelemetry) >= telemetryInterval && len(telemetryInFlight) == 0 {
+				telemetryInFlight <- struct{}{}
+				reportToken := token
+				go func() {
+					defer func() { <-telemetryInFlight }()
+					reportGatewayTelemetryBounded(ctx, c, reportToken, manager)
+				}()
+				lastTelemetry = time.Now()
+			}
 			return true
 		}
 	}
@@ -481,16 +494,23 @@ func apply(ctx context.Context, cmd client.GatewayCommand, manager peer.Manager,
 			return fmt.Errorf("invalid assigned IP %q", p.AssignedIP)
 		}
 		return manager.AddPeer(ctx, peer.Peer{
-			PublicKey: p.PublicKey, AssignedIP: net.ParseIP(p.AssignedIP), AllowedIPs: p.AllowedIPs,
+			ID: p.PeerID, PublicKey: p.PublicKey, AssignedIP: net.ParseIP(p.AssignedIP), AllowedIPs: p.AllowedIPs,
 		})
 	case "peer_remove":
 		var p struct {
+			PeerID    string `json:"peer_id"`
 			PublicKey string `json:"public_key"`
 		}
 		if err := json.Unmarshal(cmd.Payload, &p); err != nil {
 			return err
 		}
-		return manager.RemovePeer(ctx, p.PublicKey)
+		if p.PeerID == "" {
+			return manager.RemovePeer(ctx, p.PublicKey)
+		}
+		if remover, ok := manager.(peer.IdentifiedPeerRemover); ok {
+			return remover.RemovePeerByID(ctx, p.PublicKey, p.PeerID)
+		}
+		return fmt.Errorf("peer_remove with peer_id requires identified peer remover")
 	case "firewall_apply":
 		var p firewallPayload
 		if err := json.Unmarshal(cmd.Payload, &p); err != nil {
@@ -522,6 +542,7 @@ func apply(ctx context.Context, cmd client.GatewayCommand, manager peer.Manager,
 }
 
 type storePeerAdd struct {
+	PeerID     string   `json:"peer_id"`
 	PublicKey  string   `json:"public_key"`
 	AssignedIP string   `json:"assigned_ip"`
 	AllowedIPs []string `json:"allowed_ips"`
@@ -564,7 +585,7 @@ func desiredState(st client.GatewayState) ([]peer.Peer, []peer.ClientPolicy, err
 		if ip == nil {
 			return nil, nil, fmt.Errorf("state: invalid assigned IP %q", p.AssignedIP)
 		}
-		peers = append(peers, peer.Peer{PublicKey: p.PublicKey, AssignedIP: ip, AllowedIPs: p.AllowedIPs})
+		peers = append(peers, peer.Peer{ID: p.PeerID, PublicKey: p.PublicKey, AssignedIP: ip, AllowedIPs: p.AllowedIPs})
 	}
 	policies := make([]peer.ClientPolicy, 0, len(st.Firewall))
 	for _, f := range st.Firewall {
@@ -586,6 +607,47 @@ func desiredState(st client.GatewayState) ([]peer.Peer, []peer.ClientPolicy, err
 		policies = append(policies, cp)
 	}
 	return peers, policies, nil
+}
+
+func reportGatewayTelemetry(ctx context.Context, c *client.Client, token string, manager peer.Manager) {
+	source, ok := manager.(peer.TelemetrySource)
+	if !ok {
+		return
+	}
+	reportGatewayTelemetryWithClient(ctx, c, token, manager, source)
+}
+
+func reportGatewayTelemetryWithClient(ctx context.Context, c gatewayTelemetryReporter, token string,
+	manager peer.Manager, source peer.TelemetrySource) {
+	reportCtx, cancel := context.WithTimeout(ctx, telemetryTimeout)
+	defer cancel()
+	samples, err := source.Telemetry(reportCtx, client.MaxGatewayTelemetryPeers)
+	if err != nil || len(samples) == 0 {
+		return
+	}
+	peers := make([]client.GatewayPeerTelemetry, 0, len(samples))
+	for _, sample := range samples {
+		if sample.PeerID == "" {
+			continue
+		}
+		peers = append(peers, client.GatewayPeerTelemetry{PeerID: sample.PeerID,
+			ReceiveBytes: sample.ReceiveBytes, TransmitBytes: sample.TransmitBytes,
+			LastHandshakeTime: sample.LastHandshakeTime})
+	}
+	if len(peers) == 0 {
+		return
+	}
+	_ = c.GatewayReportTelemetry(reportCtx, token, client.GatewayTelemetry{ProtocolVersion: 1, Peers: peers})
+}
+
+type gatewayTelemetryReporter interface {
+	GatewayReportTelemetry(context.Context, string, client.GatewayTelemetry) error
+}
+
+func reportGatewayTelemetryBounded(ctx context.Context, c *client.Client, token string, manager peer.Manager) {
+	reportCtx, cancel := context.WithTimeout(ctx, telemetryTimeout)
+	defer cancel()
+	reportGatewayTelemetry(reportCtx, c, token, manager)
 }
 
 // applyState makes the data plane match the desired state. The firewall is

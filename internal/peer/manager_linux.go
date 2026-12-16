@@ -27,8 +27,9 @@ const (
 
 // wgctrlManager is the production Manager backed by wgctrl and netlink.
 type wgctrlManager struct {
-	iface  string
-	client *wgctrl.Client
+	iface   string
+	client  *wgctrl.Client
+	peerIDs map[wgtypes.Key]string
 
 	mu     sync.Mutex
 	closed bool
@@ -48,7 +49,7 @@ func NewWgctrlManager(iface string) (Manager, error) {
 		return nil, fmt.Errorf("peer: create wgctrl client: %w", err)
 	}
 
-	m := &wgctrlManager{iface: iface, client: client}
+	m := &wgctrlManager{iface: iface, client: client, peerIDs: make(map[wgtypes.Key]string)}
 	if err := m.ensureInterface(); err != nil {
 		_ = client.Close()
 		return nil, err
@@ -180,6 +181,11 @@ func (m *wgctrlManager) AddPeer(ctx context.Context, p Peer) error {
 	if err := m.client.ConfigureDevice(m.iface, cfg); err != nil {
 		return fmt.Errorf("peer: add peer %q: %w", p.PublicKey, err)
 	}
+	if p.ID == "" {
+		delete(m.peerIDs, key)
+	} else {
+		m.peerIDs[key] = p.ID
+	}
 	return nil
 }
 
@@ -194,6 +200,7 @@ func (m *wgctrlManager) SyncPeers(ctx context.Context, peers []Peer) error {
 		return err
 	}
 	want := make(map[wgtypes.Key]bool, len(peers))
+	nextIDs := make(map[wgtypes.Key]string, len(peers))
 	cfgs := make([]wgtypes.PeerConfig, 0, len(peers))
 	for _, p := range peers {
 		key, err := parsePublicKey(p.PublicKey)
@@ -205,6 +212,9 @@ func (m *wgctrlManager) SyncPeers(ctx context.Context, peers []Peer) error {
 			return err
 		}
 		want[key] = true
+		if p.ID != "" {
+			nextIDs[key] = p.ID
+		}
 		cfgs = append(cfgs, wgtypes.PeerConfig{
 			PublicKey: key, ReplaceAllowedIPs: true, AllowedIPs: allowed,
 		})
@@ -218,22 +228,49 @@ func (m *wgctrlManager) SyncPeers(ctx context.Context, peers []Peer) error {
 	if err != nil {
 		return fmt.Errorf("peer: inspect %q: %w", m.iface, err)
 	}
+	active := make(map[wgtypes.Key]bool, len(dev.Peers))
+	for _, current := range dev.Peers {
+		active[current.PublicKey] = true
+	}
+	for key := range nextIDs {
+		if !active[key] {
+			delete(nextIDs, key)
+		} else if oldID := m.peerIDs[key]; oldID != "" && oldID != nextIDs[key] {
+			// Reset kernel counters before binding this key to a replacement row.
+			delete(nextIDs, key)
+			delete(want, key)
+			cfgs = append(cfgs, wgtypes.PeerConfig{PublicKey: key, Remove: true})
+			for _, p := range peers {
+				candidate, _ := parsePublicKey(p.PublicKey)
+				if candidate == key {
+					allowed, _ := allowedIPNets(p)
+					cfgs = append(cfgs, wgtypes.PeerConfig{PublicKey: key, ReplaceAllowedIPs: true, AllowedIPs: allowed})
+					want[key] = true
+					break
+				}
+			}
+		}
+	}
 	for _, existing := range dev.Peers {
 		if !want[existing.PublicKey] {
 			cfgs = append(cfgs, wgtypes.PeerConfig{PublicKey: existing.PublicKey, Remove: true})
 		}
 	}
-	if len(cfgs) == 0 {
-		return nil
+	if len(cfgs) > 0 {
+		if err := m.client.ConfigureDevice(m.iface, wgtypes.Config{Peers: cfgs}); err != nil {
+			return fmt.Errorf("peer: sync peers: %w", err)
+		}
 	}
-	if err := m.client.ConfigureDevice(m.iface, wgtypes.Config{Peers: cfgs}); err != nil {
-		return fmt.Errorf("peer: sync peers: %w", err)
-	}
+	m.peerIDs = nextIDs
 	return nil
 }
 
 // RemovePeer deletes a peer from the WireGuard interface.
 func (m *wgctrlManager) RemovePeer(ctx context.Context, publicKey string) error {
+	return m.RemovePeerByID(ctx, publicKey, "")
+}
+
+func (m *wgctrlManager) RemovePeerByID(ctx context.Context, publicKey, peerID string) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
@@ -250,10 +287,57 @@ func (m *wgctrlManager) RemovePeer(ctx context.Context, publicKey string) error 
 	cfg := wgtypes.Config{
 		Peers: []wgtypes.PeerConfig{{PublicKey: key, Remove: true}},
 	}
+	if peerID != "" && m.peerIDs[key] != peerID {
+		return nil
+	}
 	if err := m.client.ConfigureDevice(m.iface, cfg); err != nil {
 		return fmt.Errorf("peer: remove peer %q: %w", publicKey, err)
 	}
+	if peerID == "" || m.peerIDs[key] == peerID {
+		delete(m.peerIDs, key)
+	}
 	return nil
+}
+
+// Telemetry snapshots current counters for identified peers only. A fixed
+// limit bounds memory and serialization; the caller can report another page.
+func (m *wgctrlManager) Telemetry(ctx context.Context, limit int) ([]Telemetry, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	if limit <= 0 {
+		return []Telemetry{}, nil
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.closed {
+		return nil, errors.New("peer: manager is closed")
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	dev, err := m.client.Device(m.iface)
+	if err != nil {
+		return nil, fmt.Errorf("peer: inspect telemetry on %q: %w", m.iface, err)
+	}
+	return telemetryForPeers(dev.Peers, m.peerIDs, limit), nil
+}
+
+func telemetryForPeers(peers []wgtypes.Peer, ids map[wgtypes.Key]string, limit int) []Telemetry {
+	if limit <= 0 {
+		return []Telemetry{}
+	}
+	out := make([]Telemetry, 0, min(limit, len(peers)))
+	for _, p := range peers {
+		if len(out) == limit {
+			break
+		}
+		if id := ids[p.PublicKey]; id != "" {
+			out = append(out, Telemetry{PeerID: id, ReceiveBytes: p.ReceiveBytes,
+				TransmitBytes: p.TransmitBytes, LastHandshakeTime: p.LastHandshakeTime})
+		}
+	}
+	return out
 }
 
 func (m *wgctrlManager) Close() error {

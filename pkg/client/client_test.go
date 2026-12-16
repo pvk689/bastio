@@ -35,6 +35,30 @@ func TestEffectiveProfilesSynthesizesLegacySession(t *testing.T) {
 	}
 }
 
+func TestGatewayTelemetryReportBoundedAndSeparateEndpoint(t *testing.T) {
+	var path, auth string
+	var body map[string]any
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		path, auth = r.URL.Path, r.Header.Get("Authorization")
+		_ = json.NewDecoder(r.Body).Decode(&body)
+		w.WriteHeader(http.StatusNoContent)
+	}))
+	defer ts.Close()
+	c := New(ts.URL)
+	report := GatewayTelemetry{ProtocolVersion: 1, Peers: []GatewayPeerTelemetry{{PeerID: "peer-row", ReceiveBytes: 4, TransmitBytes: 9}}}
+	if err := c.GatewayReportTelemetry(context.Background(), "token", report); err != nil {
+		t.Fatal(err)
+	}
+	if path != "/gateway/telemetry" || auth != "Bearer token" || body["v"] != float64(1) {
+		t.Fatalf("request path=%q auth=%q body=%v", path, auth, body)
+	}
+	tooMany := report
+	tooMany.Peers = make([]GatewayPeerTelemetry, MaxGatewayTelemetryPeers+1)
+	if err := c.GatewayReportTelemetry(context.Background(), "token", tooMany); err == nil {
+		t.Fatal("oversized telemetry batch was accepted")
+	}
+}
+
 func TestSessionConfigMultiProfileJSON(t *testing.T) {
 	raw := `{
 		"interface":"wg0","server_public_key":"pub0","endpoint":"127.0.0.1:51820",
