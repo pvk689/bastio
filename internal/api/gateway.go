@@ -1,9 +1,11 @@
 package api
 
 import (
+	"context"
 	"crypto/rand"
 	"crypto/subtle"
 	"encoding/base64"
+	"encoding/json"
 	"errors"
 	"net"
 	"net/http"
@@ -13,6 +15,7 @@ import (
 	"time"
 
 	"github.com/pvk689/bastio/internal/store"
+	"github.com/redis/go-redis/v9"
 	"golang.zx2c4.com/wireguard/wgctrl/wgtypes"
 )
 
@@ -247,6 +250,111 @@ func (s *Server) gatewayHeartbeat(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]string{"status": "ok"})
 }
 
+type telemetryRequest struct {
+	Version int `json:"v"`
+	Peers   []struct {
+		PeerID    string     `json:"peer_id"`
+		RX        int64      `json:"rx_bytes"`
+		TX        int64      `json:"tx_bytes"`
+		Handshake *time.Time `json:"last_handshake_at"`
+	} `json:"peers"`
+}
+
+func (s *Server) gatewayTelemetry(w http.ResponseWriter, r *http.Request) {
+	g, err := s.gatewayFromRequest(r)
+	if err != nil {
+		writeErr(w, http.StatusUnauthorized, "unauthorized", "invalid gateway token")
+		return
+	}
+	r.Body = http.MaxBytesReader(w, r.Body, 64<<10)
+	var req telemetryRequest
+	if err := decodeLimit(r, &req, 64<<10); err != nil || req.Version != 1 || len(req.Peers) > 256 {
+		writeErr(w, http.StatusBadRequest, "invalid_request", "invalid or oversized telemetry batch")
+		return
+	}
+	owners, ok := s.store.(telemetryOwnershipStore)
+	if !ok || s.rdb == nil {
+		writeErr(w, http.StatusServiceUnavailable, "telemetry_unavailable", "telemetry storage unavailable")
+		return
+	}
+	ids := make([]string, 0, len(req.Peers))
+	seen := map[string]bool{}
+	for _, p := range req.Peers {
+		if !validUUID(p.PeerID) || p.RX < 0 || p.TX < 0 || seen[p.PeerID] {
+			writeErr(w, http.StatusBadRequest, "invalid_request", "invalid telemetry sample")
+			return
+		}
+		seen[p.PeerID] = true
+		ids = append(ids, p.PeerID)
+	}
+	owned, err := owners.PeerTelemetryOwners(r.Context(), g.ID, ids)
+	if err != nil {
+		logSafeError("api telemetry ownership", err)
+		writeErr(w, http.StatusServiceUnavailable, "telemetry_unavailable", "telemetry storage unavailable")
+		return
+	}
+	pipe := s.rdb.Pipeline()
+	for _, p := range req.Peers {
+		o, ok := owned[p.PeerID]
+		if !ok || !o.Active {
+			continue
+		}
+		v := store.PeerTelemetry{RXBytes: p.RX, TXBytes: p.TX, LastHandshakeAt: p.Handshake, ObservedAt: time.Now().UTC()}
+		b, _ := json.Marshal(v)
+		pipe.Set(r.Context(), "bastio:telemetry:"+g.ID+":"+p.PeerID, b, 90*time.Second)
+	}
+	if len(seen) > 0 {
+		_, err = pipe.Exec(r.Context())
+	}
+	if err != nil {
+		logSafeError("api telemetry redis", err)
+		writeErr(w, http.StatusServiceUnavailable, "telemetry_unavailable", "telemetry storage unavailable")
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]string{"status": "ok"})
+}
+
+func (s *Server) enrichSessionTelemetry(ctx context.Context, sessions []store.SessionRow) {
+	ids := make([]string, 0)
+	for _, session := range sessions {
+		for _, p := range session.Peers {
+			ids = append(ids, p.ID)
+		}
+	}
+	values := map[string]store.PeerTelemetry{}
+	if s.rdb != nil {
+		pipe := s.rdb.Pipeline()
+		cmds := make(map[string]*redis.StringCmd, len(ids))
+		for _, session := range sessions {
+			for _, p := range session.Peers {
+				if p.GatewayID == "" || p.ID == "" {
+					continue
+				}
+				key := "bastio:telemetry:" + p.GatewayID + ":" + p.ID
+				cmds[p.ID] = pipe.Get(ctx, key)
+			}
+		}
+		if len(cmds) > 0 {
+			_, _ = pipe.Exec(ctx)
+		}
+		for id, cmd := range cmds {
+			if b, err := cmd.Bytes(); err == nil {
+				var v store.PeerTelemetry
+				if json.Unmarshal(b, &v) == nil {
+					values[id] = v
+				}
+			}
+		}
+	}
+	for i := range sessions {
+		for j := range sessions[i].Peers {
+			if v, exists := values[sessions[i].Peers[j].ID]; exists {
+				sessions[i].Peers[j].Telemetry = &v
+			}
+		}
+	}
+}
+
 // gatewayState returns the complete desired state of the authenticated
 // gateway: every live peer it must carry and the per-rule firewall policy of
 // each. An agent calls it on start (and after re-registering) to resync:
@@ -265,6 +373,7 @@ func (s *Server) gatewayState(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	type statePeer struct {
+		PeerID     string   `json:"peer_id"`
 		PublicKey  string   `json:"public_key"`
 		AssignedIP string   `json:"assigned_ip"`
 		AllowedIPs []string `json:"allowed_ips"`
@@ -282,7 +391,7 @@ func (s *Server) gatewayState(w http.ResponseWriter, r *http.Request) {
 			continue
 		}
 		resp.Peers = append(resp.Peers, statePeer{
-			PublicKey: ep.Peer.PublicKey, AssignedIP: ip.String(), AllowedIPs: peerAllowedIPs(ip),
+			PeerID: ep.Peer.ID, PublicKey: ep.Peer.PublicKey, AssignedIP: ip.String(), AllowedIPs: peerAllowedIPs(ip),
 		})
 		resp.Firewall = append(resp.Firewall, firewallPayload(ep.Peer.IP, ep.Peer.PublicKey, ep.Client))
 	}

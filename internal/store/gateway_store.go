@@ -463,12 +463,14 @@ func (s *GatewayStore) PeerGateway(ctx context.Context, publicKey string) (gatew
 
 // Command payloads shared by the API and the gateway agent.
 type PeerAddPayload struct {
+	PeerID     string   `json:"peer_id,omitempty"`
 	PublicKey  string   `json:"public_key"`
 	AssignedIP string   `json:"assigned_ip"`
 	AllowedIPs []string `json:"allowed_ips"`
 }
 
 type PeerRemovePayload struct {
+	PeerID    string `json:"peer_id,omitempty"`
 	PublicKey string `json:"public_key"`
 }
 

@@ -179,8 +179,8 @@ func TestGatewayStateEndpointScopesToGateway(t *testing.T) {
 		Subjects: policy.Subjects{Users: []string{"*"}}, Destinations: []string{"10.10.0.0/16"},
 		Ports: []int{443}, Protocols: []string{"tcp"}}}
 	ps.activePeers = []store.ActivePeer{
-		{SessionID: "s1", UserID: "u1", PublicKey: "k1", IP: "10.43.0.2/32", GatewayID: "gw-1", Posture: map[string]string{}},
-		{SessionID: "s2", UserID: "u2", PublicKey: "k2", IP: "10.44.0.2/32", GatewayID: "gw-2", Posture: map[string]string{}},
+		{ID: "11111111-1111-4111-8111-111111111111", SessionID: "s1", UserID: "u1", PublicKey: "k1", IP: "10.43.0.2/32", GatewayID: "gw-1", Posture: map[string]string{}},
+		{ID: "22222222-2222-4222-8222-222222222222", SessionID: "s2", UserID: "u2", PublicKey: "k2", IP: "10.44.0.2/32", GatewayID: "gw-2", Posture: map[string]string{}},
 		{SessionID: "s3", UserID: "u3", PublicKey: "k3", IP: "10.42.0.2/32", Posture: map[string]string{}},
 	}
 	gs := newFakeGatewayStore()
@@ -193,6 +193,7 @@ func TestGatewayStateEndpointScopesToGateway(t *testing.T) {
 
 	var state struct {
 		Peers []struct {
+			PeerID     string   `json:"peer_id"`
 			PublicKey  string   `json:"public_key"`
 			AssignedIP string   `json:"assigned_ip"`
 			AllowedIPs []string `json:"allowed_ips"`
@@ -212,7 +213,7 @@ func TestGatewayStateEndpointScopesToGateway(t *testing.T) {
 	if err := jsonDecode(resp, &state); err != nil {
 		t.Fatal(err)
 	}
-	if len(state.Peers) != 1 || state.Peers[0].PublicKey != "k1" || state.Peers[0].AssignedIP != "10.43.0.2" ||
+	if len(state.Peers) != 1 || state.Peers[0].PeerID != "11111111-1111-4111-8111-111111111111" || state.Peers[0].PublicKey != "k1" || state.Peers[0].AssignedIP != "10.43.0.2" ||
 		len(state.Peers[0].AllowedIPs) != 2 {
 		t.Fatalf("peers = %+v", state.Peers)
 	}
@@ -239,7 +240,7 @@ func TestSyncEmbeddedInstallsPeersAndFirewall(t *testing.T) {
 	ps.rules = []policy.Rule{{ID: "r1", Name: "all", Priority: 10, Effect: "allow", Enabled: true,
 		Subjects: policy.Subjects{Users: []string{"*"}}, Destinations: []string{"10.10.0.0/16"}}}
 	ps.activePeers = []store.ActivePeer{
-		{SessionID: "s1", UserID: "u1", PublicKey: "k1", IP: "10.42.0.2/32", Posture: map[string]string{}},
+		{ID: "11111111-1111-4111-8111-111111111111", SessionID: "s1", UserID: "u1", PublicKey: "k1", IP: "10.42.0.2/32", Posture: map[string]string{}},
 		{SessionID: "s2", UserID: "u2", PublicKey: "k2", IP: "10.43.0.2/32", GatewayID: "gw-1", Posture: map[string]string{}},
 	}
 	fw := &recordingFirewall{}
@@ -254,7 +255,7 @@ func TestSyncEmbeddedInstallsPeersAndFirewall(t *testing.T) {
 		t.Fatalf("embedded firewall sync = %+v", fw.synced)
 	}
 	peers := mgr.Peers()
-	if len(peers) != 1 || peers[0].PublicKey != "k1" || len(peers[0].AllowedIPs) != 2 {
+	if len(peers) != 1 || peers[0].ID != "11111111-1111-4111-8111-111111111111" || peers[0].PublicKey != "k1" || len(peers[0].AllowedIPs) != 2 {
 		t.Fatalf("embedded peers = %+v", peers)
 	}
 	// With nothing to carry it still installs the (empty) default-drop table.

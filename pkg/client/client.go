@@ -370,6 +370,11 @@ func (c *Client) GatewayReportTelemetry(ctx context.Context, token string, repor
 	return c.do(ctx, http.MethodPost, "/gateway/telemetry", token, report, nil)
 }
 
+// GatewayReportTelemetryBatch sends one bounded telemetry batch.
+func (c *Client) GatewayReportTelemetryBatch(ctx context.Context, token string, report GatewayTelemetry) error {
+	return c.GatewayReportTelemetry(ctx, token, report)
+}
+
 func (c *Client) GatewayCommands(ctx context.Context, token string, since int64) ([]GatewayCommand, error) {
 	var out []GatewayCommand
 	err := c.do(ctx, http.MethodGet, "/gateway/commands?since="+strconv.FormatInt(since, 10), token, nil, &out)

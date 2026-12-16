@@ -27,12 +27,19 @@ const (
 
 // wgctrlManager is the production Manager backed by wgctrl and netlink.
 type wgctrlManager struct {
-	iface   string
-	client  *wgctrl.Client
-	peerIDs map[wgtypes.Key]string
+	iface           string
+	client          wgctrlClient
+	peerIDs         map[wgtypes.Key]string
+	telemetryCursor int
 
 	mu     sync.Mutex
 	closed bool
+}
+
+type wgctrlClient interface {
+	Device(string) (*wgtypes.Device, error)
+	ConfigureDevice(string, wgtypes.Config) error
+	Close() error
 }
 
 // NewWgctrlManager opens a wgctrl client and makes sure the WireGuard
@@ -186,6 +193,7 @@ func (m *wgctrlManager) AddPeer(ctx context.Context, p Peer) error {
 	} else {
 		m.peerIDs[key] = p.ID
 	}
+	m.telemetryCursor = 0
 	return nil
 }
 
@@ -232,13 +240,16 @@ func (m *wgctrlManager) SyncPeers(ctx context.Context, peers []Peer) error {
 	for _, current := range dev.Peers {
 		active[current.PublicKey] = true
 	}
-	for key := range nextIDs {
+	for key := range want {
 		if !active[key] {
 			delete(nextIDs, key)
+		} else if oldID := m.peerIDs[key]; oldID != "" && nextIDs[key] == "" {
+			// State from an older control plane omitted peer IDs. Keep the
+			// existing mapping for a key that remains desired.
+			nextIDs[key] = oldID
 		} else if oldID := m.peerIDs[key]; oldID != "" && oldID != nextIDs[key] {
 			// Reset kernel counters before binding this key to a replacement row.
 			delete(nextIDs, key)
-			delete(want, key)
 			cfgs = append(cfgs, wgtypes.PeerConfig{PublicKey: key, Remove: true})
 			for _, p := range peers {
 				candidate, _ := parsePublicKey(p.PublicKey)
@@ -262,6 +273,7 @@ func (m *wgctrlManager) SyncPeers(ctx context.Context, peers []Peer) error {
 		}
 	}
 	m.peerIDs = nextIDs
+	m.telemetryCursor = 0
 	return nil
 }
 
@@ -295,12 +307,13 @@ func (m *wgctrlManager) RemovePeerByID(ctx context.Context, publicKey, peerID st
 	}
 	if peerID == "" || m.peerIDs[key] == peerID {
 		delete(m.peerIDs, key)
+		m.telemetryCursor = 0
 	}
 	return nil
 }
 
-// Telemetry snapshots current counters for identified peers only. A fixed
-// limit bounds memory and serialization; the caller can report another page.
+// Telemetry snapshots all identified peers, rotating the first page between
+// calls so a fixed server-side limit cannot starve later peers.
 func (m *wgctrlManager) Telemetry(ctx context.Context, limit int) ([]Telemetry, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
@@ -309,32 +322,79 @@ func (m *wgctrlManager) Telemetry(ctx context.Context, limit int) ([]Telemetry, 
 		return []Telemetry{}, nil
 	}
 	m.mu.Lock()
-	defer m.mu.Unlock()
 	if m.closed {
+		m.mu.Unlock()
 		return nil, errors.New("peer: manager is closed")
 	}
-	if err := ctx.Err(); err != nil {
-		return nil, err
+	ids := make(map[wgtypes.Key]string, len(m.peerIDs))
+	for k, id := range m.peerIDs {
+		ids[k] = id
 	}
+	cursor := m.telemetryCursor
+	m.mu.Unlock()
 	dev, err := m.client.Device(m.iface)
 	if err != nil {
 		return nil, fmt.Errorf("peer: inspect telemetry on %q: %w", m.iface, err)
 	}
-	return telemetryForPeers(dev.Peers, m.peerIDs, limit), nil
+	identifiedPeers := make([]wgtypes.Peer, 0, len(dev.Peers))
+	for _, p := range dev.Peers {
+		if ids[p.PublicKey] != "" {
+			identifiedPeers = append(identifiedPeers, p)
+		}
+	}
+	if len(identifiedPeers) == 0 {
+		m.mu.Lock()
+		m.telemetryCursor = 0
+		m.mu.Unlock()
+		return []Telemetry{}, nil
+	}
+	start := cursor % len(identifiedPeers)
+	result := telemetryPage(identifiedPeers, ids, limit, start)
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.closed {
+		return nil, errors.New("peer: manager is closed")
+	}
+	filtered := result[:0]
+	for _, sample := range result {
+		keep := false
+		for k, id := range ids {
+			if id == sample.PeerID && m.peerIDs[k] == id {
+				keep = true
+				break
+			}
+		}
+		if keep {
+			filtered = append(filtered, sample)
+		}
+	}
+	m.telemetryCursor = (start + min(limit, len(identifiedPeers))) % len(identifiedPeers)
+	return filtered, nil
 }
 
 func telemetryForPeers(peers []wgtypes.Peer, ids map[wgtypes.Key]string, limit int) []Telemetry {
+	return telemetryPage(peers, ids, limit, 0)
+}
+
+func telemetryPage(peers []wgtypes.Peer, ids map[wgtypes.Key]string, limit, start int) []Telemetry {
 	if limit <= 0 {
 		return []Telemetry{}
 	}
-	out := make([]Telemetry, 0, min(limit, len(peers)))
+	identified := make([]wgtypes.Peer, 0, len(peers))
 	for _, p := range peers {
-		if len(out) == limit {
-			break
+		if ids[p.PublicKey] != "" {
+			identified = append(identified, p)
 		}
+	}
+	if len(identified) == 0 {
+		return []Telemetry{}
+	}
+	start %= len(identified)
+	out := make([]Telemetry, 0, min(limit, len(identified)))
+	for i := 0; i < min(limit, len(identified)); i++ {
+		p := identified[(start+i)%len(identified)]
 		if id := ids[p.PublicKey]; id != "" {
-			out = append(out, Telemetry{PeerID: id, ReceiveBytes: p.ReceiveBytes,
-				TransmitBytes: p.TransmitBytes, LastHandshakeTime: p.LastHandshakeTime})
+			out = append(out, Telemetry{PeerID: id, ReceiveBytes: p.ReceiveBytes, TransmitBytes: p.TransmitBytes, LastHandshakeTime: p.LastHandshakeTime})
 		}
 	}
 	return out

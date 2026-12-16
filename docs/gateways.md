@@ -209,12 +209,14 @@ gateway that has a peer. Never clean up one peer and leave the remaining peers b
 
 | kind | payload | effect |
 |---|---|---|
-| `peer_add` | `public_key, assigned_ip, allowed_ips` | add a WireGuard peer |
-| `peer_remove` | `public_key` | remove a peer |
+| `peer_add` | `peer_id, public_key, assigned_ip, allowed_ips` | add a WireGuard peer and bind counters to the server row |
+| `peer_remove` | `peer_id, public_key` (`peer_id` optional for old control planes) | remove a peer; legacy commands still remove by key |
 | `firewall_apply` | `ip, public_key, grants[], denies[], v` | replace the client's entire nftables policy: each allow rule is a `grant`, each deny rule with a destination/port/protocol is a `deny` (`{priority, destinations, ports, protocols}`); `v` = 2 |
 | `firewall_remove` | `ip, public_key` | remove the client's rules/sets; **skipped** if the IP has been reassigned to another key (owner) |
 
 Each command carries a `gateway_id`: the control plane enqueues `peer_add`/`firewall_apply` for **each** gateway serving the session, and `peer_remove`/`firewall_remove` for **each** gateway during cleanup. The agent acks by `id` and fetches new commands after the `since` cursor. Unacked commands remain but will not be fetched again (`delivered_at` is set on ack).
+
+Gateway `GET /gateway/state` includes the database `peer_id` for every peer. Every 30 seconds, the agent reports identified peers in batches of at most 256 to `POST /gateway/telemetry`; the complete pass has a 3-second deadline and sequential requests (maximum concurrency 1), and a failed batch does not prevent later batches from being attempted. Counters are keyed by gateway and peer row (not public key/IP), ownership is checked against an active row before writing, and Redis snapshots expire after 90 seconds. Reports never include endpoints. Peers without IDs (legacy/resync state) remain configured but are omitted from telemetry; a legacy `peer_remove` without `peer_id` remains valid. The agent caps a collection pass at 65,536 peers, then resumes at the next offset on the next pass; fleets beyond this cap are covered over multiple passes.
 
 ### Grants/denies payload: bastiogw MUST be upgraded before enabling (no compatibility mode)
 

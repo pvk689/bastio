@@ -61,7 +61,7 @@ func (s *Server) ReleaseReapedLease(ctx context.Context, p store.ReapedPeer) {
 // reaperPeerCleanup tears down the data plane of a peer the reaper is about
 // to delete. A non-nil error keeps the row so the next pass retries.
 func (s *Server) reaperPeerCleanup(ctx context.Context, p store.ReapedPeer) error {
-	return s.teardownDataPlane(ctx, p.GatewayID, p.IP, p.PublicKey)
+	return s.teardownDataPlane(ctx, p.GatewayID, p.IP, p.PublicKey, p.ID)
 }
 
 // teardownDataPlane removes one peer from its data plane: peer_remove and
@@ -70,13 +70,17 @@ func (s *Server) reaperPeerCleanup(ctx context.Context, p store.ReapedPeer) erro
 // has been recycled meanwhile the removal does not touch the new client. A
 // failure to enqueue (or to run nft) is returned: the caller must keep the
 // peer row, and with it the lease, until the removal succeeds.
-func (s *Server) teardownDataPlane(ctx context.Context, gatewayID, ip, publicKey string) error {
+func (s *Server) teardownDataPlane(ctx context.Context, gatewayID, ip, publicKey string, peerIDs ...string) error {
+	peerID := ""
+	if len(peerIDs) > 0 {
+		peerID = peerIDs[0]
+	}
 	if gatewayID != "" {
 		if s.gateways == nil {
 			return nil
 		}
 		if err := s.gateways.Enqueue(ctx, gatewayID, "peer_remove",
-			store.PeerRemovePayload{PublicKey: publicKey}); err != nil {
+			store.PeerRemovePayload{PeerID: peerID, PublicKey: publicKey}); err != nil {
 			return fmt.Errorf("enqueue peer_remove: %w", err)
 		}
 		if err := s.gateways.Enqueue(ctx, gatewayID, "firewall_remove",
@@ -87,7 +91,13 @@ func (s *Server) teardownDataPlane(ctx context.Context, gatewayID, ip, publicKey
 	}
 	if s.manager != nil {
 		// Removing a peer that is already gone is not a failure.
-		if err := s.manager.RemovePeer(ctx, publicKey); err != nil {
+		var err error
+		if remover, ok := s.manager.(peer.IdentifiedPeerRemover); ok && peerID != "" {
+			err = remover.RemovePeerByID(ctx, publicKey, peerID)
+		} else {
+			err = s.manager.RemovePeer(ctx, publicKey)
+		}
+		if err != nil {
 			logSafeError("remove embedded peer", err)
 		}
 	}
@@ -124,11 +134,15 @@ func (s *Server) teardownPeers(ctx context.Context, sessionID string, peers []st
 	}
 	removable := make([]string, 0, len(peers))
 	for _, p := range peers {
-		if err := s.teardownDataPlane(ctx, p.GatewayID, p.IP, p.PublicKey); err != nil {
+		if err := s.teardownDataPlane(ctx, p.GatewayID, p.IP, p.PublicKey, p.ID); err != nil {
 			note(err)
 			continue
 		}
-		removable = append(removable, peerIPText(p.IP))
+		if p.ID != "" {
+			removable = append(removable, "id:"+p.ID)
+		} else {
+			removable = append(removable, peerIPText(p.IP))
+		}
 	}
 	deleted, err := s.store.DeletePeers(ctx, sessionID, removable)
 	if err != nil {

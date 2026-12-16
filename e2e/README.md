@@ -198,6 +198,7 @@ reports a skip notice when it is still missing, never a pass); otherwise it is a
 | Admin offline is not overwritten by heartbeat; deleting a gateway that still has peers is rejected | `gateway.sh` |
 | A gateway cannot ack another gateway's command; a failed apply is not acked | `gateway.sh` |
 | Rule `ports`/`protocols` go into the `firewall_apply` payload | `gateway.sh` |
+| `peer_id` in `peer_add` and `/gateway/state`, 530 telemetry samples split into <=256 batches including after failure, Redis TTL/ownership and missing/reused IDs | `gateway.sh`, `cmd/bastiogw/main_test.go`, `internal/api/telemetry_test.go` |
 | Changing a rule re-enqueues `firewall_apply` for active peers (no reconnect needed) | `gateway.sh` |
 | Enqueue `peer_add`/`firewall_apply`/`peer_remove`, embedded remainder | `gateway.sh` |
 | Reaper revokes expired sessions and removes peers | `ha.sh` |

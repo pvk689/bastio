@@ -332,6 +332,8 @@ Each item has a regression assertion in `e2e/` (except where a unit test is note
     to loosen invariants 0, 2, 4, 5, 8 above. (`e2e/gateway.sh`,
     `e2e/README.md`, the implementing agent's `internal/api/*_test.go`)
 
+14. **Telemetry**: gateway state and `peer_add` carry the real `peers.id`; reports batch at most 256 samples, use a 3-second full-pass deadline and sequential sends (concurrency 1), attempt later batches after errors, and cover all collected peers without tail starvation. The agent cap is 65,536 peers per pass; it rotates across passes. Samples are dropped if the copied key→peer-ID mapping changes during `Device`. Missing IDs in legacy state must not remove desired peers; ID-less `peer_remove` remains valid for upgrades. Snapshots live in shared Redis for 90 seconds only, keyed by gateway + peer row, and require active-row/gateway ownership validation before writing. Sessions telemetry is admin-only and optional/fail-soft. Never persist endpoints or couple telemetry failures to peer lifecycle. (`e2e/gateway.sh`, agent tests)
+
 ## 4. Workflow & verification
 
 ```bash

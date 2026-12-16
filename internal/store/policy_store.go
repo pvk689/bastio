@@ -496,7 +496,8 @@ func (s *PolicyStore) SetGroupMembers(ctx context.Context, groupID string, userI
 // gateway it belongs to (empty gateway fields mean the embedded local gateway).
 // AssignedIPv6 is derived from AssignedIP with the fixed peer ULA prefix.
 type SessionPeerInfo struct {
-	ID            string
+	ID            string         `json:"ID"`
+	Telemetry     *PeerTelemetry `json:"Telemetry,omitempty"`
 	PublicKey     string
 	AssignedIP    string
 	AssignedIPv6  string
@@ -505,6 +506,41 @@ type SessionPeerInfo struct {
 	GatewayRegion string
 	GatewayStatus string
 	CreatedAt     time.Time
+}
+
+type PeerTelemetry struct {
+	RXBytes         int64      `json:"RXBytes"`
+	TXBytes         int64      `json:"TXBytes"`
+	LastHandshakeAt *time.Time `json:"LastHandshakeAt"`
+	ObservedAt      time.Time  `json:"ObservedAt"`
+}
+
+type TelemetryOwner struct {
+	PeerID, GatewayID string
+	Active            bool
+}
+
+func (s *PolicyStore) PeerTelemetryOwners(ctx context.Context, gatewayID string, ids []string) (map[string]TelemetryOwner, error) {
+	if len(ids) == 0 {
+		return map[string]TelemetryOwner{}, nil
+	}
+	rows, err := s.db.Query(ctx, `SELECT p.id::text, COALESCE(p.gateway_id::text,''),
+	       (ss.revoked_at IS NULL AND ss.expires_at > now() AND u.status = 'active')
+	FROM peers p JOIN sessions ss ON ss.id=p.session_id JOIN users u ON u.id=ss.user_id
+	WHERE p.id=ANY($2::uuid[]) AND p.gateway_id=$1::uuid`, gatewayID, ids)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := make(map[string]TelemetryOwner, len(ids))
+	for rows.Next() {
+		var v TelemetryOwner
+		if err := rows.Scan(&v.PeerID, &v.GatewayID, &v.Active); err != nil {
+			return nil, err
+		}
+		out[v.PeerID] = v
+	}
+	return out, rows.Err()
 }
 
 type SessionRow struct {
@@ -581,8 +617,8 @@ const sessionSelect = `
 	       s.revoked_at IS NOT NULL, s.revoked_at,
 	       COALESCE(p.assigned_ip::text,''), s.policy_version,
 	       COALESCE((
-	         SELECT json_agg(json_build_object(
-	           'ID', pp.id::text,
+		         SELECT json_agg(json_build_object(
+		           'ID', pp.id::text,
 	           'PublicKey', pp.public_key,
 	           'AssignedIP', pp.assigned_ip::text,
 	           'GatewayID', COALESCE(pp.gateway_id::text,''),
@@ -703,7 +739,7 @@ func (s *PolicyStore) SessionsPage(ctx context.Context, f SessionPageFilter) (Se
 	query := `SELECT s.id::text, s.user_id::text, u.email, COALESCE(u.display_name,''),
 	 u.status::text, s.issued_at, s.expires_at, s.revoked_at IS NOT NULL, s.revoked_at,
 	 COALESCE(p.assigned_ip::text,''), s.policy_version,
-	 COALESCE((SELECT json_agg(json_build_object('ID',pp.id::text,'PublicKey',pp.public_key,'AssignedIP',pp.assigned_ip::text,'GatewayID',COALESCE(g.id::text,''),'GatewayName',COALESCE(g.name,''),'GatewayRegion',COALESCE(g.region,''),'GatewayStatus',COALESCE(g.status,''),'CreatedAt',pp.created_at) ORDER BY pp.created_at,pp.id) FROM peers pp LEFT JOIN gateways g ON g.id=pp.gateway_id WHERE pp.session_id=s.id),'[]'::json)::text
+		 COALESCE((SELECT json_agg(json_build_object('ID',pp.id::text,'PublicKey',pp.public_key,'AssignedIP',pp.assigned_ip::text,'GatewayID',COALESCE(g.id::text,''),'GatewayName',COALESCE(g.name,''),'GatewayRegion',COALESCE(g.region,''),'GatewayStatus',COALESCE(g.status,''),'CreatedAt',pp.created_at) ORDER BY pp.created_at,pp.id) FROM peers pp LEFT JOIN gateways g ON g.id=pp.gateway_id WHERE pp.session_id=s.id),'[]'::json)::text
 		 FROM sessions s JOIN users u ON u.id=s.user_id LEFT JOIN peers p ON p.id=s.peer_id` + where + ` AND ($6::timestamptz IS NULL OR (s.issued_at,s.id)<($6::timestamptz,NULLIF($7,'')::uuid)) ORDER BY s.issued_at DESC,s.id DESC LIMIT $8`
 	var cursor any
 	if !f.BeforeIssuedAt.IsZero() {
@@ -835,6 +871,7 @@ func (s *PolicyStore) LeasesBySessionID(ctx context.Context, sessionID string) (
 // after a policy change. Groups and posture are the trusted IdP values from
 // users/groups, never client-supplied headers.
 type ActivePeer struct {
+	ID        string
 	SessionID string
 	UserID    string
 	PublicKey string
@@ -855,7 +892,7 @@ type ActivePeer struct {
 // of waiting for the client to reconnect.
 func (s *PolicyStore) ActivePeers(ctx context.Context) ([]ActivePeer, error) {
 	rows, err := s.db.Query(ctx, `
-		SELECT s.id::text, s.user_id::text, p.public_key, p.assigned_ip::text,
+		SELECT s.id::text, s.user_id::text, p.id::text, p.public_key, p.assigned_ip::text,
 		       COALESCE(p.gateway_id::text, ''),
 		       COALESCE(array_agg(g.name) FILTER (WHERE g.name IS NOT NULL), '{}'::text[]),
 		       COALESCE(u.device_posture, '{}'::jsonb),
@@ -866,7 +903,7 @@ func (s *PolicyStore) ActivePeers(ctx context.Context) ([]ActivePeer, error) {
 		LEFT JOIN user_groups ug ON ug.user_id = s.user_id
 		LEFT JOIN "groups" g ON g.id = ug.group_id
 		WHERE s.revoked_at IS NULL AND (s.expires_at IS NULL OR s.expires_at > now())
-		GROUP BY s.id, s.user_id, p.public_key, p.assigned_ip, p.gateway_id, u.device_posture,
+		GROUP BY s.id, s.user_id, p.id, p.public_key, p.assigned_ip, p.gateway_id, u.device_posture,
 		         s.expires_at, p.fw_digest
 		ORDER BY s.issued_at`)
 	if err != nil {
@@ -877,7 +914,7 @@ func (s *PolicyStore) ActivePeers(ctx context.Context) ([]ActivePeer, error) {
 	for rows.Next() {
 		var p ActivePeer
 		var posture []byte
-		if err := rows.Scan(&p.SessionID, &p.UserID, &p.PublicKey, &p.IP,
+		if err := rows.Scan(&p.SessionID, &p.UserID, &p.ID, &p.PublicKey, &p.IP,
 			&p.GatewayID, &p.Groups, &posture, &p.ExpiresAt, &p.FwDigest); err != nil {
 			return nil, err
 		}
@@ -1050,6 +1087,7 @@ func (s *PolicyStore) PeerBySessionID(ctx context.Context, sessionID string) (pu
 // the embedded local gateway; every profile shares the client's public key
 // but has its own IP lease from that gateway's subnet.
 type SessionPeer struct {
+	ID        string
 	PublicKey string
 	IP        string
 	GatewayID string
@@ -1062,7 +1100,7 @@ type SessionPeer struct {
 // command is left behind.
 func (s *PolicyStore) PeersBySessionID(ctx context.Context, sessionID string) ([]SessionPeer, error) {
 	rows, err := s.db.Query(ctx, `
-		SELECT public_key, assigned_ip::text, COALESCE(gateway_id::text, '')
+		SELECT id::text, public_key, assigned_ip::text, COALESCE(gateway_id::text, '')
 		FROM peers WHERE session_id = $1::uuid
 		ORDER BY created_at, id`, sessionID)
 	if err != nil {
@@ -1072,7 +1110,7 @@ func (s *PolicyStore) PeersBySessionID(ctx context.Context, sessionID string) ([
 	var out []SessionPeer
 	for rows.Next() {
 		var p SessionPeer
-		if err := rows.Scan(&p.PublicKey, &p.IP, &p.GatewayID); err != nil {
+		if err := rows.Scan(&p.ID, &p.PublicKey, &p.IP, &p.GatewayID); err != nil {
 			return nil, err
 		}
 		out = append(out, p)
@@ -1127,10 +1165,19 @@ func (s *PolicyStore) DeletePeers(ctx context.Context, sessionID string, ips []s
 	if len(ips) == 0 {
 		return nil, nil
 	}
+	peerIDs := make([]string, 0, len(ips))
+	legacyIPs := make([]string, 0, len(ips))
+	for _, value := range ips {
+		if strings.HasPrefix(value, "id:") {
+			peerIDs = append(peerIDs, strings.TrimPrefix(value, "id:"))
+		} else {
+			legacyIPs = append(legacyIPs, value)
+		}
+	}
 	rows, err := s.db.Query(ctx, `
 		DELETE FROM peers
-		WHERE session_id = $1::uuid AND assigned_ip = ANY($2::inet[])
-		RETURNING public_key, assigned_ip::text, COALESCE(gateway_id::text, '')`, sessionID, ips)
+		WHERE session_id = $1::uuid AND (id = ANY($2::uuid[]) OR assigned_ip = ANY($3::inet[]))
+		RETURNING id::text, public_key, assigned_ip::text, COALESCE(gateway_id::text, '')`, sessionID, peerIDs, legacyIPs)
 	if err != nil {
 		return nil, err
 	}
@@ -1138,7 +1185,7 @@ func (s *PolicyStore) DeletePeers(ctx context.Context, sessionID string, ips []s
 	var out []SessionPeer
 	for rows.Next() {
 		var p SessionPeer
-		if err := rows.Scan(&p.PublicKey, &p.IP, &p.GatewayID); err != nil {
+		if err := rows.Scan(&p.ID, &p.PublicKey, &p.IP, &p.GatewayID); err != nil {
 			return nil, err
 		}
 		out = append(out, p)

@@ -74,6 +74,7 @@ func TestAdminSessionsExposesUserPeersAndRevocation(t *testing.T) {
 			ID: "peer-1", PublicKey: "pubkey-1", AssignedIP: "10.42.0.2",
 			AssignedIPv6: "fd00:7670:6e00::a2a:2", GatewayID: "gw-1",
 			GatewayName: "dev-gw", GatewayRegion: "eu", GatewayStatus: "online", CreatedAt: now,
+			Telemetry: &store.PeerTelemetry{RXBytes: 12, TXBytes: 34, ObservedAt: now},
 		}, {
 			ID: "peer-2", PublicKey: "pubkey-1", AssignedIP: "10.43.0.2",
 			AssignedIPv6: "fd00:7670:6e00::a2b:2",
@@ -106,6 +107,10 @@ func TestAdminSessionsExposesUserPeersAndRevocation(t *testing.T) {
 	if first["AssignedIPv6"] != "fd00:7670:6e00::a2a:2" || first["GatewayName"] != "dev-gw" ||
 		first["GatewayStatus"] != "online" || first["PublicKey"] != "pubkey-1" {
 		t.Fatalf("session peer shape = %v", first)
+	}
+	telemetry, ok := first["Telemetry"].(map[string]any)
+	if !ok || telemetry["RXBytes"] != float64(12) || telemetry["TXBytes"] != float64(34) {
+		t.Fatalf("optional telemetry missing: %v", first)
 	}
 	if ps.limitSeen != 120 {
 		t.Fatalf("limit passed to store = %d, want 120", ps.limitSeen)

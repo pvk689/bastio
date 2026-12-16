@@ -34,6 +34,67 @@ func TestTelemetryForPeersRequiresServerIDAndBoundsBatch(t *testing.T) {
 	}
 }
 
+type telemetryWGClient struct{ peers []wgtypes.Peer }
+
+func (c *telemetryWGClient) Device(string) (*wgtypes.Device, error) {
+	return &wgtypes.Device{Peers: c.peers}, nil
+}
+func (*telemetryWGClient) ConfigureDevice(string, wgtypes.Config) error { return nil }
+func (*telemetryWGClient) Close() error                                 { return nil }
+
+func TestProductionTelemetryCursorPrioritizesUnvisitedTail(t *testing.T) {
+	peers := make([]wgtypes.Peer, 530)
+	ids := make(map[wgtypes.Key]string, len(peers))
+	for i := range peers {
+		b := make([]byte, wgtypes.KeyLen)
+		b[0], b[1] = byte(i>>8), byte(i)
+		key, err := wgtypes.NewKey(b)
+		if err != nil {
+			t.Fatal(err)
+		}
+		peers[i] = wgtypes.Peer{PublicKey: key}
+		ids[key] = fmt.Sprintf("peer-%d", i)
+	}
+	m := &wgctrlManager{iface: "wg-test", client: &telemetryWGClient{peers: peers}, peerIDs: ids}
+	seen := map[string]bool{}
+	first, err := m.Telemetry(context.Background(), 256)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, s := range first {
+		seen[s.PeerID] = true
+	}
+	// Simulate the caller's 3-second pass deadline expiring before another
+	// 256-entry page is attempted. The next pass must resume at the tail.
+	second, err := m.Telemetry(context.Background(), 256)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, s := range second {
+		if seen[s.PeerID] {
+			t.Fatalf("peer repeated before tail: %s", s.PeerID)
+		}
+		seen[s.PeerID] = true
+	}
+	third, err := m.Telemetry(context.Background(), 256)
+	if err != nil {
+		t.Fatal(err)
+	}
+	newTail := 0
+	for _, s := range third {
+		if !seen[s.PeerID] {
+			newTail++
+		}
+		seen[s.PeerID] = true
+	}
+	if len(first) != 256 || len(second) != 256 || len(third) != 256 || newTail != 18 {
+		t.Fatalf("production cursor page sizes = %d/%d/%d", len(first), len(second), len(third))
+	}
+	if len(seen) != len(peers) {
+		t.Fatalf("production cursor covered %d/%d", len(seen), len(peers))
+	}
+}
+
 // roundTripHook counts client commands, not the redis.call() invocations made
 // inside a Lua script: the latter are server-side and cost no extra RTT.
 type roundTripHook struct{ n int }

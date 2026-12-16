@@ -225,6 +225,8 @@ GW_PEER_PAYLOAD=$(e2e_sql "SELECT payload::text FROM gateway_commands WHERE kind
 e2e_assert "peer_add also allows the derived IPv6 address" python3 -c \
   'import json,sys; p=json.loads(sys.stdin.read()); assert any(x.startswith("fd00:") and x.endswith("/128") for x in p.get("allowed_ips", []))' \
   <<<"$GW_PEER_PAYLOAD"
+e2e_assert "peer_add carries the DB peer row ID" python3 -c \
+  'import json,sys; p=json.loads(sys.stdin.read()); assert len(p.get("peer_id", "")) == 36' <<<"$GW_PEER_PAYLOAD"
 e2e_assert "commands acked" test "$(e2e_sql "SELECT count(*) FROM gateway_commands WHERE delivered_at IS NOT NULL;")" -ge 4
 e2e_assert "peer bound to a remote gateway" test "$(e2e_sql "SELECT count(*) FROM peers WHERE gateway_id IS NOT NULL;")" -ge 1
 
@@ -252,8 +254,12 @@ GW2_TOKEN=$(tr -d '\n' <"$E2E_BIN/sg-2.token")
 GW1_TOKEN=$(tr -d '\n' <"$E2E_BIN/sg-1.token")
 STATE2=$(curl -fsS -H "Authorization: Bearer $GW2_TOKEN" "$BASTIO_API_URL/gateway/state")
 e2e_assert "state lists the live peer with its derived IPv6 AllowedIP" python3 -c \
-  'import json,sys; d=json.loads(sys.stdin.read()); p=d["peers"]; assert len(p)==1 and p[0]["public_key"] and p[0]["assigned_ip"].startswith("10.44.") and any(x.startswith("fd00:") for x in p[0]["allowed_ips"])' \
+  'import json,sys; d=json.loads(sys.stdin.read()); p=d["peers"]; assert len(p)==1 and len(p[0].get("peer_id", ""))==36 and p[0]["public_key"] and p[0]["assigned_ip"].startswith("10.44.") and any(x.startswith("fd00:") for x in p[0]["allowed_ips"])' \
   <<<"$STATE2"
+STATE2_PEER_ID=$(python3 -c 'import json,sys; print(json.load(sys.stdin)["peers"][0]["peer_id"])' <<<"$STATE2")
+e2e_assert "telemetry accepts the matching active gateway row" \
+  test "$(curl -s -o /dev/null -w '%{http_code}' -X POST -H "Authorization: Bearer $GW2_TOKEN" -H 'Content-Type: application/json' -d "{\"v\":1,\"peers\":[{\"peer_id\":\"$STATE2_PEER_ID\",\"rx_bytes\":123,\"tx_bytes\":456}]}" "$BASTIO_API_URL/gateway/telemetry")" = 200
+e2e_assert "telemetry snapshot has 90 second TTL" test "$(e2e_redis TTL "bastio:telemetry:$(e2e_sql "SELECT gateway_id::text FROM peers WHERE id='$STATE2_PEER_ID';"):$STATE2_PEER_ID")" -le 90
 e2e_assert "state carries the CURRENT per-rule firewall (new ports, owner key)" python3 -c \
   'import json,sys; d=json.loads(sys.stdin.read()); f=d["firewall"]; assert len(f)==1 and f[0]["v"]==2 and f[0]["ip"]==d["peers"][0]["assigned_ip"] and f[0]["public_key"]==d["peers"][0]["public_key"] and f[0]["grants"][0]["ports"]==[44443]' \
   <<<"$STATE2"

@@ -55,6 +55,7 @@ const (
 	maxRecoverAttempts = 3
 	telemetryInterval  = 30 * time.Second
 	telemetryTimeout   = 3 * time.Second
+	maxTelemetryPeers  = 65536 // larger installations are collected over rotating passes
 )
 
 // apiStatus extracts the HTTP status from the shared client's error type.
@@ -504,13 +505,12 @@ func apply(ctx context.Context, cmd client.GatewayCommand, manager peer.Manager,
 		if err := json.Unmarshal(cmd.Payload, &p); err != nil {
 			return err
 		}
-		if p.PeerID == "" {
-			return manager.RemovePeer(ctx, p.PublicKey)
-		}
 		if remover, ok := manager.(peer.IdentifiedPeerRemover); ok {
 			return remover.RemovePeerByID(ctx, p.PublicKey, p.PeerID)
 		}
-		return fmt.Errorf("peer_remove with peer_id requires identified peer remover")
+		// Older manager implementations remove by key; preserve compatibility
+		// for valid legacy commands that predate peer row IDs.
+		return manager.RemovePeer(ctx, p.PublicKey)
 	case "firewall_apply":
 		var p firewallPayload
 		if err := json.Unmarshal(cmd.Payload, &p); err != nil {
@@ -618,10 +618,10 @@ func reportGatewayTelemetry(ctx context.Context, c *client.Client, token string,
 }
 
 func reportGatewayTelemetryWithClient(ctx context.Context, c gatewayTelemetryReporter, token string,
-	manager peer.Manager, source peer.TelemetrySource) {
+	_ peer.Manager, source peer.TelemetrySource) {
 	reportCtx, cancel := context.WithTimeout(ctx, telemetryTimeout)
 	defer cancel()
-	samples, err := source.Telemetry(reportCtx, client.MaxGatewayTelemetryPeers)
+	samples, err := source.Telemetry(reportCtx, maxTelemetryPeers)
 	if err != nil || len(samples) == 0 {
 		return
 	}
@@ -634,14 +634,24 @@ func reportGatewayTelemetryWithClient(ctx context.Context, c gatewayTelemetryRep
 			ReceiveBytes: sample.ReceiveBytes, TransmitBytes: sample.TransmitBytes,
 			LastHandshakeTime: sample.LastHandshakeTime})
 	}
-	if len(peers) == 0 {
-		return
+	for len(peers) > 0 && reportCtx.Err() == nil {
+		n := min(client.MaxGatewayTelemetryPeers, len(peers))
+		batch := client.GatewayTelemetry{ProtocolVersion: 1, Peers: peers[:n]}
+		if batchClient, ok := c.(gatewayTelemetryBatchReporter); ok {
+			_ = batchClient.GatewayReportTelemetryBatch(reportCtx, token, batch)
+		} else {
+			_ = c.GatewayReportTelemetry(reportCtx, token, batch)
+		}
+		peers = peers[n:]
 	}
-	_ = c.GatewayReportTelemetry(reportCtx, token, client.GatewayTelemetry{ProtocolVersion: 1, Peers: peers})
 }
 
 type gatewayTelemetryReporter interface {
 	GatewayReportTelemetry(context.Context, string, client.GatewayTelemetry) error
+}
+
+type gatewayTelemetryBatchReporter interface {
+	GatewayReportTelemetryBatch(context.Context, string, client.GatewayTelemetry) error
 }
 
 func reportGatewayTelemetryBounded(ctx context.Context, c *client.Client, token string, manager peer.Manager) {

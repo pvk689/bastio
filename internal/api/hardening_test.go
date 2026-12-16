@@ -204,6 +204,17 @@ func (m *memStore) ActivePeers(context.Context) ([]store.ActivePeer, error) {
 	}
 	return out, nil
 }
+func (m *memStore) PeerTelemetryOwners(ctx context.Context, gatewayID string, ids []string) (map[string]store.TelemetryOwner, error) {
+	out := make(map[string]store.TelemetryOwner, len(ids))
+	for _, id := range ids {
+		for _, p := range m.activePeers {
+			if p.ID == id && p.GatewayID == gatewayID {
+				out[id] = store.TelemetryOwner{PeerID: id, GatewayID: gatewayID, Active: true}
+			}
+		}
+	}
+	return out, nil
+}
 func (m *memStore) RevokeSession(_ context.Context, id string) error {
 	m.revoked = append(m.revoked, id)
 	return m.revokeErr
@@ -282,7 +293,7 @@ func (m *memStore) InsertPeer(_ context.Context, publicKey, ip, sessionID, gatew
 	} else if m.insertErr != nil {
 		return "", m.insertErr
 	}
-	p := store.SessionPeer{PublicKey: publicKey, IP: ip, GatewayID: gatewayID}
+	p := store.SessionPeer{ID: "peer-1", PublicKey: publicKey, IP: ip, GatewayID: gatewayID}
 	m.inserted = append(m.inserted, p)
 	m.sessionPeers[sessionID] = append(m.sessionPeers[sessionID], p)
 	m.keyOwners[publicKey] = sessionID
@@ -297,8 +308,9 @@ func (m *memStore) DeletePeers(_ context.Context, sessionID string, ips []string
 	for _, p := range rows {
 		matched := false
 		for _, ip := range ips {
-			a, b := parsePeerIP(ip), parsePeerIP(p.IP)
-			if a != nil && b != nil && a.Equal(b) {
+			if strings.HasPrefix(ip, "id:") {
+				matched = p.ID == strings.TrimPrefix(ip, "id:")
+			} else if a, b := parsePeerIP(ip), parsePeerIP(p.IP); a != nil && b != nil && a.Equal(b) {
 				matched = true
 			}
 		}

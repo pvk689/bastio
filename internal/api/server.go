@@ -134,6 +134,10 @@ type GatewayStore interface {
 	Delete(ctx context.Context, id string) error
 }
 
+type telemetryOwnershipStore interface {
+	PeerTelemetryOwners(context.Context, string, []string) (map[string]store.TelemetryOwner, error)
+}
+
 var (
 	_ Store        = (*store.PolicyStore)(nil)
 	_ GatewayStore = (*store.GatewayStore)(nil)
@@ -234,6 +238,7 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("GET /policy/stream", s.streamPolicy)
 	mux.HandleFunc("POST /gateway/register", s.gatewayRegister)
 	mux.HandleFunc("POST /gateway/heartbeat", s.gatewayHeartbeat)
+	mux.HandleFunc("POST /gateway/telemetry", s.gatewayTelemetry)
 	mux.HandleFunc("GET /gateway/state", s.gatewayState)
 	mux.HandleFunc("GET /gateway/commands", s.gatewayCommands)
 	mux.HandleFunc("POST /gateway/commands/ack", s.gatewayAck)
@@ -283,6 +288,25 @@ func decode(r *http.Request, dst any) error {
 	defer r.Body.Close()
 	if err := json.NewDecoder(io.LimitReader(r.Body, 1<<20)).Decode(dst); err != nil {
 		return fmt.Errorf("invalid JSON: %w", err)
+	}
+	return nil
+}
+
+func decodeLimit(r *http.Request, dst any, limit int64) error {
+	defer r.Body.Close()
+	data, err := io.ReadAll(io.LimitReader(r.Body, limit+1))
+	if err != nil {
+		return err
+	}
+	if int64(len(data)) > limit {
+		return errors.New("request body too large")
+	}
+	decoder := json.NewDecoder(strings.NewReader(string(data)))
+	if err := decoder.Decode(dst); err != nil {
+		return err
+	}
+	if decoder.Decode(new(any)) != io.EOF {
+		return errors.New("trailing JSON data")
 	}
 	return nil
 }
@@ -663,9 +687,12 @@ func (s *Server) createSession(w http.ResponseWriter, r *http.Request) {
 				return
 			}
 			pending = ip
-			_, err = s.store.InsertPeer(r.Context(), key.String(), ip.String(),
+			peerRowID, insertErr := s.store.InsertPeer(r.Context(), key.String(), ip.String(),
 				sessionID, gatewayID, decision.Version)
+			err = insertErr
 			if err == nil {
+				// Keep the actual row ID for data-plane provisioning and telemetry.
+				inserted = append(inserted, store.SessionPeer{ID: peerRowID, PublicKey: key.String(), IP: ip.String(), GatewayID: gatewayID})
 				break
 			}
 			var pgErr *pgconn.PgError
@@ -699,8 +726,7 @@ func (s *Server) createSession(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		pending = nil
-		inserted = append(inserted, store.SessionPeer{
-			PublicKey: key.String(), IP: ip.String(), GatewayID: gatewayID})
+		peerRowID := inserted[len(inserted)-1].ID
 
 		// The server must accept the derived IPv6 source too, otherwise
 		// WireGuard drops IPv6 packets before the ip6 table can enforce policy.
@@ -713,7 +739,7 @@ func (s *Server) createSession(w http.ResponseWriter, r *http.Request) {
 
 		if plan.gateway != nil {
 			if err := s.gateways.Enqueue(r.Context(), gatewayID, "peer_add", store.PeerAddPayload{
-				PublicKey: key.String(), AssignedIP: ip.String(), AllowedIPs: allowedPeerIPs,
+				PeerID: peerRowID, PublicKey: key.String(), AssignedIP: ip.String(), AllowedIPs: allowedPeerIPs,
 			}); err != nil {
 				rollback()
 				logSafeError("api gateway_error", err)
@@ -730,7 +756,7 @@ func (s *Server) createSession(w http.ResponseWriter, r *http.Request) {
 		} else {
 			if s.manager != nil {
 				if err := s.manager.AddPeer(r.Context(), peer.Peer{
-					PublicKey: key.String(), AssignedIP: ip, AllowedIPs: allowedPeerIPs,
+					ID: peerRowID, PublicKey: key.String(), AssignedIP: ip, AllowedIPs: allowedPeerIPs,
 				}); err != nil {
 					rollback()
 					logSafeError("api wireguard_error", err)
@@ -1201,7 +1227,7 @@ func (s *Server) SyncEmbedded(ctx context.Context) error {
 			continue
 		}
 		wgPeers = append(wgPeers, peer.Peer{
-			PublicKey: ep.Peer.PublicKey, AssignedIP: ip, AllowedIPs: peerAllowedIPs(ip),
+			ID: ep.Peer.ID, PublicKey: ep.Peer.PublicKey, AssignedIP: ip, AllowedIPs: peerAllowedIPs(ip),
 		})
 	}
 	if err := s.firewall.Sync(ctx, policies); err != nil {
@@ -1398,6 +1424,7 @@ func (s *Server) adminSessions(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusInternalServerError, "store_error", "could not load sessions")
 		return
 	}
+	s.enrichSessionTelemetry(r.Context(), sessions)
 	writeJSON(w, http.StatusOK, sessions)
 }
 
@@ -1467,6 +1494,7 @@ func (s *Server) adminSessionsPage(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusInternalServerError, "store_error", "could not load sessions")
 		return
 	}
+	s.enrichSessionTelemetry(r.Context(), page.Items)
 	writeJSON(w, http.StatusOK, map[string]any{"items": page.Items, "has_more": page.HasMore, "next_before": page.NextIssuedAt, "next_before_id": page.NextID, "total": page.Total, "filtered": page.Filtered, "counts": map[string]int{"active": page.Active, "expired": page.Expired, "revoked": page.Revoked}, "filtered_counts": map[string]int{"active": page.FilteredActive, "expired": page.FilteredExpired, "revoked": page.FilteredRevoked}})
 }
 

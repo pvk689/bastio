@@ -41,6 +41,38 @@ func TestGatewayTelemetryReportUsesOnlyIdentifiedSamples(t *testing.T) {
 	}
 }
 
+func TestGatewayTelemetrySendsAllBatchesAfterFailure(t *testing.T) {
+	reporter := &batchTelemetryReporter{failFirst: true}
+	samples := make([]peer.Telemetry, 530)
+	for i := range samples {
+		samples[i].PeerID = fmt.Sprintf("peer-%d", i)
+	}
+	source := telemetryTestSource{FakeManager: peer.NewFakeManager(), samples: samples}
+	reportGatewayTelemetryWithClient(context.Background(), reporter, "identity", source, source)
+	if len(reporter.sizes) != 3 || reporter.sizes[0] != 256 || reporter.sizes[1] != 256 || reporter.sizes[2] != 18 {
+		t.Fatalf("batch sizes = %v", reporter.sizes)
+	}
+	if reporter.received != 530 {
+		t.Fatalf("samples reported after injected failure = %d, want 530", reporter.received)
+	}
+}
+
+type batchTelemetryReporter struct {
+	failFirst bool
+	sizes     []int
+	received  int
+}
+
+func (r *batchTelemetryReporter) GatewayReportTelemetry(_ context.Context, _ string, report client.GatewayTelemetry) error {
+	r.sizes = append(r.sizes, len(report.Peers))
+	r.received += len(report.Peers)
+	if r.failFirst {
+		r.failFirst = false
+		return fmt.Errorf("injected failure")
+	}
+	return nil
+}
+
 func TestGatewayDeviceConfigUsesRegisteredKey(t *testing.T) {
 	key, err := wgtypes.GeneratePrivateKey()
 	if err != nil {
