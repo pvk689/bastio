@@ -145,6 +145,13 @@ func TestAdminLoginIssuesJWTForAllowlistedEmail(t *testing.T) {
 	if out["user_id"] != "u1" || out["email"] != "admin@example.com" {
 		t.Fatalf("unexpected login identity: %v", out)
 	}
+	if len(ps.audits) != 1 || ps.audits[0] != "auth.login" || ps.auditActors[0] != "u1" {
+		t.Fatalf("admin login success audit actions=%v actors=%v", ps.audits, ps.auditActors)
+	}
+	meta := ps.auditMetas[0]
+	if meta["context"] != "ui" || meta["outcome"] != "success" || meta["reason"] != "authenticated" || meta["via"] != nil {
+		t.Fatalf("unexpected admin login audit metadata %#v", meta)
+	}
 	if out["expires_in"] != float64(3600) {
 		t.Fatalf("expires_in = %v, want 3600", out["expires_in"])
 	}
@@ -198,6 +205,22 @@ func TestAdminLoginRejectsNonAllowlistedEmailAndBadCode(t *testing.T) {
 			}
 			if tc.want != http.StatusOK && out["access_token"] != nil {
 				t.Fatalf("rejected login issued a token: %v", out)
+			}
+			shouldAudit := tc.want == http.StatusOK || tc.name == "not allowlisted" || tc.name == "cli context code" || tc.name == "invalid code"
+			if len(ps.audits) != map[bool]int{true: 1, false: 0}[shouldAudit] {
+				t.Fatalf("unexpected audit presence: actions=%v", ps.audits)
+			}
+			if shouldAudit && ps.auditMetas[0]["outcome"] != map[bool]string{true: "success", false: "failure"}[tc.want == http.StatusOK] {
+				t.Fatalf("login outcome not audited: actions=%v metadata=%v", ps.audits, ps.auditMetas)
+			}
+			if tc.name == "not allowlisted" && ps.auditActors[0] != "u1" {
+				t.Fatalf("verified rejected actor missing from audit: %v", ps.auditActors)
+			}
+			if tc.name == "invalid code" && ps.auditActors[0] != "" {
+				t.Fatalf("unknown actor should remain null: %v", ps.auditActors)
+			}
+			if tc.name == "cli context code" && ps.auditActors[0] != "u1" {
+				t.Fatalf("verified CLI-context identity should be actor: %v", ps.auditActors)
 			}
 		})
 	}

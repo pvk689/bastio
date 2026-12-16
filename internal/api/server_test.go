@@ -122,7 +122,7 @@ func TestAuthGoogleStartRedirectsToIssuer(t *testing.T) {
 
 func TestAuthGoogleCallbackRendersCLICode(t *testing.T) {
 	a := &fakeAuth{finish: &auth.LoginResult{
-		User:    &auth.Identity{Email: "alice@example.com"},
+		User:    &auth.Identity{UserID: "verified-user", Email: "alice@example.com"},
 		Context: auth.ContextCLI, Code: "ABCD-EFGH",
 	}}
 	ts := newTestServer(t, a)
@@ -149,6 +149,7 @@ func TestAuthGoogleCallbackRendersCLICode(t *testing.T) {
 	if resp.Header.Get("Cache-Control") != "no-store" {
 		t.Fatal("the code page must not be cached")
 	}
+	// Use a store-backed server below for audit assertions; this test focuses on the handoff.
 }
 
 func TestAuthGoogleCallbackUIRedirects(t *testing.T) {
@@ -210,6 +211,51 @@ func TestLoginEndpoint(t *testing.T) {
 	resp, _ = postJSON(t, ts.URL+"/auth/login", `{}`)
 	if resp.StatusCode != http.StatusBadRequest {
 		t.Fatalf("missing code: status %d, want 400", resp.StatusCode)
+	}
+}
+
+func TestLoginAuditOutcomesAndAuditFailureIsBestEffort(t *testing.T) {
+	ms := newMemStore()
+	a := &fakeAuth{tokens: &auth.Tokens{AccessToken: "secret-access", RefreshToken: "secret-refresh", User: &auth.Identity{UserID: "verified-u", Email: "a@example.com"}}}
+	s := New(testAdminConfig(), a, ms, nil, nil, nil, "pub")
+	ts := httptest.NewServer(s.Handler())
+	t.Cleanup(ts.Close)
+	resp, _ := postJSON(t, ts.URL+"/auth/login", `{"code":"SECRET-CODE"}`)
+	if resp.StatusCode != http.StatusOK || len(ms.audits) != 1 || ms.auditActors[0] != "verified-u" {
+		t.Fatalf("success audit status=%d actions=%v actors=%v", resp.StatusCode, ms.audits, ms.auditActors)
+	}
+	meta := ms.auditMetas[0]
+	if meta["context"] != "cli" || meta["outcome"] != "success" || meta["reason"] != "authenticated" || meta["via"] != nil {
+		t.Fatalf("unsafe or invalid login audit metadata: %#v", meta)
+	}
+	a.loginErr = auth.ErrUserDisabled
+	resp, _ = postJSON(t, ts.URL+"/auth/login", `{"code":"SECRET-CODE"}`)
+	if resp.StatusCode != http.StatusForbidden || len(ms.audits) != 2 || ms.auditActors[1] != "" {
+		t.Fatalf("disabled login audit status=%d actions=%v actors=%v", resp.StatusCode, ms.audits, ms.auditActors)
+	}
+	if ms.auditMetas[1]["outcome"] != "failure" || ms.auditMetas[1]["reason"] != "user_disabled" || ms.auditMetas[1]["context"] != "cli" {
+		t.Fatalf("disabled login metadata: %#v", ms.auditMetas[1])
+	}
+	a.loginErr = auth.ErrInvalidLoginCode
+	before := len(ms.audits)
+	if resp, _ := postJSON(t, ts.URL+"/auth/login", `{"code":"SECRET-CODE"}`); resp.StatusCode != http.StatusUnauthorized || len(ms.audits) != before+1 || ms.auditActors[before] != "" {
+		t.Fatalf("invalid-code audit status=%d actors=%v actions=%v", resp.StatusCode, ms.auditActors, ms.audits)
+	}
+	encoded, _ := json.Marshal(ms.auditMetas)
+	for _, secret := range []string{"SECRET-CODE", "secret-access", "secret-refresh"} {
+		if strings.Contains(string(encoded), secret) {
+			t.Fatalf("audit metadata leaked credential %q", secret)
+		}
+	}
+	ms.auditErr = errors.New("audit backend secret detail")
+	a.loginErr = auth.ErrUserDisabled
+	if resp, _ := postJSON(t, ts.URL+"/auth/login", `{"code":"SECRET-CODE"}`); resp.StatusCode != http.StatusForbidden {
+		t.Fatalf("audit failure changed login response: %d", resp.StatusCode)
+	}
+	// A successful exchange also remains successful when audit persistence fails.
+	a.loginErr = nil
+	if resp, _ := postJSON(t, ts.URL+"/auth/login", `{"code":"SECRET-CODE"}`); resp.StatusCode != http.StatusOK {
+		t.Fatalf("audit failure changed successful login response: %d", resp.StatusCode)
 	}
 }
 

@@ -426,6 +426,18 @@ func writeLoginPage(w http.ResponseWriter, status int, title, body string) {
 }
 
 func (s *Server) loginWithCode(w http.ResponseWriter, r *http.Request) {
+	// The browser callback only issues a one-time code; audit the actual
+	// credential exchange here so each login has one final-outcome event.
+	audit := func(outcome, reason string, actorID *string) {
+		if s.store == nil {
+			return
+		}
+		if err := s.store.RecordAudit(r.Context(), actorID, "auth.login", "", map[string]any{
+			"context": "cli", "outcome": outcome, "reason": reason,
+		}); err != nil {
+			logSafeError("CLI login audit", err)
+		}
+	}
 	var req struct {
 		Code string `json:"code"`
 	}
@@ -436,17 +448,26 @@ func (s *Server) loginWithCode(w http.ResponseWriter, r *http.Request) {
 	tokens, err := s.auth.Login(r.Context(), req.Code)
 	switch {
 	case errors.Is(err, auth.ErrInvalidLoginCode):
+		audit("failure", "invalid_code", nil)
 		writeErr(w, http.StatusUnauthorized, "invalid_grant", "login code is invalid or expired")
 	case errors.Is(err, auth.ErrUserDisabled):
+		// Login returns no identity for disabled accounts, so the actor is unknown.
+		audit("failure", "user_disabled", nil)
 		writeErr(w, http.StatusForbidden, "user_disabled", "user account is disabled")
 	case err != nil:
+		audit("failure", "internal_error", nil)
 		logSafeError("api: login", err)
 		writeErr(w, http.StatusBadGateway, "login_error", "could not complete the login")
 	default:
 		// A login re-reads the user profile; apply it to live peers now instead
 		// of at the next reconcile.
+		var actorID *string
 		if tokens != nil && tokens.User != nil && tokens.User.UserID != "" {
-			s.reconcile(r.Context(), reconcileOpts{userID: tokens.User.UserID, force: true})
+			actorID = &tokens.User.UserID
+		}
+		audit("success", "authenticated", actorID)
+		if actorID != nil {
+			s.reconcile(r.Context(), reconcileOpts{userID: *actorID, force: true})
 		}
 		writeJSON(w, http.StatusOK, tokens)
 	}
@@ -1505,10 +1526,17 @@ func (s *Server) adminAudit(w http.ResponseWriter, r *http.Request) {
 		limit = 50
 	}
 	filter := store.AuditFilter{
-		Action: strings.TrimSpace(q.Get("action")),
-		Actor:  strings.TrimSpace(q.Get("actor")),
-		Target: strings.TrimSpace(q.Get("target")),
-		Limit:  limit,
+		Action:  strings.TrimSpace(q.Get("action")),
+		Actor:   strings.TrimSpace(q.Get("actor")),
+		Target:  strings.TrimSpace(q.Get("target")),
+		Outcome: strings.TrimSpace(q.Get("outcome")),
+		Limit:   limit,
+	}
+	if filter.Outcome != "" {
+		if filter.Outcome != "success" && filter.Outcome != "failure" {
+			writeErr(w, http.StatusBadRequest, "invalid_request", "outcome must be success or failure")
+			return
+		}
 	}
 	var ok bool
 	if filter.From, ok = parseAuditTime(strings.TrimSpace(q.Get("from")), false); !ok {

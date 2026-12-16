@@ -173,6 +173,7 @@ reports a skip notice when it is still missing, never a pass); otherwise it is a
 | Teardown independent of the token, full tunnel rollback restores the default route, interface from the server is not trusted, DNS/Address/interface validation, atomic state/0600/no lost update | unit `cmd/bastio/hardening_test.go`, `internal/tunnel/hardening_test.go` |
 | Audit, `/healthz`, `/readyz` | `main.sh`, `ha.sh` |
 | Admin: changing a rule (`PUT /admin/rules/{id}`) keeps `enabled` when omitted + audit action | `main.sh`, `hardening_test.go` |
+| Login audit: successful and selected rejected CLI/UI code exchanges, fixed metadata, verified versus unknown actor, audit-write failure best-effort; no duplicate callback event | API `internal/api/server_test.go`, `adminauth_test.go`; PG outcome filter `internal/store/admin_reads_pg_test.go` |
 | Admin: group create/update, local membership survives the Google login | `main.sh`, `policy_store_test.go`, `internal/auth/pg_test.go` |
 | Admin UI source contract: rules use the group name as subject, creating a group refreshes the list, legacy `source=idp` groups stay read-only, no Vietnamese left in code | `main.sh` |
 | Admin: a disabled user cannot get an admin JWT; an old admin JWT is blocked immediately; legacy `source=idp` groups stay read-only; no `source=idp` group can be created | `hardening_test.go` |

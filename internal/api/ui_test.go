@@ -383,7 +383,7 @@ func TestUICopyOmitsAuthMechanics(t *testing.T) {
 		t.Fatalf("read embedded assets: %v", err)
 	}
 	js := bundle.String()
-	for _, want := range []string{"Bastio Admin Console", "Sign in with Google", "Manage users, groups, access policy and gateways."} {
+	for _, want := range []string{"Bastio Admin Console", "Sign in with Google", "Secure access administration."} {
 		if !strings.Contains(js, want) {
 			t.Errorf("admin UI bundle lacks login copy %q", want)
 		}

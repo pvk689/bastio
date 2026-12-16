@@ -15,11 +15,12 @@ import { SortableDataTable } from '../components/arc/sortable-data-table/sortabl
 import { errorMessage, formatFullTime, formatTime, shortID } from '../utils'
 
 const LIMITS = [50, 100, 200, 500]
-const QUICK_ACTIONS = ['rule.create', 'rule.update', 'rule.delete', 'user.status', 'group.members.set', 'session.revoke']
-const EMPTY_FILTERS = { action: '', actor: '', target: '', from: '', to: '' }
-const SUMMARY_KEYS = ['name', 'status', 'result', 'auto_connect', 'sessions_revoked', 'profiles', 'gateway', 'via']
+const QUICK_ACTIONS = ['auth.login', 'rule.create', 'rule.update', 'rule.delete', 'user.status', 'group.members.set', 'session.revoke']
+const EMPTY_FILTERS = { action: '', actor: '', target: '', outcome: '', from: '', to: '' }
+const SUMMARY_KEYS = ['context', 'reason', 'status', 'result', 'auto_connect', 'sessions_revoked', 'profiles', 'gateway', 'via']
 
 function toneFor(action) {
+  if (action === 'auth.login') return 'info'
   if (action.includes('.delete') || action.includes('.revoke') || action === 'user.status') return 'warning'
   if (action.includes('.create') || action.includes('members')) return 'success'
   return 'info'
@@ -72,11 +73,14 @@ function summarizeMetadata(meta) {
 }
 
 function outcomeOf(meta) {
+  if (meta.outcome === 'success' || meta.outcome === 'failure') return meta.outcome
   if (typeof meta.result === 'string' && meta.result) return meta.result
   return 'Completed'
 }
 
 function outcomeTone(outcome) {
+  if (outcome === 'failure') return 'danger'
+  if (outcome === 'success') return 'success'
   if (outcome === 'already_revoked') return 'info'
   if (outcome === 'revoked') return 'success'
   return 'neutral'
@@ -133,6 +137,7 @@ function AuditDetail({ event }) {
         {meta.user_agent && <KeyValue k="User agent" v={meta.user_agent} />}
         {meta.via && <KeyValue k="Via" v={meta.via} mono />}
         <KeyValue k="Outcome" v={<Badge tone={outcomeTone(event.outcome)} dot>{event.outcome}</Badge>} />
+        {typeof meta.reason === 'string' && <KeyValue k="Reason" v={meta.reason} mono />}
       </dl>
 
       <section className="detail-section" aria-label="Metadata">
@@ -173,9 +178,11 @@ export default function Audit() {
     const action = filters.action.trim()
     const actor = filters.actor.trim()
     const target = filters.target.trim()
+    const outcome = filters.outcome.trim()
     if (action) params.set('action', action)
     if (actor) params.set('actor', actor)
     if (target) params.set('target', target)
+    if (outcome) params.set('outcome', outcome)
     if (filters.from) {
       const d = new Date(`${filters.from}T00:00:00`)
       if (!Number.isNaN(d.getTime())) params.set('from', d.toISOString())
@@ -269,12 +276,12 @@ export default function Audit() {
     const actorDeleted = Boolean(e.actor) && !hasUser
     const actorSystem = !e.actor
     const actorLabel = actorSystem
-      ? 'System'
+      ? 'Unknown actor'
       : actorDeleted
         ? 'Deleted user'
         : e.actorName || e.actorEmail
     const actorSub = actorSystem
-      ? 'No actor recorded'
+      ? 'Actor unavailable'
       : actorDeleted
         ? shortID(e.actor, 12)
         : e.actorName && e.actorEmail
@@ -293,6 +300,7 @@ export default function Audit() {
       actorDeleted,
       actorSystem,
       outcome: outcomeOf(meta),
+      outcomeReason: typeof meta.reason === 'string' ? meta.reason : '',
       admin: meta.via === 'admin_jwt',
       summary: summarizeMetadata(meta),
     }
@@ -405,6 +413,14 @@ export default function Audit() {
             placeholder="Email, name or ID"
             value={draft.actor}
             onChange={(event) => setDraft((d) => ({ ...d, actor: event.target.value }))}
+          />
+        </div>
+        <div className="filter-field">
+          <Select
+            label="Outcome"
+            value={draft.outcome || 'any'}
+            onValueChange={(value) => setDraft((d) => ({ ...d, outcome: value === 'any' ? '' : value }))}
+            options={[{ value: 'any', label: 'Any outcome' }, { value: 'success', label: 'Success' }, { value: 'failure', label: 'Failure' }]}
           />
         </div>
         <div className="filter-field">

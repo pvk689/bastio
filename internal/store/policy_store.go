@@ -762,13 +762,14 @@ type AuditRow struct {
 // and To bound created_at (inclusive), Before is an exclusive id cursor for
 // loading older events.
 type AuditFilter struct {
-	Action string
-	Actor  string
-	Target string
-	From   time.Time
-	To     time.Time
-	Before int64
-	Limit  int
+	Action  string
+	Actor   string
+	Target  string
+	Outcome string
+	From    time.Time
+	To      time.Time
+	Before  int64
+	Limit   int
 }
 
 // auditSelect is shared by Audit, AuditByAction and AuditQuery. The actor is
@@ -836,10 +837,11 @@ const auditQuerySQL = auditSelect + `
 	       OR strpos(lower(COALESCE(u.display_name,'')), lower($2)) > 0
 	       OR strpos(actor_id::text, lower($2)) > 0)
 	  AND ($3 = '' OR strpos(lower(target), lower($3)) > 0)
-	  AND ($4::timestamptz IS NULL OR created_at >= $4)
-	  AND ($5::timestamptz IS NULL OR created_at <= $5)
-	  AND ($6::bigint IS NULL OR id < $6)
-	ORDER BY id DESC LIMIT $7`
+	  AND ($4 = '' OR metadata->>'outcome' = $4)
+	  AND ($5::timestamptz IS NULL OR created_at >= $5)
+	  AND ($6::timestamptz IS NULL OR created_at <= $6)
+	  AND ($7::bigint IS NULL OR id < $7)
+	ORDER BY id DESC LIMIT $8`
 
 // AuditQuery lists audit events matching f, newest first. The API asks for one
 // extra row (limit+1) to detect whether older pages exist without a count
@@ -861,7 +863,7 @@ func (s *PolicyStore) AuditQuery(ctx context.Context, f AuditFilter) ([]AuditRow
 		before = f.Before
 	}
 	rows, err := s.db.Query(ctx, auditQuerySQL,
-		f.Action, f.Actor, f.Target, from, to, before, f.Limit)
+		f.Action, f.Actor, f.Target, f.Outcome, from, to, before, f.Limit)
 	if err != nil {
 		return nil, err
 	}

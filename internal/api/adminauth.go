@@ -154,6 +154,7 @@ func adminActorFrom(ctx context.Context) (string, bool) {
 // user must be active and their (current) email must be in the allowlist.
 // The upstream Google token is never returned or stored.
 func (s *Server) adminLogin(w http.ResponseWriter, r *http.Request) {
+	// Audit the final code exchange, not the earlier browser callback.
 	var req struct {
 		LoginCode string `json:"login_code"`
 	}
@@ -162,33 +163,68 @@ func (s *Server) adminLogin(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	id, loginContext, err := s.auth.ConsumeLoginCode(r.Context(), req.LoginCode)
+	contextValue := "unknown"
+	if err == nil && (loginContext == auth.ContextUI || loginContext == auth.ContextCLI) {
+		contextValue = string(loginContext)
+	}
+	audit := func(outcome, reason string, actorID *string) {
+		if s.store == nil {
+			return
+		}
+		if err := s.store.RecordAudit(r.Context(), actorID, "auth.login", "", map[string]any{
+			"context": contextValue, "outcome": outcome, "reason": reason,
+		}); err != nil {
+			logSafeError("admin login audit", err)
+		}
+	}
 	switch {
 	case errors.Is(err, auth.ErrInvalidLoginCode):
+		audit("failure", "invalid_code", nil)
 		writeErr(w, http.StatusUnauthorized, "invalid_grant", "login code is invalid or expired")
 		return
 	case errors.Is(err, auth.ErrUserDisabled):
+		var actorID *string
+		if id != nil && id.UserID != "" {
+			actorID = &id.UserID
+		}
+		audit("failure", "user_disabled", actorID)
 		// A disabled user can still complete the OAuth flow and get a login
 		// code. Never turn that code into an admin credential.
 		writeErr(w, http.StatusForbidden, "user_disabled", "user is disabled")
 		return
 	case err != nil:
+		audit("failure", "internal_error", nil)
 		logSafeError("api: admin login", err)
 		writeErr(w, http.StatusBadGateway, "store_error", "could not complete the admin login")
 		return
 	}
 	if loginContext != auth.ContextUI {
+		var actorID *string
+		if id != nil && id.UserID != "" {
+			actorID = &id.UserID
+		}
+		audit("failure", "wrong_context", actorID)
 		writeErr(w, http.StatusForbidden, "admin_forbidden", "start the admin login from /ui/")
 		return
 	}
 	if id == nil || id.UserID == "" || !s.cfg.Admin.IsAdminEmail(id.Email) {
+		var actorID *string
+		if id != nil && id.UserID != "" {
+			actorID = &id.UserID
+		}
+		audit("failure", "not_admin", actorID)
 		writeErr(w, http.StatusForbidden, "admin_forbidden", "user is not an admin")
 		return
 	}
 	tok, expiresIn, err := mintAdminJWT(s.cfg.Admin.JWTSecret, s.cfg.Admin.TTL, id.UserID, time.Now())
 	if err != nil {
+		actorID := id.UserID
+		audit("failure", "token_issue_failed", &actorID)
 		writeErr(w, http.StatusInternalServerError, "admin_error", "could not mint admin token")
 		return
 	}
+	actorID := id.UserID
+	audit("success", "authenticated", &actorID)
 	writeJSON(w, http.StatusOK, map[string]any{
 		"access_token": tok,
 		"expires_in":   expiresIn,

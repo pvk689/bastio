@@ -332,8 +332,20 @@ from the JWT subject and the metadata has `via=admin_jwt` plus `source_ip` and
 `actor_id` and `source_ip`/`user_agent` without `via=admin_jwt`. `GET /admin/audit`
 returns `ActorEmail` and `ActorName` resolved from `users` (empty when the user
 row was deleted or the event has no actor; the UI labels those as "Deleted user"
-and "System" while keeping `Actor` as the stored user ID). Events never have
+and "Unknown actor" while keeping `Actor` as the stored user ID). Events never have
 `actor_id=NULL` or `via=admin_token` for admin mutations.
+
+Login audit events are recorded for successful and failed one-time-code
+exchanges as `auth.login` for CLI (`context=cli`) and admin UI (`context=ui`).
+Metadata contains only fixed `outcome` (`success`/`failure`) and `reason` codes
+plus fixed context. Actors are recorded only when the exchange returned a
+verified identity; invalid/expired codes and failures whose code consumer does
+not return an identity remain actor-unknown. Login events never use
+`via=admin_jwt`; admin-JWT mutations keep that
+marker. Audit-write failure is best-effort and does not change the login result.
+Malformed bodies rejected before exchange, Google callback failures before code
+issuance, rate-limited requests, and refresh-token operations are not recorded
+as login audit events.
 
 If an audit write fails after a mutation has committed, the API does not imply
 rollback: it logs the backend error server-side and returns a `warnings` entry

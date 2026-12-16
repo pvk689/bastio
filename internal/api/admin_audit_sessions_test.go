@@ -118,7 +118,7 @@ func TestAdminAuditFiltersAndActorIdentity(t *testing.T) {
 	ps.auditRows = []store.AuditRow{{
 		ID: 7, Actor: "admin-user", ActorEmail: "admin@example.com", ActorName: "Admin Example",
 		Action: "rule.update", Target: "rule-1",
-		Metadata:  json.RawMessage(`{"name":"office","via":"admin_jwt","source_ip":"203.0.113.7"}`),
+		Metadata:  json.RawMessage(`{"name":"office","via":"admin_jwt","source_ip":"203.0.113.7","outcome":"success"}`),
 		CreatedAt: now,
 	}}
 	ts := newHardenedServer(&fakeAuth{}, ps, &recordingIPAM{})
@@ -131,7 +131,7 @@ func TestAdminAuditFiltersAndActorIdentity(t *testing.T) {
 
 	from := "2026-12-14T00:00:00Z"
 	to := "2026-12-16T00:00:00Z"
-	url := ts.URL + "/admin/audit?action=rule.update&actor=admin%40example.com&target=rule&from=" +
+	url := ts.URL + "/admin/audit?action=rule.update&actor=admin%40example.com&target=rule&outcome=success&from=" +
 		from + "&to=" + to + "&before=99&limit=25"
 	status, header, rows := getAdminAudit(t, url, testAdminHeaders(t))
 	if status != http.StatusOK || len(rows) != 1 {
@@ -147,7 +147,7 @@ func TestAdminAuditFiltersAndActorIdentity(t *testing.T) {
 	wantFrom := time.Date(2026, 12, 14, 0, 0, 0, 0, time.UTC)
 	wantTo := time.Date(2026, 12, 16, 0, 0, 0, 0, time.UTC)
 	// The handler asks the store for one extra row (limit+1) to compute has_more.
-	if f.Action != "rule.update" || f.Actor != "admin@example.com" || f.Target != "rule" ||
+	if f.Action != "rule.update" || f.Actor != "admin@example.com" || f.Target != "rule" || f.Outcome != "success" ||
 		f.Before != 99 || f.Limit != 26 || !f.From.Equal(wantFrom) || !f.To.Equal(wantTo) {
 		t.Fatalf("audit filter = %+v", f)
 	}
@@ -162,6 +162,7 @@ func TestAdminAuditFiltersAndActorIdentity(t *testing.T) {
 	}
 
 	for _, tc := range []string{
+		"?outcome=maybe",
 		"?from=not-a-date",
 		"?to=15-12-2026",
 		"?before=-1",

@@ -80,7 +80,7 @@ func TestSessionsAndAuditQueries(t *testing.T) {
 	if _, err := pool.Exec(ctx, `
 		INSERT INTO audit_events (actor_id, action, target, metadata, created_at)
 		VALUES ($1::uuid, 'rule.update', 'rule-1', '{"name":"office","via":"admin_jwt"}'::jsonb, now() - interval '2 hours'),
-		       ($1::uuid, 'rule.delete', 'rule-2', '{"via":"admin_jwt"}'::jsonb, now() - interval '1 hour'),
+		       ($1::uuid, 'rule.delete', 'rule-2', '{"via":"admin_jwt","outcome":"failure"}'::jsonb, now() - interval '1 hour'),
 		       ($1::uuid, 'session.create', $2, '{"profiles":2}'::jsonb, now() - interval '30 minutes'),
 		       (NULL, 'system.cleanup', '', '{}'::jsonb, now() - interval '50 minutes'),
 		       ('00000000-0000-4000-8000-00000000dead'::uuid, 'user.status', 'deleted-user', '{"status":"active"}'::jsonb, now() - interval '55 minutes')`,
@@ -114,6 +114,10 @@ func TestSessionsAndAuditQueries(t *testing.T) {
 	if err != nil || len(byAction) != 1 || byAction[0].Target != "rule-1" || byAction[0].ActorEmail != "alice@example.com" {
 		t.Fatalf("audit by action = %+v err=%v", byAction, err)
 	}
+	byOutcome, err := ps.AuditQuery(ctx, AuditFilter{Outcome: "failure", Limit: 50})
+	if err != nil || len(byOutcome) != 1 || byOutcome[0].Action != "rule.delete" {
+		t.Fatalf("audit outcome filter = %+v err=%v", byOutcome, err)
+	}
 	filtered, err := ps.AuditQuery(ctx, AuditFilter{
 		Action: "rule.delete", Actor: "ALICE@", Target: "rule-2",
 		From: time.Now().Add(-3 * time.Hour), To: time.Now(),
@@ -121,6 +125,10 @@ func TestSessionsAndAuditQueries(t *testing.T) {
 	})
 	if err != nil || len(filtered) != 1 || filtered[0].Action != "rule.delete" {
 		t.Fatalf("audit filtered = %+v err=%v", filtered, err)
+	}
+	filtered, err = ps.AuditQuery(ctx, AuditFilter{Outcome: "failure", Limit: 10})
+	if err != nil || len(filtered) != 1 || filtered[0].Action != "rule.delete" {
+		t.Fatalf("audit outcome filter = %+v err=%v", filtered, err)
 	}
 	if none, err := ps.AuditQuery(ctx, AuditFilter{Actor: "nobody@example.com", Limit: 10}); err != nil || len(none) != 0 {
 		t.Fatalf("audit unknown actor = %+v err=%v", none, err)

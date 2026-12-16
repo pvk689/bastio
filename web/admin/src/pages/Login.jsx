@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from 'react'
-import { Check, RefreshCw, ShieldCheck } from 'lucide-react'
+import { RefreshCw, ShieldCheck } from 'lucide-react'
 import { api, setSession } from '../api'
 import { Button } from '../components'
 import { Alert } from '../components/arc/alert/alert'
@@ -85,12 +85,7 @@ export default function Login({ loginCode = '', onLogin, theme = 'dark', onTheme
             <span>Bastio</span>
           </div>
           <h1 id="login-title">Bastio Admin Console</h1>
-          <p className="login-lead">Manage users, groups, access policy and gateways.</p>
-          <ul className="login-points">
-            <li><Check size={16} strokeWidth={1.75} aria-hidden="true" /> Policy-based access with default deny</li>
-            <li><Check size={16} strokeWidth={1.75} aria-hidden="true" /> Live sessions and one-click revocation</li>
-            <li><Check size={16} strokeWidth={1.75} aria-hidden="true" /> Auditable changes to every setting</li>
-          </ul>
+          <p className="login-lead">Secure access administration.</p>
         </div>
       </section>
 

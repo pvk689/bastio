@@ -180,10 +180,11 @@ func TestAuditQuerySQLSupportsFiltersAndPagination(t *testing.T) {
 		"strpos(lower(COALESCE(u.email,'')), lower($2)) > 0",
 		"strpos(lower(COALESCE(u.display_name,'')), lower($2)) > 0",
 		"strpos(lower(target), lower($3)) > 0",
-		"created_at >= $4",
-		"created_at <= $5",
-		"id < $6",
-		"ORDER BY id DESC LIMIT $7",
+		"metadata->>'outcome' = $4",
+		"created_at >= $5",
+		"created_at <= $6",
+		"id < $7",
+		"ORDER BY id DESC LIMIT $8",
 	} {
 		if !strings.Contains(auditQuerySQL, want) {
 			t.Errorf("auditQuerySQL missing %q:\n%s", want, auditQuerySQL)
