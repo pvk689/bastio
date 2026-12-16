@@ -264,17 +264,17 @@ func TestGatewayDeletePeerInsertRace(t *testing.T) {
 			deleteDone := make(chan error, 1)
 			if deleteWins {
 				go func() { deleteDone <- gs.Delete(ctx, g.ID) }()
-				waitForGatewayLockWait(t, ctx, pool, 1)
+				waitForGatewayLockWait(t, ctx, pool, `SELECT id::text FROM gateways WHERE id = $1::uuid FOR UPDATE`)
 				insertDone := make(chan error, 1)
 				go func() { _, err := ps.InsertPeer(ctx, "peer-key", "10.43.0.2", sessionID, g.ID, 1); insertDone <- err }()
-				waitForGatewayLockWait(t, ctx, pool, 2)
+				waitForGatewayLockWait(t, ctx, pool, `INSERT INTO peers (public_key, assigned_ip, gateway_id, session_id)`)
 				if err := blocker.Commit(ctx); err != nil {
 					t.Fatal(err)
 				}
-				if err := <-deleteDone; err != nil {
+				if err := receiveRaceResult(t, deleteDone); err != nil {
 					t.Fatalf("delete: %v", err)
 				}
-				if err := <-insertDone; err == nil {
+				if err := receiveRaceResult(t, insertDone); err == nil {
 					t.Fatal("peer insert succeeded after gateway deletion")
 				}
 				assertNoOrphanPeer(t, ctx, pool)
@@ -283,16 +283,16 @@ func TestGatewayDeletePeerInsertRace(t *testing.T) {
 
 			insertDone := make(chan error, 1)
 			go func() { _, err := ps.InsertPeer(ctx, "peer-key", "10.43.0.2", sessionID, g.ID, 1); insertDone <- err }()
-			if err := <-insertDone; err != nil {
+			if err := receiveRaceResult(t, insertDone); err != nil {
 				t.Fatalf("peer insert: %v", err)
 			}
 			deleteDone = make(chan error, 1)
 			go func() { deleteDone <- gs.Delete(ctx, g.ID) }()
-			waitForGatewayLockWait(t, ctx, pool, 1)
+			waitForGatewayLockWait(t, ctx, pool, `SELECT id::text FROM gateways WHERE id = $1::uuid FOR UPDATE`)
 			if err := blocker.Commit(ctx); err != nil {
 				t.Fatal(err)
 			}
-			if err := <-deleteDone; !errors.Is(err, ErrGatewayHasPeers) {
+			if err := receiveRaceResult(t, deleteDone); !errors.Is(err, ErrGatewayHasPeers) {
 				t.Fatalf("delete = %v, want ErrGatewayHasPeers", err)
 			}
 			var gatewayID string
@@ -306,17 +306,34 @@ func TestGatewayDeletePeerInsertRace(t *testing.T) {
 	}
 }
 
-func waitForGatewayLockWait(t *testing.T, ctx context.Context, pool *pgxpool.Pool, want int) {
+func waitForGatewayLockWait(t *testing.T, ctx context.Context, pool *pgxpool.Pool, query string) {
 	t.Helper()
-	deadline := time.Now().Add(5 * time.Second)
-	for time.Now().Before(deadline) {
-		var waiting int
-		if err := pool.QueryRow(ctx, `SELECT count(*) FROM pg_stat_activity WHERE datname=current_database() AND pid <> pg_backend_pid() AND wait_event_type='Lock'`).Scan(&waiting); err == nil && waiting >= want {
+	waitCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+	for {
+		var pid int
+		err := pool.QueryRow(waitCtx, `SELECT pid FROM pg_stat_activity WHERE datname=current_database() AND pid <> pg_backend_pid() AND wait_event_type='Lock' AND query LIKE '%' || $1 || '%' LIMIT 1`, query).Scan(&pid)
+		if err == nil && pid > 0 {
 			return
+		}
+		if waitCtx.Err() != nil {
+			t.Fatalf("timed out waiting for target query %q to block: %v", query, waitCtx.Err())
 		}
 		time.Sleep(10 * time.Millisecond)
 	}
-	t.Fatal("timed out waiting for gateway row lock")
+}
+
+func receiveRaceResult(t *testing.T, result <-chan error) error {
+	t.Helper()
+	timer := time.NewTimer(5 * time.Second)
+	defer timer.Stop()
+	select {
+	case err := <-result:
+		return err
+	case <-timer.C:
+		t.Fatal("timed out waiting for concurrent database operation")
+		return nil
+	}
 }
 
 func assertNoOrphanPeer(t *testing.T, ctx context.Context, pool *pgxpool.Pool) {

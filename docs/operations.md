@@ -112,11 +112,16 @@ clearing state.
 `state.lock` and `refresh.lock` are persistent files locked through OS locks
 held on open file descriptors (Unix `flock`, Windows `LockFileEx`). Files are
 never removed on release, avoiding locking a new inode while another process
-holds the old one. Existing marker files from earlier clients remain compatible;
-process exit releases the lock automatically. Waiting still times out after
-five seconds. Under sudo, path safety is checked before open; symlinks and
-non-regular files are refused, and Unix lock files are secured to mode 0600 and
-the invoking user's ownership.
+holds the old one. Before changing mode or ownership, the client rejects
+symlinks, non-regular files, hardlinks, and (under sudo) files owned by another
+user. Process exit releases the lock automatically; waiting times out after five
+seconds.
+
+**Upgrade note:** stop all old Bastio CLI processes before running the new
+version. The old marker-file lock and the new OS lock do not coordinate across
+versions, so old and new clients must not run simultaneously against the same
+config directory. Existing marker files are accepted as lock files by the new
+client, but that does not provide mixed-version mutual exclusion.
 
 A desktop keyring belongs to the user's session and root cannot open it. A
 system install therefore uses the 0600 file backend:

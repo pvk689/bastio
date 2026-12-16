@@ -151,11 +151,11 @@ Each item has a regression assertion in `e2e/` (except where a unit test is note
    `409 gateway_name_conflict`. `/gateway/register` validates `name`, `region`, `interface`
    (`^[A-Za-z0-9_][A-Za-z0-9_.-]{0,14}$`), `endpoint` (host:port), `public_key`
    (`wgtypes.ParseKey`); a wrong value → `400 invalid_request` and no gateway is created.
-    Deleting a gateway that still has peers is rejected with `409 gateway_has_peers` (migration `0004`
-    uses `ON DELETE SET NULL`; `GatewayStore.Delete` takes `FOR UPDATE` on the gateway row before
-    counting/deleting. PostgreSQL peer FK checks take `KEY SHARE` on that row, serializing connect
-    against delete: if delete wins, peer insert fails its FK; if insert wins, delete observes the peer
-    and returns 409. Never allow the FK to turn a remote peer into an embedded peer.)
+   Deleting a gateway that still has peers is rejected with `409 gateway_has_peers` (migration `0004`
+   uses `ON DELETE SET NULL`; `GatewayStore.Delete` takes `FOR UPDATE` on the gateway row before
+   counting/deleting. PostgreSQL peer FK checks take `KEY SHARE` on that row, serializing connect
+   against delete: if delete wins, peer insert fails its FK; if insert wins, delete observes the peer
+   and returns 409. Never allow the FK to turn a remote peer into an embedded peer.)
 6. **Client** (`cmd/bastio`, `internal/tunnel`, `e2e/main.sh`): `connect` replaces an
    existing session (including a `state.json` left behind after `--dry-run`): it first tears
    the old one down through the `downState` path (data plane → server peers → clear local
