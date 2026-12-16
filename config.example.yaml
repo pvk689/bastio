@@ -67,3 +67,9 @@ admin:
 # Comma-separated CIDRs, validated at POST /gateway/register and stored in
 # gateways.destinations. They are policy destinations, not the peer lease pool
 # (BASTIO_GW_SUBNET).
+
+# Optional per-replica Prometheus endpoint. Empty disables it; explicit
+# loopback IP only. This listener is not routed by nginx.
+# Full docs: docs/operations.md, "Monitoring (opt-in)".
+# monitoring:
+#   addr: "127.0.0.1:9090" # BASTIO_METRICS_ADDR

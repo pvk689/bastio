@@ -155,6 +155,7 @@ type Server struct {
 	// trustedProxies are the reverse proxies whose forwarding headers decide
 	// the rate-limit key (BASTIO_TRUSTED_PROXIES).
 	trustedProxies []netip.Prefix
+	metrics        metricCounters
 }
 
 // SetGateways enables remote gateway support. With no gateways registered,

@@ -189,6 +189,18 @@ func main() {
 		// unbounded and reclaim idle keep-alives instead.
 		IdleTimeout: 120 * time.Second,
 	}
+	var metricsSrv *http.Server
+	if cfg.Monitoring.Addr != "" {
+		metricsMux := http.NewServeMux()
+		metricsMux.Handle("/metrics", apiServer.MetricsHandler(3*time.Second))
+		metricsSrv = &http.Server{Addr: cfg.Monitoring.Addr, Handler: metricsMux, ReadHeaderTimeout: 2 * time.Second}
+		go func() {
+			log.Printf("metrics listener enabled on %s", cfg.Monitoring.Addr)
+			if err := metricsSrv.ListenAndServe(); err != nil && err != http.ErrServerClosed {
+				log.Printf("metrics listener: %v", err)
+			}
+		}()
+	}
 
 	errCh := make(chan error, 1)
 	go func() {
@@ -215,6 +227,11 @@ func main() {
 	defer cancel()
 	if err := srv.Shutdown(shutdownCtx); err != nil {
 		log.Printf("shutdown: %v", err)
+	}
+	if metricsSrv != nil {
+		if err := metricsSrv.Shutdown(shutdownCtx); err != nil {
+			log.Printf("metrics shutdown: %v", err)
+		}
 	}
 }
 

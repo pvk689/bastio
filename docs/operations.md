@@ -4,6 +4,45 @@ To deploy from scratch (infrastructure, production config, IdP, gateway, client,
 test checklist) see [`docs/deployment.md`](deployment.md). This document focuses on
 the API, the client flow and administration.
 
+## Monitoring (opt-in)
+
+The Prometheus exposition endpoint is disabled by default. Enable it per
+`bastiod` replica with `BASTIO_METRICS_ADDR=127.0.0.1:9090` (or
+`monitoring.addr` in YAML). Only explicit IPv4/IPv6 loopback IPs and valid TCP
+ports are accepted; hostnames and wildcard binds are rejected. Scrape
+`http://127.0.0.1:9090/metrics` locally. The listener is separate from the
+application HTTP server and is not proxied by nginx. In containers, loopback is
+inside the container; use a local sidecar/network namespace or an authenticated
+local tunnel rather than publishing the port.
+
+The bounded snapshot emits active session/peer gauges and healthy/stale gateway
+and gateways-with-failed-commands gauges. Gateway state is the view observed by
+this replica; shared database totals are duplicated across HA replicas and must
+not be summed. Scrapes return `503` on snapshot errors/timeouts (never synthetic
+zeroes). No user, session, peer, gateway, IP, or error labels are exported.
+Maintenance reconcile/lock failures, Redis lease ensure failures/owner conflicts,
+and reaper tick failures are process-local counters. In HA they are deliberately
+not a shared deduplicated counter: inspect each replica and do not sum them as a
+fleet-wide total.
+
+Example safe local Prometheus scrape job (run Prometheus on the same host):
+
+```yaml
+scrape_configs:
+  - job_name: bastio-local
+    metrics_path: /metrics
+    static_configs:
+      - targets: [127.0.0.1:9090]
+```
+
+Useful starting alerts: `bastio_gateways_stale > 0` and
+`bastio_gateways_with_failed_commands > 0` (page only if sustained, e.g. with
+`for: 5m`), plus `increase(bastio_reaper_failures_total[5m]) > 0`,
+`increase(bastio_maintenance_failures_total[5m]) > 0`, or
+`increase(bastio_lease_ensure_failures_total[5m]) > 0`; alert on scrape failures
+separately. Gateway gauges and failure counters are per-replica observations,
+not additive fleet counts.
+
 ## 1. Google OIDC (the only identity provider)
 
 Bastio is a **confidential OIDC web client** of Google; the device

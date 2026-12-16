@@ -23,6 +23,26 @@ func TestDefaultsAreValid(t *testing.T) {
 	if cfg.OIDC.Issuer != "https://accounts.google.com" || !reflect.DeepEqual(cfg.OIDC.Scopes, DefaultOIDCScopes) {
 		t.Fatalf("unexpected OIDC defaults: %+v", cfg.OIDC)
 	}
+	if cfg.Monitoring.Addr != "" {
+		t.Fatalf("monitoring must default off, got %q", cfg.Monitoring.Addr)
+	}
+}
+
+func TestMonitoringAddrMustBeLoopback(t *testing.T) {
+	for _, addr := range []string{"", "127.0.0.1:9090", "[::1]:9090"} {
+		cfg := Default()
+		cfg.Monitoring.Addr = addr
+		if err := cfg.Validate(); err != nil {
+			t.Errorf("valid monitoring address %q: %v", addr, err)
+		}
+	}
+	for _, addr := range []string{"metrics:9090", "0.0.0.0:9090", ":9090", "127.0.0.1:0", "127.0.0.1:65536", "127.0.0.1:notaport"} {
+		cfg := Default()
+		cfg.Monitoring.Addr = addr
+		if err := cfg.Validate(); err == nil {
+			t.Errorf("invalid monitoring address %q accepted", addr)
+		}
+	}
 }
 
 func TestValidateProductionRequiresTLSAndStrongAdmin(t *testing.T) {

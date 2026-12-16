@@ -25,6 +25,12 @@ type Config struct {
 	Admin       AdminConfig       `yaml:"admin"`
 	Gateway     GatewayConfig     `yaml:"gateway"`
 	Maintenance MaintenanceConfig `yaml:"maintenance"`
+	Monitoring  MonitoringConfig  `yaml:"monitoring"`
+}
+
+// MonitoringConfig enables a separate, loopback-only Prometheus endpoint.
+type MonitoringConfig struct {
+	Addr string `yaml:"addr"`
 }
 
 // MaintenanceConfig controls background cleanup. The interval is tunable so
@@ -237,6 +243,7 @@ func applyEnv(cfg *Config) {
 	setStr(&cfg.Gateway.BootstrapToken, "BASTIO_GATEWAY_BOOTSTRAP_TOKEN")
 	setDuration(&cfg.Gateway.StaleAfter, "BASTIO_GATEWAY_STALE_AFTER")
 	setDuration(&cfg.Maintenance.ReaperInterval, "BASTIO_REAPER_INTERVAL")
+	setStr(&cfg.Monitoring.Addr, "BASTIO_METRICS_ADDR")
 
 	setStr(&cfg.Database.URL, "BASTIO_DATABASE_URL")
 	setInt32(&cfg.Database.MaxConns, "BASTIO_DB_MAX_CONNS")
@@ -271,6 +278,17 @@ func (c Config) Validate() error {
 	}
 	if _, _, err := net.SplitHostPort(c.Server.Addr); err != nil {
 		return fmt.Errorf("server.addr %q: %w", c.Server.Addr, err)
+	}
+	if c.Monitoring.Addr != "" {
+		host, port, err := net.SplitHostPort(c.Monitoring.Addr)
+		if err != nil {
+			return fmt.Errorf("monitoring.addr %q: %w", c.Monitoring.Addr, err)
+		}
+		ip, err := netip.ParseAddr(host)
+		p, portErr := strconv.Atoi(port)
+		if err != nil || !ip.IsLoopback() || portErr != nil || p < 1 || p > 65535 {
+			return fmt.Errorf("monitoring.addr must be a loopback IP and valid TCP port")
+		}
 	}
 	if c.Database.URL == "" {
 		return fmt.Errorf("database.url is empty")

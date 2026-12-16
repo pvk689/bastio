@@ -46,6 +46,18 @@ both replicas:
 | `BASTIO_VERSION` | `latest` | Release tag of the `bastiod` image (`ghcr.io/pvk689/bastiod`). |
 | `BASTIO_TRUSTED_PROXIES` | docker ranges (compose) | Proxies whose `X-Forwarded-For` is believed for per-IP rate limiting (right-most untrusted entry). nginx overwrites `X-Forwarded-For` with `$remote_addr`; without this variable every client behind nginx shares one bucket. Narrow it to the compose network subnet when known; behind another proxy/LB enable nginx `real_ip`. |
 | `BASTIO_TLS_UPSTREAM` | `1` (compose) | Set to `1` only when a trusted TLS-terminating proxy sits in front of each replica. Without it, a non-dev replica must have `BASTIO_TLS_CERT`/`BASTIO_TLS_KEY`. Rate-limit counters and IP leases already live in the shared Redis. |
+| `BASTIO_METRICS_ADDR` | unset (disabled) | Optional per-replica scrape listener; only explicit loopback IP:port is accepted. Never publish or proxy it through nginx. |
+
+For a local Prometheus process on the same host/namespace, set
+`BASTIO_METRICS_ADDR=127.0.0.1:9090` on each replica and scrape that replica
+directly. In Docker, container loopback is not the host loopback: do not publish
+the port just to make scraping work. Use a local sidecar or a deliberately
+secured host-local tunnel. Metrics are snapshots: session/peer counts are shared
+database totals and duplicate on every replica; do not sum them. Gateway health
+is each replica's view and is also not an additive count. Scrapes fail with 503
+if Postgres/gateway snapshot reads fail or exceed the 3-second deadline.
+Maintenance, lease, and reaper failure metrics are process-local counters and
+must be inspected per replica (never summed as fleet-wide totals).
 
 `BASTIO_OIDC_ISSUER` defaults to `https://accounts.google.com`. The compose file
 refuses to start until `BASTIO_OIDC_CLIENT_ID`, `BASTIO_OIDC_CLIENT_SECRET` and

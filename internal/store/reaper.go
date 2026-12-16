@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"log"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/jackc/pgx/v5/pgxpool"
@@ -78,7 +79,12 @@ type LeaseRelease func(ctx context.Context, p ReapedPeer)
 var (
 	reaperCleanupMu sync.Mutex
 	reaperCleanup   PeerCleanup
+	reaperFailures  atomic.Uint64
 )
+
+// ReaperFailures reports process-local failed reaper ticks; in HA these values
+// must not be summed as a shared fleet counter.
+func ReaperFailures() uint64 { return reaperFailures.Load() }
 
 // SetReaperCleanup registers the reaper's data plane cleanup callback. It is
 // registered once per process by the API server so ReapExpired can notify
@@ -215,6 +221,7 @@ func RunReaperLoop(ctx context.Context, db *pgxpool.Pool, interval time.Duration
 		case <-ticker.C:
 			n, err := ReapExpired(ctx, db, release...)
 			if err != nil {
+				reaperFailures.Add(1)
 				log.Printf("store: reaper failed: %v", err)
 				continue
 			}

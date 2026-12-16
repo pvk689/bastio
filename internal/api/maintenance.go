@@ -44,6 +44,7 @@ func (s *Server) reconcile(ctx context.Context, opts reconcileOpts) ([]enforcedP
 	defer cancel()
 	peers, err := s.evaluatePeers(ctx)
 	if err != nil {
+		s.metrics.maintenanceFailures.Add(1)
 		logSafeError("policy reapply", err)
 		return nil, 1
 	}
@@ -71,6 +72,7 @@ func (s *Server) reconcile(ctx context.Context, opts reconcileOpts) ([]enforcedP
 		}
 		if err := s.gateways.Enqueue(ctx, ep.Peer.GatewayID, "firewall_apply",
 			firewallPayload(ep.Peer.IP, ep.Peer.PublicKey, ep.Client)); err != nil {
+			s.metrics.maintenanceFailures.Add(1)
 			logSafeError("policy reapply enqueue", err)
 			failed++
 			continue
@@ -81,6 +83,7 @@ func (s *Server) reconcile(ctx context.Context, opts reconcileOpts) ([]enforcedP
 	}
 	if s.firewall != nil && embeddedDirty {
 		if err := s.firewall.Sync(ctx, embedded); err != nil {
+			s.metrics.maintenanceFailures.Add(1)
 			logSafeError("policy reapply embedded firewall sync", err)
 			failed++
 		} else {
@@ -119,11 +122,13 @@ func (s *Server) ensureLeases(ctx context.Context, peers []enforcedPeer) {
 		}
 		ok, err := ipam.Ensure(ctx, ip, ep.Peer.SessionID, ttl)
 		if err != nil {
+			s.metrics.leaseFailures.Add(1)
 			logSafeError("maintenance ensure lease", err)
 			continue
 		}
 		if !ok {
 			conflicts++
+			s.metrics.leaseConflicts.Add(1)
 		}
 	}
 	if conflicts > 0 {
@@ -163,12 +168,17 @@ func (s *Server) MaintenanceTick(ctx context.Context, interval time.Duration) {
 			ttl = 500 * time.Millisecond
 		}
 		won, err := s.rdb.SetNX(ctx, maintenanceLockKey, "1", ttl).Result()
-		if err != nil || !won {
+		if err != nil {
+			s.metrics.maintenanceFailures.Add(1)
+			return
+		}
+		if !won {
 			return
 		}
 	}
 	peers, failed := s.reconcile(ctx, reconcileOpts{})
 	if failed > 0 {
+		s.metrics.maintenanceFailures.Add(uint64(failed))
 		log.Printf("maintenance: reconcile finished with %d failure(s)", failed)
 	}
 	s.ensureLeases(ctx, peers)
