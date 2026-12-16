@@ -3,8 +3,11 @@ package store
 import (
 	"context"
 	"errors"
+	"fmt"
 	"testing"
 	"time"
+
+	"github.com/jackc/pgx/v5/pgxpool"
 )
 
 func newTestGateway(name, key string) Gateway {
@@ -220,5 +223,109 @@ func TestNackRecordsReportedAttempts(t *testing.T) {
 		if c.ID == ids[0] && c.Attempts != 5 {
 			t.Fatalf("re-nack overwrote attempts: %d", c.Attempts)
 		}
+	}
+}
+
+// Gateway deletion and peer creation serialize through the gateway FK row
+// lock: INSERT takes KEY SHARE, DELETE takes FOR UPDATE. Exercise both lock
+// winners against PostgreSQL, including the ON DELETE SET NULL relationship.
+func TestGatewayDeletePeerInsertRace(t *testing.T) {
+	for _, deleteWins := range []bool{false, true} {
+		t.Run(fmt.Sprintf("delete_wins_%t", deleteWins), func(t *testing.T) {
+			pool := pgTestPool(t)
+			ctx := context.Background()
+			gs := NewGatewayStore(pool)
+			g, err := gs.Register(ctx, "tok", newTestGateway("gw", "key1"), true, time.Minute)
+			if err != nil {
+				t.Fatal(err)
+			}
+			ps := NewPolicyStore(pool)
+			var userID, sessionID string
+			if err := pool.QueryRow(ctx, `INSERT INTO users (external_subject,email) VALUES ('u','u@example.com') RETURNING id::text`).Scan(&userID); err != nil {
+				t.Fatal(err)
+			}
+			if err := pool.QueryRow(ctx, `INSERT INTO sessions (user_id,token_hash,expires_at) VALUES ($1::uuid,'h',now()+interval '1 hour') RETURNING id::text`, userID).Scan(&sessionID); err != nil {
+				t.Fatal(err)
+			}
+
+			blocker, err := pool.Begin(ctx)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer blocker.Rollback(ctx)
+			lock := `SELECT id FROM gateways WHERE id=$1::uuid FOR UPDATE`
+			if !deleteWins {
+				lock = `SELECT id FROM gateways WHERE id=$1::uuid FOR KEY SHARE`
+			}
+			if _, err := blocker.Exec(ctx, lock, g.ID); err != nil {
+				t.Fatal(err)
+			}
+
+			deleteDone := make(chan error, 1)
+			if deleteWins {
+				go func() { deleteDone <- gs.Delete(ctx, g.ID) }()
+				waitForGatewayLockWait(t, ctx, pool, 1)
+				insertDone := make(chan error, 1)
+				go func() { _, err := ps.InsertPeer(ctx, "peer-key", "10.43.0.2", sessionID, g.ID, 1); insertDone <- err }()
+				waitForGatewayLockWait(t, ctx, pool, 2)
+				if err := blocker.Commit(ctx); err != nil {
+					t.Fatal(err)
+				}
+				if err := <-deleteDone; err != nil {
+					t.Fatalf("delete: %v", err)
+				}
+				if err := <-insertDone; err == nil {
+					t.Fatal("peer insert succeeded after gateway deletion")
+				}
+				assertNoOrphanPeer(t, ctx, pool)
+				return
+			}
+
+			insertDone := make(chan error, 1)
+			go func() { _, err := ps.InsertPeer(ctx, "peer-key", "10.43.0.2", sessionID, g.ID, 1); insertDone <- err }()
+			if err := <-insertDone; err != nil {
+				t.Fatalf("peer insert: %v", err)
+			}
+			deleteDone = make(chan error, 1)
+			go func() { deleteDone <- gs.Delete(ctx, g.ID) }()
+			waitForGatewayLockWait(t, ctx, pool, 1)
+			if err := blocker.Commit(ctx); err != nil {
+				t.Fatal(err)
+			}
+			if err := <-deleteDone; !errors.Is(err, ErrGatewayHasPeers) {
+				t.Fatalf("delete = %v, want ErrGatewayHasPeers", err)
+			}
+			var gatewayID string
+			if err := pool.QueryRow(ctx, `SELECT gateway_id::text FROM peers WHERE public_key='peer-key'`).Scan(&gatewayID); err != nil {
+				t.Fatal(err)
+			}
+			if gatewayID != g.ID {
+				t.Fatalf("peer gateway_id = %q, want %q", gatewayID, g.ID)
+			}
+		})
+	}
+}
+
+func waitForGatewayLockWait(t *testing.T, ctx context.Context, pool *pgxpool.Pool, want int) {
+	t.Helper()
+	deadline := time.Now().Add(5 * time.Second)
+	for time.Now().Before(deadline) {
+		var waiting int
+		if err := pool.QueryRow(ctx, `SELECT count(*) FROM pg_stat_activity WHERE datname=current_database() AND pid <> pg_backend_pid() AND wait_event_type='Lock'`).Scan(&waiting); err == nil && waiting >= want {
+			return
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	t.Fatal("timed out waiting for gateway row lock")
+}
+
+func assertNoOrphanPeer(t *testing.T, ctx context.Context, pool *pgxpool.Pool) {
+	t.Helper()
+	var peers, embedded int
+	if err := pool.QueryRow(ctx, `SELECT count(*), count(*) FILTER (WHERE gateway_id IS NULL) FROM peers`).Scan(&peers, &embedded); err != nil {
+		t.Fatal(err)
+	}
+	if peers != 0 || embedded != 0 {
+		t.Fatalf("peer rows after delete won: total=%d embedded=%d", peers, embedded)
 	}
 }

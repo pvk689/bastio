@@ -23,6 +23,11 @@ sudo bash e2e/dataplane.sh  # real WireGuard + nftables (needs CAP_NET_ADMIN)
 bash e2e/vm/dataplane-vm.sh # real WireGuard + nftables in a KVM VM (needs /dev/kvm)
 ```
 
+The PostgreSQL store test `TestGatewayDeletePeerInsertRace` deterministically exercises both lock
+orders of gateway deletion versus peer insertion, asserting either the insert fails after deletion
+or deletion returns `gateway_has_peers` while retaining the peer's `gateway_id`. Run it with the
+dedicated database configuration described below; the full E2E scripts are not needed for this race.
+
 ## Admin API in E2E
 
 There is no shared admin token. Every script obtains an admin JWT through the helper

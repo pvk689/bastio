@@ -416,21 +416,35 @@ const gatewayPeerCountSQL = `SELECT count(*) FROM peers WHERE gateway_id = $1::u
 // assigned to it: ON DELETE SET NULL would silently abandon those peers on
 // the remote gateway with no cleanup command.
 func (s *GatewayStore) Delete(ctx context.Context, id string) error {
+	tx, err := s.db.Begin(ctx)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback(ctx)
+	// Serialize with peer inserts: their gateway FK check takes KEY SHARE on
+	// this row. After this lock, the count and delete cannot race a new peer.
+	var lockedID string
+	if err := tx.QueryRow(ctx, `SELECT id::text FROM gateways WHERE id = $1::uuid FOR UPDATE`, id).Scan(&lockedID); err != nil {
+		if errors.Is(err, pgx.ErrNoRows) {
+			return ErrGatewayNotFound
+		}
+		return err
+	}
 	var peers int64
-	if err := s.db.QueryRow(ctx, gatewayPeerCountSQL, id).Scan(&peers); err != nil {
+	if err := tx.QueryRow(ctx, gatewayPeerCountSQL, id).Scan(&peers); err != nil {
 		return err
 	}
 	if peers > 0 {
 		return ErrGatewayHasPeers
 	}
-	tag, err := s.db.Exec(ctx, `DELETE FROM gateways WHERE id = $1::uuid`, id)
+	tag, err := tx.Exec(ctx, `DELETE FROM gateways WHERE id = $1::uuid`, id)
 	if err != nil {
 		return err
 	}
 	if tag.RowsAffected() == 0 {
 		return ErrGatewayNotFound
 	}
-	return nil
+	return tx.Commit(ctx)
 }
 
 // PeerGateway returns the gateway a peer was provisioned on, plus its IP.
