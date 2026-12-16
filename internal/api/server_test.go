@@ -41,6 +41,13 @@ func (f *fakeAuth) Login(context.Context, string) (*auth.Tokens, error) {
 }
 func (f *fakeAuth) ConsumeLoginCode(context.Context, string) (*auth.Identity, auth.LoginContext, error) {
 	if f.adminErr != nil {
+		if errors.Is(f.adminErr, auth.ErrUserDisabled) && f.identity != nil {
+			ctx := f.adminContext
+			if ctx == "" {
+				ctx = auth.ContextUI
+			}
+			return f.identity, ctx, f.adminErr
+		}
 		return nil, "", f.adminErr
 	}
 	if f.identity == nil {

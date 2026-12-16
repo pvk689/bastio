@@ -187,7 +187,10 @@ func TestAdminLoginRejectsNonAllowlistedEmailAndBadCode(t *testing.T) {
 		{"case-insensitive allowlist", `{"login_code":"ABCD-EFGH"}`, "ADMIN@EXAMPLE.COM", nil, auth.ContextUI, http.StatusOK, ""},
 		{"not allowlisted", `{"login_code":"ABCD-EFGH"}`, "bob@example.com", nil, auth.ContextUI, http.StatusForbidden, "admin_forbidden"},
 		{"cli context code", `{"login_code":"ABCD-EFGH"}`, "admin@example.com", nil, auth.ContextCLI, http.StatusForbidden, "admin_forbidden"},
+		{"unknown context", `{"login_code":"ABCD-EFGH"}`, "admin@example.com", nil, "other", http.StatusForbidden, "admin_forbidden"},
+		{"disabled account", `{"login_code":"ABCD-EFGH"}`, "admin@example.com", auth.ErrUserDisabled, auth.ContextUI, http.StatusForbidden, "user_disabled"},
 		{"invalid code", `{"login_code":"BAD"}`, "", auth.ErrInvalidLoginCode, auth.ContextUI, http.StatusUnauthorized, "invalid_grant"},
+		{"internal error", `{"login_code":"ABCD-EFGH"}`, "admin@example.com", errors.New("secret backend detail"), auth.ContextUI, http.StatusBadGateway, "store_error"},
 		{"missing code", `{}`, "admin@example.com", nil, auth.ContextUI, http.StatusBadRequest, "invalid_request"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -206,7 +209,7 @@ func TestAdminLoginRejectsNonAllowlistedEmailAndBadCode(t *testing.T) {
 			if tc.want != http.StatusOK && out["access_token"] != nil {
 				t.Fatalf("rejected login issued a token: %v", out)
 			}
-			shouldAudit := tc.want == http.StatusOK || tc.name == "not allowlisted" || tc.name == "cli context code" || tc.name == "invalid code"
+			shouldAudit := tc.want == http.StatusOK || tc.name == "not allowlisted" || tc.name == "cli context code" || tc.name == "disabled account" || tc.name == "internal error" || tc.name == "invalid code" || tc.name == "unknown context"
 			if len(ps.audits) != map[bool]int{true: 1, false: 0}[shouldAudit] {
 				t.Fatalf("unexpected audit presence: actions=%v", ps.audits)
 			}
@@ -216,11 +219,36 @@ func TestAdminLoginRejectsNonAllowlistedEmailAndBadCode(t *testing.T) {
 			if tc.name == "not allowlisted" && ps.auditActors[0] != "u1" {
 				t.Fatalf("verified rejected actor missing from audit: %v", ps.auditActors)
 			}
-			if tc.name == "invalid code" && ps.auditActors[0] != "" {
-				t.Fatalf("unknown actor should remain null: %v", ps.auditActors)
+			if tc.name == "disabled account" && ps.auditActors[0] != "u1" {
+				t.Fatalf("verified disabled actor missing from audit: %v", ps.auditActors)
 			}
-			if tc.name == "cli context code" && ps.auditActors[0] != "u1" {
-				t.Fatalf("verified CLI-context identity should be actor: %v", ps.auditActors)
+			if shouldAudit {
+				wantContext, wantReason := "unknown", ""
+				switch tc.name {
+				case "allowlisted email", "case-insensitive allowlist":
+					wantContext, wantReason = "ui", "authenticated"
+				case "not allowlisted":
+					wantContext, wantReason = "ui", "not_admin"
+				case "cli context code":
+					wantContext, wantReason = "cli", "wrong_context"
+				case "unknown context":
+					wantReason = "wrong_context"
+				case "disabled account":
+					wantContext, wantReason = "ui", "user_disabled"
+				case "invalid code":
+					wantReason = "invalid_code"
+				case "internal error":
+					wantReason = "internal_error"
+				}
+				if ps.auditMetas[0]["context"] != wantContext || ps.auditMetas[0]["reason"] != wantReason || ps.auditMetas[0]["outcome"] != map[bool]string{true: "success", false: "failure"}[tc.want == http.StatusOK] {
+					t.Errorf("audit metadata = %#v, want context=%s reason=%s", ps.auditMetas[0], wantContext, wantReason)
+				}
+				if (tc.name == "invalid code" || tc.name == "internal error") && ps.auditActors[0] != "" {
+					t.Errorf("unverified failure actor = %q", ps.auditActors[0])
+				}
+				if tc.name == "disabled account" && ps.auditMetas[0]["context"] != "ui" {
+					t.Errorf("disabled audit lost verified bound context: %#v", ps.auditMetas[0])
+				}
 			}
 		})
 	}

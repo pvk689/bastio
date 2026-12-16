@@ -97,11 +97,17 @@ function hasMoreFromResponse(response, list, limit) {
 function AuditDetail({ event }) {
   const meta = event.meta || {}
   const entries = Object.entries(meta)
-  const actorSource = meta.via === 'admin_jwt'
-    ? 'Admin console (JWT)'
-    : event.actorSystem
-      ? 'System / internal'
-      : 'Client session'
+  const actorSource = event.action === 'auth.login'
+    ? meta.context === 'cli'
+      ? 'CLI login'
+      : meta.context === 'ui'
+        ? 'Admin UI login'
+        : 'Unknown login context'
+    : meta.via === 'admin_jwt'
+      ? 'Admin console (JWT)'
+      : event.actorSystem
+        ? 'Unknown source'
+        : 'Client session'
   return (
     <div className="drawer-stack">
       <div className="detail-identity">

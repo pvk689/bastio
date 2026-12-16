@@ -164,7 +164,10 @@ func (s *Server) adminLogin(w http.ResponseWriter, r *http.Request) {
 	}
 	id, loginContext, err := s.auth.ConsumeLoginCode(r.Context(), req.LoginCode)
 	contextValue := "unknown"
-	if err == nil && (loginContext == auth.ContextUI || loginContext == auth.ContextCLI) {
+	// ConsumeLoginCode may return the verified identity and its bound context
+	// alongside ErrUserDisabled. Trust that context only with a verified user;
+	// never infer it from the submitted code or request fields.
+	if id != nil && id.UserID != "" && (loginContext == auth.ContextUI || loginContext == auth.ContextCLI) {
 		contextValue = string(loginContext)
 	}
 	audit := func(outcome, reason string, actorID *string) {

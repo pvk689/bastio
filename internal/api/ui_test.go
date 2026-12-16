@@ -363,6 +363,33 @@ func TestUIAuditRowHasSingleDetailsAction(t *testing.T) {
 	}
 }
 
+func TestUIAuditShowsLoginContextInActorSource(t *testing.T) {
+	var bundle strings.Builder
+	err := fs.WalkDir(adminui.FS(), "assets", func(name string, d fs.DirEntry, err error) error {
+		if err != nil || d.IsDir() || !strings.HasSuffix(name, ".js") {
+			return err
+		}
+		body, err := fs.ReadFile(adminui.FS(), name)
+		if err != nil {
+			return err
+		}
+		bundle.Write(body)
+		return nil
+	})
+	if err != nil {
+		t.Fatalf("read embedded assets: %v", err)
+	}
+	js := bundle.String()
+	for _, want := range []string{"CLI login", "Admin UI login", "Unknown login context", "Unknown actor"} {
+		if !strings.Contains(js, want) {
+			t.Errorf("admin UI bundle missing audit label %q", want)
+		}
+	}
+	if strings.Contains(js, "System / internal") {
+		t.Error("anonymous actor should not be represented as System / internal")
+	}
+}
+
 // Normal UI copy must stay free of internal auth mechanics. Technical notes
 // about the admin email allowlist, one-time codes, redirects, tab-scoped
 // tokens and disk storage belong in the docs, not on the login or app chrome.
