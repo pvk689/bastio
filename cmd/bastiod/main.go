@@ -7,6 +7,7 @@ import (
 	"flag"
 	"fmt"
 	"log"
+	"net"
 	"net/http"
 	"os"
 	"os/signal"
@@ -189,20 +190,25 @@ func main() {
 		// unbounded and reclaim idle keep-alives instead.
 		IdleTimeout: 120 * time.Second,
 	}
+	errCh := make(chan error, 1)
 	var metricsSrv *http.Server
+	var metricsListener net.Listener
 	if cfg.Monitoring.Addr != "" {
+		metricsListener, err = net.Listen("tcp", cfg.Monitoring.Addr)
+		if err != nil {
+			log.Fatalf("metrics listener %s: %v", cfg.Monitoring.Addr, err)
+		}
 		metricsMux := http.NewServeMux()
 		metricsMux.Handle("/metrics", apiServer.MetricsHandler(3*time.Second))
 		metricsSrv = &http.Server{Addr: cfg.Monitoring.Addr, Handler: metricsMux, ReadHeaderTimeout: 2 * time.Second}
 		go func() {
 			log.Printf("metrics listener enabled on %s", cfg.Monitoring.Addr)
-			if err := metricsSrv.ListenAndServe(); err != nil && err != http.ErrServerClosed {
-				log.Printf("metrics listener: %v", err)
+			if err := metricsSrv.Serve(metricsListener); err != nil && err != http.ErrServerClosed {
+				errCh <- fmt.Errorf("metrics listener: %w", err)
 			}
 		}()
 	}
 
-	errCh := make(chan error, 1)
 	go func() {
 		log.Printf("bastiod listening on %s", cfg.Server.Addr)
 		var err error

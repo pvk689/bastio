@@ -2,6 +2,7 @@ package api
 
 import (
 	"context"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -28,6 +29,52 @@ func (g failingMetricsGatewayStore) List(context.Context) ([]store.Gateway, erro
 
 func (m *metricsStore) DashboardCounts(context.Context) (store.DashboardCounts, error) {
 	return m.counts, m.err
+}
+
+type blockingMetricsStore struct {
+	*memStore
+	entered chan struct{}
+}
+
+func (m *blockingMetricsStore) DashboardCounts(ctx context.Context) (store.DashboardCounts, error) {
+	close(m.entered)
+	<-ctx.Done()
+	return store.DashboardCounts{}, ctx.Err()
+}
+
+func TestMetricsScrapeDeadlineWaitsForStoreContext(t *testing.T) {
+	ms := &blockingMetricsStore{memStore: newMemStore(), entered: make(chan struct{})}
+	s := New(config.Default(), &fakeAuth{}, ms, &recordingIPAM{}, peer.NewFakeManager(), &recordingFirewall{}, "pub")
+	started := make(chan struct{})
+	done := make(chan *httptest.ResponseRecorder, 1)
+	go func() {
+		close(started)
+		rr := httptest.NewRecorder()
+		s.MetricsHandler(20*time.Millisecond).ServeHTTP(rr, httptest.NewRequest(http.MethodGet, "/metrics", nil))
+		done <- rr
+	}()
+	<-started
+	<-ms.entered
+	select {
+	case rr := <-done:
+		if rr.Code != http.StatusServiceUnavailable {
+			t.Fatalf("canceled scrape status=%d body=%s", rr.Code, rr.Body.String())
+		}
+	case <-time.After(time.Second):
+		t.Fatal("scrape did not return after store observed canceled context")
+	}
+}
+
+func TestMetricsPortAlreadyInUse(t *testing.T) {
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ln.Close()
+	_, err = net.Listen("tcp", ln.Addr().String())
+	if err == nil {
+		t.Fatal("second listener unexpectedly bound occupied metrics address")
+	}
 }
 
 func TestMetricsScrapeSnapshotAndFailure(t *testing.T) {
