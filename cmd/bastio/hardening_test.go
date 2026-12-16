@@ -9,6 +9,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -271,6 +272,8 @@ func TestStateFileMode0600(t *testing.T) {
 func TestEnsureAccessKeepsConnectState(t *testing.T) {
 	cliEnv(t)
 	release := make(chan struct{})
+	var releaseOnce sync.Once
+	defer releaseOnce.Do(func() { close(release) })
 	entered := make(chan struct{})
 	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path == "/token" {
@@ -291,6 +294,17 @@ func TestEnsureAccessKeepsConnectState(t *testing.T) {
 		_, _ = ensureAccess(context.Background(), newClient(), &st)
 		close(done)
 	}()
+	go func() {
+		select {
+		case <-done:
+		case <-time.After(10 * time.Second):
+			select {
+			case <-release:
+			default:
+				close(release)
+			}
+		}
+	}()
 	<-entered
 	// `bastio connect` finishes meanwhile and records its peer/interface.
 	connected := loadState()
@@ -298,7 +312,7 @@ func TestEnsureAccessKeepsConnectState(t *testing.T) {
 	connected.Connected, connected.PublicKey, connected.Interface = true, "peer", "wg0"
 	connected.Profiles = []stateProfile{{Interface: "wg0"}}
 	_ = saveState(connected)
-	close(release)
+	releaseOnce.Do(func() { close(release) })
 	<-done
 	got := loadState()
 	t.Logf("after concurrent refresh: PublicKey=%q Interface=%q profiles=%d", got.PublicKey, got.Interface, len(got.Profiles))

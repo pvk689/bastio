@@ -44,12 +44,14 @@ func acquireLock(name string) (*sessionLock, error) {
 	path := filepath.Join(dir, name)
 	deadline := time.Now().Add(refreshLockTimeout)
 	for {
-		if err := invoker.Active().CheckPath(path); err != nil {
-			return nil, err
+		inv := invoker.Active()
+		if inv != nil {
+			if err := inv.CheckPath(path); err != nil {
+				return nil, err
+			}
 		}
 		_, beforeErr := os.Lstat(path)
-		created := os.IsNotExist(beforeErr)
-		if beforeErr != nil && !created {
+		if beforeErr != nil && !os.IsNotExist(beforeErr) {
 			return nil, fmt.Errorf("inspect session lock %s: %w", path, beforeErr)
 		}
 		f, err := openNoFollow(path, os.O_CREATE|os.O_RDWR, 0600)
@@ -60,19 +62,38 @@ func acquireLock(name string) (*sessionLock, error) {
 				_ = f.Close()
 				return nil, fmt.Errorf("refusing unsafe session lock %s", path)
 			}
-			if err := secureLockFile(f); err != nil {
-				_ = f.Close()
-				return nil, fmt.Errorf("secure session lock: %w", err)
+			expectedUID := -1
+			if inv != nil {
+				expectedUID = inv.UID
 			}
-			if inv := invoker.Active(); inv != nil {
-				if uid, _, ok := fileOwner(fi); ok && uid != inv.UID && uid != 0 {
+			initialUID, err := validateLockFile(f, expectedUID)
+			if err != nil {
+				_ = f.Close()
+				return nil, fmt.Errorf("refusing unsafe session lock %s: %w", path, err)
+			}
+			if inv != nil && initialUID != inv.UID && initialUID != 0 {
+				_ = f.Close()
+				return nil, fmt.Errorf("refusing session lock %s owned by uid %d", path, initialUID)
+			}
+			if err := lockFile(f); err == nil {
+				uid, err := validateLockFile(f, expectedUID)
+				if err != nil {
+					_ = unlockFile(f)
+					_ = f.Close()
+					return nil, fmt.Errorf("refusing unsafe session lock %s: %w", path, err)
+				}
+				if inv != nil && uid != inv.UID && uid != 0 {
+					_ = unlockFile(f)
 					_ = f.Close()
 					return nil, fmt.Errorf("refusing session lock %s owned by uid %d", path, uid)
 				}
-			}
-			if err := lockFile(f); err == nil {
+				if err := secureLockFile(f); err != nil {
+					_ = unlockFile(f)
+					_ = f.Close()
+					return nil, fmt.Errorf("secure session lock: %w", err)
+				}
 				if inv := invoker.Active(); inv != nil {
-					if uid, _, ok := fileOwner(fi); ok && (created || uid == 0) {
+					if uid == 0 {
 						if err := chownLockFile(f, inv.UID, inv.GID); err != nil {
 							_ = unlockFile(f)
 							_ = f.Close()

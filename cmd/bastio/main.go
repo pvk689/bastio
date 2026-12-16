@@ -400,7 +400,7 @@ func prepareInvoker(warn io.Writer) error {
 			}
 		}
 	}
-	for _, name := range []string{"state.json", "state.json.corrupt", "config.yaml", "wg.key", "state.lock", "refresh.lock", "keychain-backend"} {
+	for _, name := range []string{"state.json", "state.json.corrupt", "config.yaml", "wg.key", "keychain-backend"} {
 		adoptRootOwnedFile(inv, warn, filepath.Join(dir, name))
 	}
 	if matches, err := filepath.Glob(filepath.Join(dir, "wg*.conf")); err == nil {

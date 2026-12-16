@@ -21,3 +21,13 @@ func isLockBusy(err error) bool { return errors.Is(err, windows.ERROR_LOCK_VIOLA
 
 func chownLockFile(*os.File, int, int) error { return nil }
 func secureLockFile(f *os.File) error        { return f.Chmod(0600) }
+func validateLockFile(f *os.File, _ int) (int, error) {
+	fi, err := f.Stat()
+	if err != nil {
+		return 0, err
+	}
+	if !fi.Mode().IsRegular() {
+		return 0, errors.New("not a regular file")
+	}
+	return 0, nil
+}

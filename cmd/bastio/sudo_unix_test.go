@@ -148,6 +148,75 @@ func TestSudoWritesFilesOwnedByInvokingUser(t *testing.T) {
 	}
 }
 
+func TestSudoLockHardlinkRejectedWithoutMutation(t *testing.T) {
+	if os.Geteuid() != 0 {
+		t.Skip("ownership assertions need root")
+	}
+	cliEnv(t)
+	_, base := sudoIdentity(t)
+	dir := filepath.Join(base, "bastio")
+	if err := os.MkdirAll(dir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	lockPath := filepath.Join(dir, "state.lock")
+	alias := filepath.Join(dir, "alias")
+	if err := os.WriteFile(lockPath, []byte("old marker"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Link(lockPath, alias); err != nil {
+		t.Fatal(err)
+	}
+	beforeUID, beforeGID, beforeMode := statOwnership(t, lockPath)
+	if err := prepareInvoker(io.Discard); err != nil {
+		t.Fatal(err)
+	}
+	if gotUID, gotGID, gotMode := statOwnership(t, lockPath); gotUID != beforeUID || gotGID != beforeGID || gotMode != beforeMode {
+		t.Fatalf("prepareInvoker changed hardlink lock: %d:%d %04o", gotUID, gotGID, gotMode)
+	}
+	if _, err := acquireLock("state.lock"); err == nil {
+		t.Fatal("accepted hardlinked lock")
+	}
+	for _, p := range []string{lockPath, alias} {
+		uid, gid, mode := statOwnership(t, p)
+		b, readErr := os.ReadFile(p)
+		if readErr != nil || string(b) != "old marker" || uid != beforeUID || gid != beforeGID || mode != beforeMode {
+			t.Errorf("%s changed: owner=%d:%d mode=%04o content=%q err=%v", p, uid, gid, mode, b, readErr)
+		}
+	}
+}
+
+func TestSudoForeignOwnerLockRejectedWithoutMutation(t *testing.T) {
+	if os.Geteuid() != 0 {
+		t.Skip("foreign ownership assertions need root")
+	}
+	cliEnv(t)
+	_, base := sudoIdentity(t)
+	dir := filepath.Join(base, "bastio")
+	if err := os.MkdirAll(dir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	path := filepath.Join(dir, "refresh.lock")
+	content := []byte("foreign lock")
+	if err := os.WriteFile(path, content, 0644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chown(path, 12345, 12345); err != nil {
+		t.Fatal(err)
+	}
+	uid, gid, mode := statOwnership(t, path)
+	if err := prepareInvoker(io.Discard); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := acquireLock("refresh.lock"); err == nil {
+		t.Fatal("accepted foreign-owned lock")
+	}
+	afterUID, afterGID, afterMode := statOwnership(t, path)
+	afterContent, readErr := os.ReadFile(path)
+	if readErr != nil || afterUID != uid || afterGID != gid || afterMode != mode || string(afterContent) != string(content) {
+		t.Fatalf("foreign lock changed: owner=%d:%d mode=%04o content=%q err=%v", afterUID, afterGID, afterMode, afterContent, readErr)
+	}
+}
+
 // A config directory left root-owned by an older client is repaired before the
 // command runs, so an upgrade does not require a manual chown.
 func TestSudoRepairsRootOwnedConfigDir(t *testing.T) {
