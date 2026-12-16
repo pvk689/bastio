@@ -191,18 +191,15 @@ func main() {
 		IdleTimeout: 120 * time.Second,
 	}
 	errCh := make(chan error, 1)
-	var metricsSrv *http.Server
-	var metricsListener net.Listener
-	if cfg.Monitoring.Addr != "" {
-		metricsListener, err = net.Listen("tcp", cfg.Monitoring.Addr)
-		if err != nil {
-			log.Fatalf("metrics listener %s: %v", cfg.Monitoring.Addr, err)
-		}
-		metricsMux := http.NewServeMux()
-		metricsMux.Handle("/metrics", apiServer.MetricsHandler(3*time.Second))
-		metricsSrv = &http.Server{Addr: cfg.Monitoring.Addr, Handler: metricsMux, ReadHeaderTimeout: 2 * time.Second}
+	metricsMux := http.NewServeMux()
+	metricsMux.Handle("/metrics", apiServer.MetricsHandler(3*time.Second))
+	metricsSrv, metricsListener, err := startMetricsServer(cfg.Monitoring.Addr, metricsMux)
+	if err != nil {
+		log.Fatalf("metrics listener: %v", err)
+	}
+	if metricsSrv != nil {
+		log.Printf("metrics listener enabled on %s", cfg.Monitoring.Addr)
 		go func() {
-			log.Printf("metrics listener enabled on %s", cfg.Monitoring.Addr)
 			if err := metricsSrv.Serve(metricsListener); err != nil && err != http.ErrServerClosed {
 				errCh <- fmt.Errorf("metrics listener: %w", err)
 			}
@@ -239,6 +236,17 @@ func main() {
 			log.Printf("metrics shutdown: %v", err)
 		}
 	}
+}
+
+func startMetricsServer(addr string, handler http.Handler) (*http.Server, net.Listener, error) {
+	if addr == "" {
+		return nil, nil, nil
+	}
+	listener, err := net.Listen("tcp", addr)
+	if err != nil {
+		return nil, nil, fmt.Errorf("bind %s: %w", addr, err)
+	}
+	return &http.Server{Addr: addr, Handler: handler, ReadHeaderTimeout: 2 * time.Second}, listener, nil
 }
 
 func writeReadyError(w http.ResponseWriter, dependency string, err error) {
