@@ -103,8 +103,13 @@ Login flow security:
   sent only in the token exchange. The client secret is required too, so a
   leaked authorization code alone is useless.
 - **ID token**: RS256 only (no `none`/HS256), signature verified against the
-  issuer JWKS, issuer/audience/authorized-party checked, `exp`/`iat` with 2
-  minutes of clock skew, and the nonce must match the state entry.
+  issuer JWKS, issuer/audience/authorized-party checked, `email_verified` must
+  explicitly be true, `exp`/`iat` retain 2 minutes of clock skew, and `iat` must
+  precede `exp`. There is no additional maximum-age rule for otherwise valid
+  tokens; the nonce must match the state entry.
+- Admin JWT validation also requires a positive `iat` not in the future and
+  strictly earlier than `exp`; the issued token lifetime remains bounded by
+  the configured admin TTL. No additional maximum-age rule is imposed.
 - **One-time code**: 8 symbols from an unambiguous alphabet, stored as a hash,
   5 minute TTL, consumed atomically, and minted for a `context=cli|ui`.
   `/admin/login` refuses any code that was not minted for `context=ui`, so a

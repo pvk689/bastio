@@ -438,7 +438,7 @@ func (s *Service) FinishLogin(ctx context.Context, state, code string) (*LoginRe
 	}
 	// Google always verifies the address it returns in an ID token. If an
 	// issuer says otherwise, never create an account for it.
-	if raw, ok := claims["email_verified"]; ok && !claimTrue(raw) {
+	if raw, ok := claims["email_verified"]; !ok || !claimTrue(raw) {
 		return nil, fmt.Errorf("%w: email %q is not verified", ErrIdentityProvider, email)
 	}
 	// The issuer is fixed by configuration, so sub alone is the stable key:
@@ -633,8 +633,12 @@ func (s *Service) verifyIDToken(ctx context.Context, token, nonce string) (map[s
 		return nil, fmt.Errorf("%w: ID token is expired", ErrIdentityProvider)
 	}
 	iat := claimUnix(claims["iat"])
-	if iat == 0 || time.Unix(iat, 0).After(now.Add(clockSkew)) {
+	issuedAt := time.Unix(iat, 0)
+	if iat == 0 || issuedAt.After(now.Add(clockSkew)) {
 		return nil, fmt.Errorf("%w: ID token was issued in the future", ErrIdentityProvider)
+	}
+	if !issuedAt.Before(time.Unix(exp, 0)) {
+		return nil, fmt.Errorf("%w: ID token issued-at must precede expiry", ErrIdentityProvider)
 	}
 	return claims, nil
 }

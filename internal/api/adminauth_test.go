@@ -9,6 +9,7 @@ import (
 
 	"github.com/pvk689/bastio/internal/auth"
 	"github.com/pvk689/bastio/internal/config"
+	"github.com/pvk689/bastio/internal/store"
 )
 
 const testAdminJWTSecret = "unit-test-admin-jwt-secret-0123456789"
@@ -83,6 +84,14 @@ func TestAdminJWTRejectsForgedExpiredAndWrongAudience(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	futureIat, err := encodeAdminJWT(testAdminJWTSecret, adminClaims{Sub: "u1", Iat: now.Add(time.Minute).Unix(), Exp: now.Add(time.Hour).Unix(), Iss: adminJWTIssuer, Aud: adminJWTAudience})
+	if err != nil {
+		t.Fatal(err)
+	}
+	badOrder, err := encodeAdminJWT(testAdminJWTSecret, adminClaims{Sub: "u1", Iat: now.Add(time.Hour).Unix(), Exp: now.Add(time.Minute).Unix(), Iss: adminJWTIssuer, Aud: adminJWTAudience})
+	if err != nil {
+		t.Fatal(err)
+	}
 	tampered := testAdminJWT(t, "u1")
 	tampered = tampered[:len(tampered)-3] + "AAA"
 
@@ -97,6 +106,8 @@ func TestAdminJWTRejectsForgedExpiredAndWrongAudience(t *testing.T) {
 		{"expired", testAdminJWTSecret, expired},
 		{"wrong audience", testAdminJWTSecret, wrongAud},
 		{"wrong issuer", testAdminJWTSecret, wrongIss},
+		{"future iat", testAdminJWTSecret, futureIat},
+		{"iat after exp", testAdminJWTSecret, badOrder},
 		{"tampered signature", testAdminJWTSecret, tampered},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -233,5 +244,54 @@ func TestAdminAuditRecordsJWTActor(t *testing.T) {
 	}
 	if ps.auditMetas[0]["user_agent"] != "bastio-admin-test/1.0" {
 		t.Fatalf("audit metadata user_agent = %v", ps.auditMetas[0]["user_agent"])
+	}
+}
+
+func TestInternalStoreErrorIsNotReturnedToClient(t *testing.T) {
+	ps := newMemStore()
+	ps.rulesErr = errors.New("pgx: password=secret internal-host")
+	ts := newHardenedServer(&fakeAuth{}, ps, &recordingIPAM{})
+	t.Cleanup(ts.Close)
+	resp, body := doWithHeaders(t, http.MethodGet, ts.URL+"/admin/rules", "", "", testAdminHeaders(t))
+	description, _ := body["error_description"].(string)
+	if resp.StatusCode != http.StatusInternalServerError || strings.Contains(description, "secret") || strings.Contains(description, "pgx") || description != "could not load rules" {
+		t.Fatalf("backend detail leaked: status=%d response=%v", resp.StatusCode, body)
+	}
+}
+
+func TestAdminMutationWarnsIfAuditFails(t *testing.T) {
+	ps := newMemStore()
+	ps.auditErr = errors.New("audit backend unavailable")
+	ts := newHardenedServer(&fakeAuth{}, ps, &recordingIPAM{})
+	t.Cleanup(ts.Close)
+	resp, out := doWithHeaders(t, http.MethodPost, ts.URL+"/admin/rules", `{"name":"warn","effect":"allow","subjects":{"users":["*"]}}`, "", testAdminHeaders(t))
+	warnings, _ := out["warnings"].([]any)
+	if resp.StatusCode != http.StatusCreated || len(warnings) == 0 {
+		t.Fatalf("mutation response = %d %v", resp.StatusCode, out)
+	}
+}
+
+func TestAdminJWTAllowsIssuedAtWithinClockSkew(t *testing.T) {
+	now := time.Now()
+	tok, err := encodeAdminJWT(testAdminJWTSecret, adminClaims{Sub: "u1", Iat: now.Add(-time.Minute).Unix(), Exp: now.Add(time.Hour).Unix(), Iss: adminJWTIssuer, Aud: adminJWTAudience})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := parseAdminJWT(testAdminJWTSecret, tok, now); err != nil {
+		t.Fatalf("valid recent iat rejected: %v", err)
+	}
+}
+
+func TestDisableUserWarnsOnCleanupFailure(t *testing.T) {
+	ps := newMemStore()
+	ps.cleanupErr = errors.New("backend unavailable")
+	ps.sessionsUser["u1"] = []store.SessionRow{{ID: "s1"}}
+	ps.sessionPeers["s1"] = []store.SessionPeer{{PublicKey: "peer", IP: "10.42.0.2"}}
+	ts := newHardenedServer(&fakeAuth{}, ps, &recordingIPAM{})
+	t.Cleanup(ts.Close)
+	resp, out := doWithHeaders(t, http.MethodPut, ts.URL+"/admin/users/u1", `{"status":"disabled"}`, "", testAdminHeaders(t))
+	warnings, _ := out["warnings"].([]any)
+	if resp.StatusCode != http.StatusOK || ps.userStatus["u1"] != "disabled" || len(warnings) == 0 {
+		t.Fatalf("disable response=%d body=%v status=%q", resp.StatusCode, out, ps.userStatus["u1"])
 	}
 }

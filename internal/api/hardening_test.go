@@ -55,6 +55,9 @@ type memStore struct {
 	auditMetas  []map[string]any
 	sessionList []store.SessionRow
 	auditRows   []store.AuditRow
+	auditErr    error
+	rulesErr    error
+	cleanupErr  error
 	auditFilter *store.AuditFilter
 	limitSeen   int
 }
@@ -73,7 +76,7 @@ func newMemStore() *memStore {
 	}
 }
 
-func (m *memStore) ListRules(context.Context) ([]policy.Rule, error) { return m.rules, nil }
+func (m *memStore) ListRules(context.Context) ([]policy.Rule, error) { return m.rules, m.rulesErr }
 func (m *memStore) GetRule(_ context.Context, id string) (policy.Rule, error) {
 	for _, r := range m.rules {
 		if r.ID == id {
@@ -169,6 +172,9 @@ func (m *memStore) RevokeSession(_ context.Context, id string) error {
 	return m.revokeErr
 }
 func (m *memStore) RecordAudit(_ context.Context, actor *string, action, _ string, metadata map[string]any) error {
+	if m.auditErr != nil {
+		return m.auditErr
+	}
 	m.audits = append(m.audits, action)
 	if actor == nil {
 		m.auditActors = append(m.auditActors, "")
@@ -240,6 +246,9 @@ func (m *memStore) InsertPeer(_ context.Context, publicKey, ip, sessionID, gatew
 	return "peer-1", nil
 }
 func (m *memStore) DeletePeers(_ context.Context, sessionID string, ips []string) ([]store.SessionPeer, error) {
+	if m.cleanupErr != nil {
+		return nil, m.cleanupErr
+	}
 	rows, _ := m.PeersBySessionID(context.Background(), sessionID)
 	var out, keep []store.SessionPeer
 	for _, p := range rows {

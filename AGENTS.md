@@ -90,8 +90,12 @@ Each item has a regression assertion in `e2e/` (except where a unit test is note
    revokes all of the user's sessions **and** calls `Service.SetRevokeHook` to clean up peers immediately.
    Disabled user: login/refresh → `403 user_disabled`. `Revoke` by access token only
    matches the session's **current** token (a rotated token cannot log the session out).
-   Internal errors (pgx/IdP) are never returned to the client (generic `login_error`/`token_error`/
-   `auth_error`, details go to the log). (`e2e/main.sh`, `internal/auth/auth_test.go`,
+    Internal errors (pgx/IdP/backend) are never returned to the client (generic auth errors or
+    fixed API descriptions; operational detail goes to server logs). OIDC requires explicit
+    `email_verified=true`, and both OIDC/admin JWT require `iat < exp`; OIDC keeps the 2-minute
+    skew and neither token type gains a new maximum-age rule. Audit write failures after committed
+    changes and cleanup failures are logged and surfaced as response warnings where supported;
+    they do not imply rollback or reopen access. (`e2e/main.sh`, `internal/auth/auth_test.go`,
    `internal/auth/lifecycle_test.go`)
 
 4. **Peer/IP lease**: every path that deletes a peer (disconnect, admin revoke, session expiry

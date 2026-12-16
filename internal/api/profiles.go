@@ -32,6 +32,7 @@ type sessionResponse struct {
 	SessionConfig
 	Profiles  []SessionProfile `json:"profiles"`
 	Selection bool             `json:"selection"`
+	Warnings  []string         `json:"warnings,omitempty"`
 }
 
 // profilePlan is a computed profile before any lease or command is issued.

@@ -665,6 +665,10 @@ func TestFinishLoginRejectsBadIDTokens(t *testing.T) {
 		{"wrong nonce", func(f *fakeOIDC) { f.claimsExtra = map[string]any{"nonce": "another-nonce"} }},
 		{"missing email", func(f *fakeOIDC) { f.claimsReplace = map[string]any{"email": nil} }},
 		{"unverified email", func(f *fakeOIDC) { f.claimsExtra = map[string]any{"email_verified": false} }},
+		{"missing email verification", func(f *fakeOIDC) { f.claimsReplace = map[string]any{"email_verified": nil} }},
+		{"issued-at after expiry", func(f *fakeOIDC) {
+			f.claimsExtra = map[string]any{"iat": time.Now().Add(time.Hour).Unix(), "exp": time.Now().Add(2 * time.Minute).Unix()}
+		}},
 		{"no id_token", func(f *fakeOIDC) { f.omitIDToken = true }},
 	}
 	for _, tc := range cases {

@@ -431,7 +431,7 @@ func (s *Server) token(w http.ResponseWriter, r *http.Request) {
 		RefreshToken string `json:"refresh_token"`
 	}
 	if err := decode(r, &req); err != nil {
-		writeErr(w, http.StatusBadRequest, "invalid_request", err.Error())
+		writeErr(w, http.StatusBadRequest, "invalid_request", "request body must be valid JSON")
 		return
 	}
 	// The device-code grant was removed with the old IdP. Refreshing is the only
@@ -467,7 +467,7 @@ func (s *Server) createSession(w http.ResponseWriter, r *http.Request) {
 		Gateways  []string `json:"gateways"`
 	}
 	if err := decode(r, &req); err != nil {
-		writeErr(w, http.StatusBadRequest, "invalid_request", err.Error())
+		writeErr(w, http.StatusBadRequest, "invalid_request", "request body must be valid JSON")
 		return
 	}
 	key, err := wgtypes.ParseKey(req.PublicKey)
@@ -519,7 +519,8 @@ func (s *Server) createSession(w http.ResponseWriter, r *http.Request) {
 
 	allRules, err := s.rules(r.Context())
 	if err != nil {
-		writeErr(w, http.StatusInternalServerError, "store_error", err.Error())
+		log.Printf("api store_error: %v", err)
+		writeErr(w, http.StatusInternalServerError, "store_error", "could not load rules")
 		return
 	}
 	decision, err := policy.Aggregate(policy.Input{
@@ -527,7 +528,8 @@ func (s *Server) createSession(w http.ResponseWriter, r *http.Request) {
 		Rules: allRules, DefaultAction: s.cfg.Policy.DefaultAction,
 	})
 	if err != nil {
-		writeErr(w, http.StatusInternalServerError, "policy_error", err.Error())
+		log.Printf("api policy_error: %v", err)
+		writeErr(w, http.StatusInternalServerError, "policy_error", "policy evaluation failed")
 		return
 	}
 	if !decision.Allowed {
@@ -542,7 +544,8 @@ func (s *Server) createSession(w http.ResponseWriter, r *http.Request) {
 			writeErr(w, selectionErr.status, selectionErr.code, selectionErr.message)
 			return
 		}
-		writeErr(w, http.StatusInternalServerError, "gateway_error", err.Error())
+		log.Printf("api gateway_error: %v", err)
+		writeErr(w, http.StatusInternalServerError, "gateway_error", "gateway request failed")
 		return
 	}
 	if s.embeddedPlansRefused(plans) {
@@ -590,7 +593,8 @@ func (s *Server) createSession(w http.ResponseWriter, r *http.Request) {
 			activeIPAM, err = s.ipamFor(subnet)
 			if err != nil {
 				rollback()
-				writeErr(w, http.StatusServiceUnavailable, "ipam_error", err.Error())
+				log.Printf("api ipam_error: %v", err)
+				writeErr(w, http.StatusServiceUnavailable, "ipam_error", "IP allocation failed")
 				return
 			}
 		}
@@ -600,7 +604,8 @@ func (s *Server) createSession(w http.ResponseWriter, r *http.Request) {
 			ip, err = activeIPAM.Lease(r.Context(), sessionID)
 			if err != nil {
 				rollback()
-				writeErr(w, http.StatusServiceUnavailable, "ipam_error", err.Error())
+				log.Printf("api ipam_error: %v", err)
+				writeErr(w, http.StatusServiceUnavailable, "ipam_error", "IP allocation failed")
 				return
 			}
 			pending = ip
@@ -657,13 +662,15 @@ func (s *Server) createSession(w http.ResponseWriter, r *http.Request) {
 				PublicKey: key.String(), AssignedIP: ip.String(), AllowedIPs: allowedPeerIPs,
 			}); err != nil {
 				rollback()
-				writeErr(w, http.StatusBadGateway, "gateway_error", err.Error())
+				log.Printf("api gateway_error: %v", err)
+				writeErr(w, http.StatusBadGateway, "gateway_error", "gateway request failed")
 				return
 			}
 			if err := s.gateways.Enqueue(r.Context(), gatewayID, "firewall_apply",
 				firewallPayload(ip.String(), key.String(), cp)); err != nil {
 				rollback()
-				writeErr(w, http.StatusBadGateway, "gateway_error", err.Error())
+				log.Printf("api gateway_error: %v", err)
+				writeErr(w, http.StatusBadGateway, "gateway_error", "gateway request failed")
 				return
 			}
 		} else {
@@ -672,14 +679,16 @@ func (s *Server) createSession(w http.ResponseWriter, r *http.Request) {
 					PublicKey: key.String(), AssignedIP: ip, AllowedIPs: allowedPeerIPs,
 				}); err != nil {
 					rollback()
-					writeErr(w, http.StatusBadGateway, "wireguard_error", err.Error())
+					log.Printf("api wireguard_error: %v", err)
+					writeErr(w, http.StatusBadGateway, "wireguard_error", "WireGuard operation failed")
 					return
 				}
 			}
 			if s.firewall != nil {
 				if err := s.firewall.ApplyClient(r.Context(), cp); err != nil {
 					rollback()
-					writeErr(w, http.StatusBadGateway, "firewall_error", err.Error())
+					log.Printf("api firewall_error: %v", err)
+					writeErr(w, http.StatusBadGateway, "firewall_error", "firewall operation failed")
 					return
 				}
 			}
@@ -715,7 +724,10 @@ func (s *Server) createSession(w http.ResponseWriter, r *http.Request) {
 	if profiles[0].GatewayID != "" {
 		auditMeta["gateway"] = profiles[0].GatewayName
 	}
-	_ = s.store.RecordAudit(r.Context(), &id.UserID, "session.create", sessionID, auditMeta)
+	auditErr := s.store.RecordAudit(r.Context(), &id.UserID, "session.create", sessionID, auditMeta)
+	if auditErr != nil {
+		log.Printf("session audit failed: action=session.create: %v", auditErr)
+	}
 
 	dns := decision.DNS
 	if dns == "" {
@@ -727,7 +739,7 @@ func (s *Server) createSession(w http.ResponseWriter, r *http.Request) {
 		profiles[i].DNS = dns
 	}
 	primary := profiles[0]
-	writeJSON(w, http.StatusOK, sessionResponse{
+	response := sessionResponse{
 		SessionConfig: SessionConfig{
 			Interface: primary.Interface, ServerPubKey: primary.ServerPublicKey,
 			Endpoint: primary.Endpoint, AssignedIP: primary.AssignedIP,
@@ -737,7 +749,11 @@ func (s *Server) createSession(w http.ResponseWriter, r *http.Request) {
 		},
 		Profiles:  profiles,
 		Selection: true,
-	})
+	}
+	if auditErr != nil {
+		response.Warnings = []string{"session created but audit recording failed; check server logs"}
+	}
+	writeJSON(w, http.StatusOK, response)
 }
 
 func (s *Server) currentSession(w http.ResponseWriter, r *http.Request) {
@@ -748,13 +764,15 @@ func (s *Server) currentSession(w http.ResponseWriter, r *http.Request) {
 	}
 	rules, err := s.rules(r.Context())
 	if err != nil {
-		writeErr(w, http.StatusInternalServerError, "store_error", err.Error())
+		log.Printf("api store_error: %v", err)
+		writeErr(w, http.StatusInternalServerError, "store_error", "could not load current session")
 		return
 	}
 	decision, err := policy.Aggregate(policy.Input{UserID: id.UserID, Groups: id.Groups,
 		Device: s.device(id), Now: time.Now(), Rules: rules, DefaultAction: s.cfg.Policy.DefaultAction})
 	if err != nil {
-		writeErr(w, http.StatusInternalServerError, "policy_error", err.Error())
+		log.Printf("api policy_error: %v", err)
+		writeErr(w, http.StatusInternalServerError, "policy_error", "policy evaluation failed")
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{
@@ -823,19 +841,34 @@ func (s *Server) deleteSession(w http.ResponseWriter, r *http.Request) {
 		// 409, so surface the failure and let the client keep its state.
 		if teardownErr != nil {
 			writeErr(w, http.StatusBadGateway, "teardown_error",
-				"could not remove every peer; the session was kept: "+teardownErr.Error())
+				"could not remove every peer; the session was kept")
 			return
 		}
-		_ = s.store.RecordAudit(r.Context(), &id.UserID, "session.replace", sessionID, s.auditRequestMeta(r))
-		writeJSON(w, http.StatusOK, map[string]string{"status": "disconnected"})
+		auditErr := s.store.RecordAudit(r.Context(), &id.UserID, "session.replace", sessionID, s.auditRequestMeta(r))
+		if auditErr != nil {
+			log.Printf("session audit failed: action=session.replace: %v", auditErr)
+		}
+		response := map[string]any{"status": "disconnected"}
+		if auditErr != nil {
+			response["warnings"] = []string{"session replaced but audit recording failed; check server logs"}
+		}
+		writeJSON(w, http.StatusOK, response)
 		return
 	}
 	if err := s.auth.Revoke(r.Context(), tok); err != nil {
-		writeErr(w, http.StatusBadGateway, "revoke_error", err.Error())
+		log.Printf("session revoke failed: %v", err)
+		writeErr(w, http.StatusBadGateway, "revoke_error", "could not revoke the token")
 		return
 	}
-	_ = s.store.RecordAudit(r.Context(), &id.UserID, "session.delete", sessionID, s.auditRequestMeta(r))
-	writeJSON(w, http.StatusOK, map[string]string{"status": "revoked"})
+	auditErr := s.store.RecordAudit(r.Context(), &id.UserID, "session.delete", sessionID, s.auditRequestMeta(r))
+	if auditErr != nil {
+		log.Printf("session audit failed: action=session.delete: %v", auditErr)
+	}
+	response := map[string]any{"status": "revoked"}
+	if auditErr != nil {
+		response["warnings"] = []string{"session revoked but audit recording failed; check server logs"}
+	}
+	writeJSON(w, http.StatusOK, response)
 }
 
 // logout revokes the presented token. `bastio logout` tears down its local
@@ -866,13 +899,22 @@ func (s *Server) logout(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	if err := s.auth.Revoke(r.Context(), tok); err != nil {
+		log.Printf("logout revoke failed: %v", err)
 		writeErr(w, http.StatusBadGateway, "revoke_error", "could not revoke the token")
 		return
 	}
+	cleanupFailed := false
 	if s.store != nil && sessionID != "" {
-		_ = s.cleanupSessionPeer(r.Context(), sessionID)
+		if err := s.cleanupSessionPeer(r.Context(), sessionID); err != nil {
+			log.Printf("logout peer cleanup failed: %v", err)
+			cleanupFailed = true
+		}
 	}
-	writeJSON(w, http.StatusOK, map[string]string{"status": "revoked"})
+	response := map[string]any{"status": "revoked"}
+	if cleanupFailed {
+		response["warnings"] = []string{"token revoked but peer cleanup failed; cleanup will be retried"}
+	}
+	writeJSON(w, http.StatusOK, response)
 }
 
 func (s *Server) getPolicy(w http.ResponseWriter, r *http.Request) {
@@ -884,7 +926,8 @@ func (s *Server) getPolicy(w http.ResponseWriter, r *http.Request) {
 	port, _ := strconv.Atoi(r.URL.Query().Get("port"))
 	rules, err := s.rules(r.Context())
 	if err != nil {
-		writeErr(w, http.StatusInternalServerError, "store_error", err.Error())
+		log.Printf("api store_error: %v", err)
+		writeErr(w, http.StatusInternalServerError, "store_error", "could not load policy")
 		return
 	}
 	d, err := policy.EvaluateFull(policy.Input{
@@ -893,7 +936,8 @@ func (s *Server) getPolicy(w http.ResponseWriter, r *http.Request) {
 		Rules: rules, DefaultAction: s.cfg.Policy.DefaultAction,
 	})
 	if err != nil {
-		writeErr(w, http.StatusBadRequest, "policy_error", err.Error())
+		log.Printf("api policy_error: %v", err)
+		writeErr(w, http.StatusBadRequest, "policy_error", "policy evaluation failed")
 		return
 	}
 	writeJSON(w, http.StatusOK, d)
@@ -920,13 +964,15 @@ func (s *Server) streamPolicy(w http.ResponseWriter, r *http.Request) {
 		}
 		rules, err := s.rules(r.Context())
 		if err != nil {
-			writeErr(w, http.StatusInternalServerError, "store_error", err.Error())
+			log.Printf("api store_error: %v", err)
+			writeErr(w, http.StatusInternalServerError, "store_error", "could not load policy")
 			return
 		}
 		d, err := policy.Aggregate(policy.Input{UserID: id.UserID, Groups: id.Groups,
 			Device: s.device(id), Now: s.now(), Rules: rules, DefaultAction: s.cfg.Policy.DefaultAction})
 		if err != nil {
-			writeErr(w, http.StatusInternalServerError, "policy_error", err.Error())
+			log.Printf("api policy_error: %v", err)
+			writeErr(w, http.StatusInternalServerError, "policy_error", "policy evaluation failed")
 			return
 		}
 		if v := policy.UserVersion(d); v != want {
@@ -953,7 +999,8 @@ func (s *Server) adminUsers(w http.ResponseWriter, r *http.Request) {
 	}
 	users, err := s.store.ListUsers(r.Context())
 	if err != nil {
-		writeErr(w, http.StatusInternalServerError, "store_error", err.Error())
+		log.Printf("admin users: list failed: %v", err)
+		writeErr(w, http.StatusInternalServerError, "store_error", "could not load users")
 		return
 	}
 	writeJSON(w, http.StatusOK, users)
@@ -965,7 +1012,8 @@ func (s *Server) adminGroups(w http.ResponseWriter, r *http.Request) {
 	}
 	groups, err := s.store.ListGroups(r.Context())
 	if err != nil {
-		writeErr(w, http.StatusInternalServerError, "store_error", err.Error())
+		log.Printf("api store_error: %v", err)
+		writeErr(w, http.StatusInternalServerError, "store_error", "could not load groups")
 		return
 	}
 	writeJSON(w, http.StatusOK, groups)
@@ -1016,7 +1064,9 @@ func (s *Server) CleanupUserSessions(ctx context.Context, userID string) {
 		return
 	}
 	for _, session := range sessions {
-		_ = s.cleanupSessionPeer(ctx, session.ID)
+		if err := s.cleanupSessionPeer(ctx, session.ID); err != nil {
+			log.Printf("refresh reuse peer cleanup failed: %v", err)
+		}
 	}
 }
 
@@ -1038,11 +1088,12 @@ func (s *Server) adminCreateGroup(w http.ResponseWriter, r *http.Request) {
 	}
 	id, err := s.store.CreateGroup(r.Context(), req.Name, req.Source)
 	if err != nil {
-		writeErr(w, http.StatusBadGateway, "store_error", err.Error())
+		log.Printf("api store_error: %v", err)
+		writeErr(w, http.StatusBadGateway, "store_error", "could not create group")
 		return
 	}
-	s.adminAuditEvent(r, "group.create", id, map[string]any{"name": req.Name, "source": req.Source})
-	writeJSON(w, http.StatusCreated, map[string]string{"id": id})
+	auditOK := s.adminAuditEvent(r, "group.create", id, map[string]any{"name": req.Name, "source": req.Source})
+	writeJSON(w, http.StatusCreated, auditWarning(map[string]any{"id": id}, auditOK, "group creation"))
 }
 
 // reconcileFirewalls recomputes and re-applies the server-side policy for
@@ -1134,13 +1185,41 @@ func withReconcileWarning(body map[string]any, failed int) map[string]any {
 	return body
 }
 
+func mergeWarnings(body map[string]any, warnings ...string) map[string]any {
+	current, _ := body["warnings"].([]string)
+	for _, warning := range warnings {
+		if warning != "" {
+			current = append(current, warning)
+		}
+	}
+	if len(current) > 0 {
+		body["warnings"] = current
+	}
+	return body
+}
+
+func auditWarning(body map[string]any, ok bool, action string) map[string]any {
+	if !ok {
+		return mergeWarnings(body, action+" committed but audit recording failed; check server logs")
+	}
+	return body
+}
+
+func appendWarning(v any, warning string) []string {
+	if list, ok := v.([]string); ok {
+		return append(list, warning)
+	}
+	return []string{warning}
+}
+
 func (s *Server) adminRules(w http.ResponseWriter, r *http.Request) {
 	if !s.requireAdmin(w, r) {
 		return
 	}
 	rules, err := s.rules(r.Context())
 	if err != nil {
-		writeErr(w, http.StatusInternalServerError, "store_error", err.Error())
+		log.Printf("api store_error: %v", err)
+		writeErr(w, http.StatusInternalServerError, "store_error", "could not load rules")
 		return
 	}
 	writeJSON(w, http.StatusOK, rules)
@@ -1152,7 +1231,7 @@ func (s *Server) adminCreateRule(w http.ResponseWriter, r *http.Request) {
 	}
 	rule, hasEnabled, err := decodeRuleBody(r)
 	if err != nil {
-		writeErr(w, http.StatusBadRequest, "invalid_request", err.Error())
+		writeErr(w, http.StatusBadRequest, "invalid_request", "invalid rule request")
 		return
 	}
 	// An explicit "enabled" value is stored as sent. Omission keeps the
@@ -1169,19 +1248,26 @@ func (s *Server) adminCreateRule(w http.ResponseWriter, r *http.Request) {
 	// trimmed first so a rule has a single canonical spelling.
 	rule = policy.NormalizeRule(rule)
 	if err := policy.ValidateRule(rule); err != nil {
-		writeErr(w, http.StatusBadRequest, "invalid_rule", err.Error())
+		message := "rule failed validation"
+		if strings.Contains(err.Error(), "device posture is not supported") {
+			message = "device posture is not supported without an IdP that issues it"
+		}
+		writeErr(w, http.StatusBadRequest, "invalid_rule", message)
 		return
 	}
 	id, err := s.store.CreateRule(r.Context(), rule)
 	if err != nil {
-		writeErr(w, http.StatusBadGateway, "store_error", err.Error())
+		log.Printf("api store_error: %v", err)
+		writeErr(w, http.StatusBadGateway, "store_error", "could not create rule")
 		return
 	}
 	failed := s.reconcileFirewalls(r.Context())
-	s.adminAuditEvent(r, "rule.create", id, map[string]any{
+	auditOK := s.adminAuditEvent(r, "rule.create", id, map[string]any{
 		"name": rule.Name, "enabled": rule.Enabled,
 	})
-	writeJSON(w, http.StatusCreated, withReconcileWarning(map[string]any{"id": id}, failed))
+	body := withReconcileWarning(map[string]any{"id": id}, failed)
+	body = auditWarning(body, auditOK, "rule creation")
+	writeJSON(w, http.StatusCreated, body)
 }
 
 func (s *Server) adminDeleteRule(w http.ResponseWriter, r *http.Request) {
@@ -1194,12 +1280,19 @@ func (s *Server) adminDeleteRule(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if err := s.store.DeleteRule(r.Context(), id); err != nil {
-		writeErr(w, http.StatusNotFound, "not_found", err.Error())
+		if errors.Is(err, store.ErrRuleNotFound) {
+			writeErr(w, http.StatusNotFound, "not_found", "rule not found")
+		} else {
+			log.Printf("admin rule delete failed: %v", err)
+			writeErr(w, http.StatusBadGateway, "store_error", "could not delete rule")
+		}
 		return
 	}
 	failed := s.reconcileFirewalls(r.Context())
-	s.adminAuditEvent(r, "rule.delete", id, nil)
-	writeJSON(w, http.StatusOK, withReconcileWarning(map[string]any{"status": "deleted"}, failed))
+	auditOK := s.adminAuditEvent(r, "rule.delete", id, nil)
+	body := withReconcileWarning(map[string]any{"status": "deleted"}, failed)
+	body = auditWarning(body, auditOK, "rule deletion")
+	writeJSON(w, http.StatusOK, body)
 }
 
 func (s *Server) adminPolicyTest(w http.ResponseWriter, r *http.Request) {
@@ -1215,19 +1308,21 @@ func (s *Server) adminPolicyTest(w http.ResponseWriter, r *http.Request) {
 		Device   map[string]string `json:"device"`
 	}
 	if err := decode(r, &req); err != nil {
-		writeErr(w, http.StatusBadRequest, "invalid_request", err.Error())
+		writeErr(w, http.StatusBadRequest, "invalid_request", "request body must be valid JSON")
 		return
 	}
 	rules, err := s.rules(r.Context())
 	if err != nil {
-		writeErr(w, http.StatusInternalServerError, "store_error", err.Error())
+		log.Printf("api store_error: %v", err)
+		writeErr(w, http.StatusInternalServerError, "store_error", "could not load rules")
 		return
 	}
 	d, err := policy.EvaluateFull(policy.Input{UserID: req.UserID, Groups: req.Groups,
 		Destination: req.Dest, Port: req.Port, Protocol: req.Protocol, Device: req.Device,
 		Now: time.Now(), Rules: rules, DefaultAction: s.cfg.Policy.DefaultAction})
 	if err != nil {
-		writeErr(w, http.StatusBadRequest, "policy_error", err.Error())
+		log.Printf("api policy_error: %v", err)
+		writeErr(w, http.StatusBadRequest, "policy_error", "policy evaluation failed")
 		return
 	}
 	writeJSON(w, http.StatusOK, d)
@@ -1240,7 +1335,8 @@ func (s *Server) adminSessions(w http.ResponseWriter, r *http.Request) {
 	limit, _ := strconv.Atoi(r.URL.Query().Get("limit"))
 	sessions, err := s.store.Sessions(r.Context(), limit)
 	if err != nil {
-		writeErr(w, http.StatusInternalServerError, "store_error", err.Error())
+		log.Printf("api store_error: %v", err)
+		writeErr(w, http.StatusInternalServerError, "store_error", "could not load sessions")
 		return
 	}
 	writeJSON(w, http.StatusOK, sessions)
@@ -1263,18 +1359,28 @@ func (s *Server) adminRevokeSession(w http.ResponseWriter, r *http.Request) {
 	case errors.Is(err, store.ErrSessionAlreadyRevoked):
 		status = "already_revoked"
 	case errors.Is(err, store.ErrSessionNotFound):
-		writeErr(w, http.StatusNotFound, "not_found", err.Error())
+		writeErr(w, http.StatusNotFound, "not_found", "session not found")
 		return
 	case err != nil:
-		writeErr(w, http.StatusBadGateway, "store_error", err.Error())
+		log.Printf("api store_error: %v", err)
+		writeErr(w, http.StatusBadGateway, "store_error", "backend request failed")
 		return
 	}
 	// Admin revocation must tear down the live peer now, not at the next
 	// reaper pass: release leases, drop embedded state, enqueue gateway
 	// cleanup and remove the peer row. The reaper's later pass is a no-op.
-	_ = s.cleanupSessionPeer(r.Context(), req.ID)
-	s.adminAuditEvent(r, "session.revoke", req.ID, map[string]any{"result": status})
-	writeJSON(w, http.StatusOK, map[string]string{"status": status})
+	cleanupFailed := false
+	if err := s.cleanupSessionPeer(r.Context(), req.ID); err != nil {
+		log.Printf("admin session revoke cleanup failed: %v", err)
+		cleanupFailed = true
+	}
+	auditOK := s.adminAuditEvent(r, "session.revoke", req.ID, map[string]any{"result": status})
+	response := map[string]any{"status": status}
+	response = auditWarning(response, auditOK, "session revocation")
+	if cleanupFailed {
+		response["warnings"] = appendWarning(response["warnings"], "session revoked but peer cleanup failed; cleanup will be retried")
+	}
+	writeJSON(w, http.StatusOK, response)
 }
 
 func adminPathID(r *http.Request, prefix string) (string, bool) {
@@ -1349,7 +1455,8 @@ func (s *Server) adminAudit(w http.ResponseWriter, r *http.Request) {
 	probe.Limit = limit + 1
 	events, err := s.store.AuditQuery(r.Context(), probe)
 	if err != nil {
-		writeErr(w, http.StatusInternalServerError, "store_error", err.Error())
+		log.Printf("api store_error: %v", err)
+		writeErr(w, http.StatusInternalServerError, "store_error", "could not load audit events")
 		return
 	}
 	hasMore := len(events) > limit
@@ -1400,11 +1507,12 @@ func (s *Server) adminGetRule(w http.ResponseWriter, r *http.Request) {
 	}
 	rule, err := s.store.GetRule(r.Context(), id)
 	if errors.Is(err, store.ErrRuleNotFound) {
-		writeErr(w, http.StatusNotFound, "not_found", err.Error())
+		writeErr(w, http.StatusNotFound, "not_found", "rule not found")
 		return
 	}
 	if err != nil {
-		writeErr(w, http.StatusInternalServerError, "store_error", err.Error())
+		log.Printf("api store_error: %v", err)
+		writeErr(w, http.StatusInternalServerError, "store_error", "could not load rule")
 		return
 	}
 	writeJSON(w, http.StatusOK, rule)
@@ -1421,13 +1529,13 @@ func (s *Server) adminUpdateRule(w http.ResponseWriter, r *http.Request) {
 	}
 	rule, hasEnabled, err := decodeRuleBody(r)
 	if err != nil {
-		writeErr(w, http.StatusBadRequest, "invalid_request", err.Error())
+		writeErr(w, http.StatusBadRequest, "invalid_request", "invalid rule request")
 		return
 	}
 	if !hasEnabled {
 		current, err := s.store.GetRule(r.Context(), id)
 		if err != nil {
-			writeErr(w, http.StatusNotFound, "not_found", err.Error())
+			writeErr(w, http.StatusNotFound, "not_found", "rule not found")
 			return
 		}
 		rule.Enabled = current.Enabled
@@ -1438,22 +1546,28 @@ func (s *Server) adminUpdateRule(w http.ResponseWriter, r *http.Request) {
 	}
 	rule = policy.NormalizeRule(rule)
 	if err := policy.ValidateRule(rule); err != nil {
-		writeErr(w, http.StatusBadRequest, "invalid_rule", err.Error())
+		message := "rule failed validation"
+		if strings.Contains(err.Error(), "device posture is not supported") {
+			message = "device posture is not supported without an IdP that issues it"
+		}
+		writeErr(w, http.StatusBadRequest, "invalid_rule", message)
 		return
 	}
 	if err := s.store.UpdateRule(r.Context(), id, rule); err != nil {
 		if errors.Is(err, store.ErrRuleNotFound) {
-			writeErr(w, http.StatusNotFound, "not_found", err.Error())
+			writeErr(w, http.StatusNotFound, "not_found", "rule not found")
 			return
 		}
-		writeErr(w, http.StatusBadGateway, "store_error", err.Error())
+		log.Printf("api store_error: %v", err)
+		writeErr(w, http.StatusBadGateway, "store_error", "backend request failed")
 		return
 	}
 	failed := s.reconcileFirewalls(r.Context())
-	s.adminAuditEvent(r, "rule.update", id, map[string]any{
+	auditOK := s.adminAuditEvent(r, "rule.update", id, map[string]any{
 		"name": rule.Name, "enabled": rule.Enabled,
 	})
-	writeJSON(w, http.StatusOK, withReconcileWarning(map[string]any{"id": id, "status": "updated"}, failed))
+	body := withReconcileWarning(map[string]any{"id": id, "status": "updated"}, failed)
+	writeJSON(w, http.StatusOK, auditWarning(body, auditOK, "rule update"))
 }
 
 // ---- admin: groups and membership ----
@@ -1474,7 +1588,8 @@ func (s *Server) adminGroupsByID(w http.ResponseWriter, r *http.Request) {
 	}
 	groups, err := s.store.ListGroups(r.Context())
 	if err != nil {
-		writeErr(w, http.StatusInternalServerError, "store_error", err.Error())
+		log.Printf("api store_error: %v", err)
+		writeErr(w, http.StatusInternalServerError, "store_error", "could not load group")
 		return
 	}
 	for _, g := range groups {
@@ -1518,9 +1633,10 @@ func (s *Server) adminPutGroupsByID(w http.ResponseWriter, r *http.Request) {
 	current, err := s.groupByID(r.Context(), id)
 	if err != nil {
 		if errors.Is(err, store.ErrGroupNotFound) {
-			writeErr(w, http.StatusNotFound, "not_found", err.Error())
+			writeErr(w, http.StatusNotFound, "not_found", "group not found")
 		} else {
-			writeErr(w, http.StatusBadGateway, "store_error", err.Error())
+			log.Printf("api store_error: %v", err)
+			writeErr(w, http.StatusBadGateway, "store_error", "backend request failed")
 		}
 		return
 	}
@@ -1535,7 +1651,8 @@ func (s *Server) adminPutGroupsByID(w http.ResponseWriter, r *http.Request) {
 	if req.Name != current.Name {
 		inUse, err := s.groupInUse(r.Context(), current.Name)
 		if err != nil {
-			writeErr(w, http.StatusInternalServerError, "store_error", err.Error())
+			log.Printf("api store_error: %v", err)
+			writeErr(w, http.StatusInternalServerError, "store_error", "backend request failed")
 			return
 		}
 		if inUse {
@@ -1546,16 +1663,18 @@ func (s *Server) adminPutGroupsByID(w http.ResponseWriter, r *http.Request) {
 	}
 	if err := s.store.UpdateGroup(r.Context(), id, req.Name, req.Source); err != nil {
 		if errors.Is(err, store.ErrGroupNotFound) {
-			writeErr(w, http.StatusNotFound, "not_found", err.Error())
+			writeErr(w, http.StatusNotFound, "not_found", "group not found")
 			return
 		}
-		writeErr(w, http.StatusBadGateway, "store_error", err.Error())
+		log.Printf("api store_error: %v", err)
+		writeErr(w, http.StatusBadGateway, "store_error", "backend request failed")
 		return
 	}
 	// The new name may match a rule that referenced it before the group existed.
 	failed := s.reconcileFirewalls(r.Context())
-	s.adminAuditEvent(r, "group.update", id, map[string]any{"name": req.Name, "source": req.Source})
-	writeJSON(w, http.StatusOK, withReconcileWarning(map[string]any{"id": id, "status": "updated"}, failed))
+	auditOK := s.adminAuditEvent(r, "group.update", id, map[string]any{"name": req.Name, "source": req.Source})
+	body := withReconcileWarning(map[string]any{"id": id, "status": "updated"}, failed)
+	writeJSON(w, http.StatusOK, auditWarning(body, auditOK, "group update"))
 }
 
 func (s *Server) adminDeleteGroup(w http.ResponseWriter, r *http.Request) {
@@ -1570,9 +1689,10 @@ func (s *Server) adminDeleteGroup(w http.ResponseWriter, r *http.Request) {
 	current, err := s.groupByID(r.Context(), id)
 	if err != nil {
 		if errors.Is(err, store.ErrGroupNotFound) {
-			writeErr(w, http.StatusNotFound, "not_found", err.Error())
+			writeErr(w, http.StatusNotFound, "not_found", "group not found")
 		} else {
-			writeErr(w, http.StatusBadGateway, "store_error", err.Error())
+			log.Printf("api store_error: %v", err)
+			writeErr(w, http.StatusBadGateway, "store_error", "backend request failed")
 		}
 		return
 	}
@@ -1582,7 +1702,8 @@ func (s *Server) adminDeleteGroup(w http.ResponseWriter, r *http.Request) {
 	}
 	inUse, err := s.groupInUse(r.Context(), current.Name)
 	if err != nil {
-		writeErr(w, http.StatusInternalServerError, "store_error", err.Error())
+		log.Printf("api store_error: %v", err)
+		writeErr(w, http.StatusInternalServerError, "store_error", "could not load group members")
 		return
 	}
 	if inUse {
@@ -1592,15 +1713,17 @@ func (s *Server) adminDeleteGroup(w http.ResponseWriter, r *http.Request) {
 	}
 	if err := s.store.DeleteGroup(r.Context(), id); err != nil {
 		if errors.Is(err, store.ErrGroupNotFound) {
-			writeErr(w, http.StatusNotFound, "not_found", err.Error())
+			writeErr(w, http.StatusNotFound, "not_found", "group not found")
 			return
 		}
-		writeErr(w, http.StatusBadGateway, "store_error", err.Error())
+		log.Printf("api store_error: %v", err)
+		writeErr(w, http.StatusBadGateway, "store_error", "backend request failed")
 		return
 	}
 	failed := s.reconcileFirewalls(r.Context())
-	s.adminAuditEvent(r, "group.delete", id, nil)
-	writeJSON(w, http.StatusOK, withReconcileWarning(map[string]any{"status": "deleted"}, failed))
+	auditOK := s.adminAuditEvent(r, "group.delete", id, nil)
+	body := withReconcileWarning(map[string]any{"status": "deleted"}, failed)
+	writeJSON(w, http.StatusOK, auditWarning(body, auditOK, "group deletion"))
 }
 
 func (s *Server) adminGroupMembers(w http.ResponseWriter, r *http.Request, groupID string) {
@@ -1610,7 +1733,8 @@ func (s *Server) adminGroupMembers(w http.ResponseWriter, r *http.Request, group
 	}
 	members, err := s.store.GroupMembers(r.Context(), groupID)
 	if err != nil {
-		writeErr(w, http.StatusInternalServerError, "store_error", err.Error())
+		log.Printf("api store_error: %v", err)
+		writeErr(w, http.StatusInternalServerError, "store_error", "could not load users")
 		return
 	}
 	writeJSON(w, http.StatusOK, members)
@@ -1625,7 +1749,7 @@ func (s *Server) adminSetGroupMembers(w http.ResponseWriter, r *http.Request, gr
 		UserIDs []string `json:"user_ids"`
 	}
 	if err := decode(r, &req); err != nil {
-		writeErr(w, http.StatusBadRequest, "invalid_request", err.Error())
+		writeErr(w, http.StatusBadRequest, "invalid_request", "request body must be valid JSON")
 		return
 	}
 	for _, id := range req.UserIDs {
@@ -1637,9 +1761,10 @@ func (s *Server) adminSetGroupMembers(w http.ResponseWriter, r *http.Request, gr
 	current, err := s.groupByID(r.Context(), groupID)
 	if err != nil {
 		if errors.Is(err, store.ErrGroupNotFound) {
-			writeErr(w, http.StatusNotFound, "not_found", err.Error())
+			writeErr(w, http.StatusNotFound, "not_found", "group or user not found")
 		} else {
-			writeErr(w, http.StatusBadGateway, "store_error", err.Error())
+			log.Printf("api store_error: %v", err)
+			writeErr(w, http.StatusBadGateway, "store_error", "backend request failed")
 		}
 		return
 	}
@@ -1650,9 +1775,10 @@ func (s *Server) adminSetGroupMembers(w http.ResponseWriter, r *http.Request, gr
 	if err := s.store.SetGroupMembers(r.Context(), groupID, req.UserIDs); err != nil {
 		switch {
 		case errors.Is(err, store.ErrGroupNotFound), errors.Is(err, store.ErrUserNotFound):
-			writeErr(w, http.StatusNotFound, "not_found", err.Error())
+			writeErr(w, http.StatusNotFound, "not_found", "user not found")
 		default:
-			writeErr(w, http.StatusBadGateway, "store_error", err.Error())
+			log.Printf("api store_error: %v", err)
+			writeErr(w, http.StatusBadGateway, "store_error", "backend request failed")
 		}
 		return
 	}
@@ -1660,8 +1786,9 @@ func (s *Server) adminSetGroupMembers(w http.ResponseWriter, r *http.Request, gr
 	// firewall now, otherwise a user removed from a group keeps the access
 	// until they reconnect or the session ends.
 	failed := s.reconcileFirewalls(r.Context())
-	s.adminAuditEvent(r, "group.members.set", groupID, map[string]any{"user_ids": req.UserIDs})
-	writeJSON(w, http.StatusOK, withReconcileWarning(map[string]any{"status": "updated"}, failed))
+	auditOK := s.adminAuditEvent(r, "group.members.set", groupID, map[string]any{"user_ids": req.UserIDs})
+	body := withReconcileWarning(map[string]any{"status": "updated"}, failed)
+	writeJSON(w, http.StatusOK, auditWarning(body, auditOK, "group members update"))
 }
 
 // ---- admin: users ----
@@ -1677,7 +1804,8 @@ func (s *Server) adminGetUser(w http.ResponseWriter, r *http.Request) {
 	}
 	users, err := s.store.ListUsers(r.Context())
 	if err != nil {
-		writeErr(w, http.StatusInternalServerError, "store_error", err.Error())
+		log.Printf("api store_error: %v", err)
+		writeErr(w, http.StatusInternalServerError, "store_error", "backend request failed")
 		return
 	}
 	for _, u := range users {
@@ -1707,18 +1835,22 @@ func (s *Server) adminSetUserStatus(w http.ResponseWriter, r *http.Request) {
 	}
 	before, err := s.store.UserStatus(r.Context(), id)
 	if err != nil {
-		writeErr(w, http.StatusNotFound, "not_found", err.Error())
+		writeErr(w, http.StatusNotFound, "not_found", "user not found")
 		return
 	}
 	if err := s.store.SetUserStatus(r.Context(), id, req.Status); err != nil {
-		writeErr(w, http.StatusBadGateway, "store_error", err.Error())
+		log.Printf("admin user status update failed: %v", err)
+		writeErr(w, http.StatusBadGateway, "store_error", "could not update user status")
 		return
 	}
 	revoked := 0
+	cleanupFailed := 0
+	listFailed := false
 	if req.Status == "disabled" && before != "disabled" {
 		sessions, err := s.store.SessionsByUser(r.Context(), id)
 		if err != nil {
 			log.Printf("admin user disable: list sessions: %v", err)
+			listFailed = true
 		}
 		for _, session := range sessions {
 			if session.Revoked {
@@ -1729,14 +1861,24 @@ func (s *Server) adminSetUserStatus(w http.ResponseWriter, r *http.Request) {
 				log.Printf("admin user disable: revoke %s: %v", session.ID, err)
 				continue
 			}
-			_ = s.cleanupSessionPeer(r.Context(), session.ID)
+			if err := s.cleanupSessionPeer(r.Context(), session.ID); err != nil {
+				log.Printf("admin user disable: cleanup failed: %v", err)
+				cleanupFailed++
+			}
 			revoked++
 		}
 	}
 	failed := s.reconcileFirewalls(r.Context())
-	s.adminAuditEvent(r, "user.status", id, map[string]any{
+	auditOK := s.adminAuditEvent(r, "user.status", id, map[string]any{
 		"status": req.Status, "sessions_revoked": revoked,
 	})
-	writeJSON(w, http.StatusOK, withReconcileWarning(
-		map[string]any{"id": id, "status": req.Status, "sessions_revoked": revoked}, failed))
+	body := withReconcileWarning(map[string]any{"id": id, "status": req.Status, "sessions_revoked": revoked}, failed)
+	if cleanupFailed > 0 {
+		body = mergeWarnings(body, fmt.Sprintf("user status committed; peer cleanup failed for %d session(s), cleanup will be retried", cleanupFailed))
+	}
+	if listFailed {
+		body = mergeWarnings(body, "user status committed; some sessions could not be listed for revocation/cleanup, check server logs")
+	}
+	body = auditWarning(body, auditOK, "user status change")
+	writeJSON(w, http.StatusOK, body)
 }

@@ -271,6 +271,15 @@ row was deleted or the event has no actor; the UI labels those as "Deleted user"
 and "System" while keeping `Actor` as the stored user ID). Events never have
 `actor_id=NULL` or `via=admin_token` for admin mutations.
 
+If an audit write fails after a mutation has committed, the API does not imply
+rollback: it logs the backend error server-side and returns a `warnings` entry
+where the response contract supports it. Session cleanup failures after token
+revocation or user disable are logged and reported as warnings; rows and leases
+remain for retry according to the peer cleanup/reaper contract. Internal
+database/driver/backend errors are logged server-side and returned only as
+fixed API descriptions; validation and classified not-found errors remain
+actionable without exposing backend details.
+
 Example rule (`deploy/example-rule.json`):
 
 ```json

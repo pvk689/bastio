@@ -81,7 +81,7 @@ func mintAdminJWT(secret string, ttl time.Duration, subject string, now time.Tim
 	return tok, int(ttl / time.Second), nil
 }
 
-// parseAdminJWT verifies the signature, issuer, audience and expiry. An empty
+// parseAdminJWT verifies the signature, issuer, audience, issued-at and expiry. An empty
 // secret fails closed so a misconfigured replica cannot accept arbitrary
 // tokens. Signature comparison uses hmac.Equal (constant time).
 func parseAdminJWT(secret, token string, now time.Time) (adminClaims, error) {
@@ -128,6 +128,9 @@ func parseAdminJWT(secret, token string, now time.Time) (adminClaims, error) {
 	}
 	if claims.Exp <= now.Unix() {
 		return claims, fmt.Errorf("%w: expired", errInvalidAdminJWT)
+	}
+	if claims.Iat <= 0 || claims.Iat > now.Unix() || claims.Iat >= claims.Exp {
+		return claims, fmt.Errorf("%w: invalid issued-at", errInvalidAdminJWT)
 	}
 	return claims, nil
 }
@@ -212,7 +215,12 @@ func (s *Server) requireAdmin(w http.ResponseWriter, r *http.Request) bool {
 	// A JWT minted before an admin was disabled stays cryptographically valid
 	// for its whole TTL. Enforce the current account status on every request.
 	status, err := s.store.UserStatus(r.Context(), claims.Sub)
-	if err != nil || status != "active" {
+	if err != nil {
+		log.Printf("admin status lookup failed: %v", err)
+		writeErr(w, http.StatusBadGateway, "store_error", "could not verify admin status")
+		return false
+	}
+	if status != "active" {
 		writeErr(w, http.StatusForbidden, "user_disabled", "admin user is disabled")
 		return false
 	}
@@ -221,7 +229,8 @@ func (s *Server) requireAdmin(w http.ResponseWriter, r *http.Request) bool {
 	// at once instead of letting it run to its expiry.
 	email, err := s.store.UserEmail(r.Context(), claims.Sub)
 	if err != nil {
-		writeErr(w, http.StatusBadGateway, "store_error", "user lookup failed")
+		log.Printf("admin email lookup failed: %v", err)
+		writeErr(w, http.StatusBadGateway, "store_error", "could not verify admin access")
 		return false
 	}
 	if !s.cfg.Admin.IsAdminEmail(email) {
@@ -254,7 +263,15 @@ func (s *Server) auditRequestMeta(r *http.Request) map[string]any {
 // adminAuditEvent records an admin mutation with the real JWT subject as
 // actor_id. Metadata keeps the same fields as before plus via=admin_jwt and
 // the request source (source_ip, user_agent) when available.
-func (s *Server) adminAuditEvent(r *http.Request, action, target string, metadata map[string]any) {
+func (s *Server) adminAuditEvent(r *http.Request, action, target string, metadata map[string]any) bool {
+	if err := s.recordAdminAuditEvent(r, action, target, metadata); err != nil {
+		log.Printf("admin audit failed: action=%q: %v", action, err)
+		return false
+	}
+	return true
+}
+
+func (s *Server) recordAdminAuditEvent(r *http.Request, action, target string, metadata map[string]any) error {
 	if metadata == nil {
 		metadata = map[string]any{}
 	}
@@ -268,7 +285,5 @@ func (s *Server) adminAuditEvent(r *http.Request, action, target string, metadat
 	if userID, ok := adminActorFrom(r.Context()); ok {
 		actor = &userID
 	}
-	if err := s.store.RecordAudit(r.Context(), actor, action, target, metadata); err != nil {
-		log.Printf("admin audit: %s %s: %v", action, target, err)
-	}
+	return s.store.RecordAudit(r.Context(), actor, action, target, metadata)
 }

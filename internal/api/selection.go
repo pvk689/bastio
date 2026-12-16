@@ -3,6 +3,7 @@ package api
 import (
 	"context"
 	"fmt"
+	"log"
 	"net/http"
 	"sort"
 
@@ -307,7 +308,8 @@ func (s *Server) sessionGateways(w http.ResponseWriter, r *http.Request) {
 	}
 	rules, err := s.rules(r.Context())
 	if err != nil {
-		writeErr(w, http.StatusInternalServerError, "store_error", err.Error())
+		log.Printf("api store_error: %v", err)
+		writeErr(w, http.StatusInternalServerError, "store_error", "could not load policy")
 		return
 	}
 	decision, err := policy.Aggregate(policy.Input{
@@ -315,7 +317,8 @@ func (s *Server) sessionGateways(w http.ResponseWriter, r *http.Request) {
 		Rules: rules, DefaultAction: s.cfg.Policy.DefaultAction,
 	})
 	if err != nil {
-		writeErr(w, http.StatusInternalServerError, "policy_error", err.Error())
+		log.Printf("api policy_error: %v", err)
+		writeErr(w, http.StatusInternalServerError, "policy_error", "policy evaluation failed")
 		return
 	}
 	if !decision.Allowed {
@@ -327,7 +330,8 @@ func (s *Server) sessionGateways(w http.ResponseWriter, r *http.Request) {
 	if s.gateways != nil {
 		gateways, err = s.gateways.List(r.Context())
 		if err != nil {
-			writeErr(w, http.StatusInternalServerError, "store_error", err.Error())
+			log.Printf("api store_error: %v", err)
+			writeErr(w, http.StatusInternalServerError, "store_error", "could not load gateways")
 			return
 		}
 	}

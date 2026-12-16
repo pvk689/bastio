@@ -5,6 +5,7 @@ import (
 	"crypto/subtle"
 	"encoding/base64"
 	"errors"
+	"log"
 	"net"
 	"net/http"
 	"regexp"
@@ -118,7 +119,8 @@ func (s *Server) gatewayRegister(w http.ResponseWriter, r *http.Request) {
 	if bootstrap {
 		identityToken, err = newGatewayToken()
 		if err != nil {
-			writeErr(w, http.StatusInternalServerError, "token_error", err.Error())
+			log.Printf("api token_error: %v", err)
+			writeErr(w, http.StatusInternalServerError, "token_error", "token operation failed")
 			return
 		}
 	}
@@ -141,7 +143,7 @@ func (s *Server) gatewayRegister(w http.ResponseWriter, r *http.Request) {
 		req.Destinations = []string{}
 	}
 	if err := validateGatewayFields(req.Name, req.Region, req.Endpoint, req.PublicKey, req.Interface); err != nil {
-		writeErr(w, http.StatusBadRequest, "invalid_request", err.Error())
+		writeErr(w, http.StatusBadRequest, "invalid_request", "request body must be valid JSON")
 		return
 	}
 	// Destinations are CIDRs the gateway can reach. One bad entry must not
@@ -169,7 +171,8 @@ func (s *Server) gatewayRegister(w http.ResponseWriter, r *http.Request) {
 	if bootstrap {
 		existing, err := s.gateways.List(r.Context())
 		if err != nil {
-			writeErr(w, http.StatusBadGateway, "store_error", err.Error())
+			log.Printf("api store_error: %v", err)
+			writeErr(w, http.StatusBadGateway, "store_error", "could not load gateways")
 			return
 		}
 		rebinding := false
@@ -220,7 +223,8 @@ func (s *Server) gatewayRegister(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if err != nil {
-		writeErr(w, http.StatusBadGateway, "store_error", err.Error())
+		log.Printf("api store_error: %v", err)
+		writeErr(w, http.StatusBadGateway, "store_error", "could not register gateway")
 		return
 	}
 	resp := gatewayRegistration{Gateway: g}
@@ -237,7 +241,8 @@ func (s *Server) gatewayHeartbeat(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if err := s.gateways.Heartbeat(r.Context(), g.ID); err != nil {
-		writeErr(w, http.StatusBadGateway, "store_error", err.Error())
+		log.Printf("api store_error: %v", err)
+		writeErr(w, http.StatusBadGateway, "store_error", "could not update gateway heartbeat")
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]string{"status": "ok"})
@@ -256,7 +261,8 @@ func (s *Server) gatewayState(w http.ResponseWriter, r *http.Request) {
 	}
 	peers, err := s.evaluatePeers(r.Context())
 	if err != nil {
-		writeErr(w, http.StatusInternalServerError, "store_error", err.Error())
+		log.Printf("api store_error: %v", err)
+		writeErr(w, http.StatusInternalServerError, "store_error", "could not load gateway state")
 		return
 	}
 	type statePeer struct {
@@ -293,7 +299,8 @@ func (s *Server) gatewayCommands(w http.ResponseWriter, r *http.Request) {
 	since, _ := strconv.ParseInt(r.URL.Query().Get("since"), 10, 64)
 	commands, err := s.gateways.Commands(r.Context(), g.ID, since, 100)
 	if err != nil {
-		writeErr(w, http.StatusInternalServerError, "store_error", err.Error())
+		log.Printf("api store_error: %v", err)
+		writeErr(w, http.StatusInternalServerError, "store_error", "could not load gateway commands")
 		return
 	}
 	writeJSON(w, http.StatusOK, commands)
@@ -309,11 +316,12 @@ func (s *Server) gatewayAck(w http.ResponseWriter, r *http.Request) {
 		IDs []int64 `json:"ids"`
 	}
 	if err := decode(r, &req); err != nil {
-		writeErr(w, http.StatusBadRequest, "invalid_request", err.Error())
+		writeErr(w, http.StatusBadRequest, "invalid_request", "request body must be valid JSON")
 		return
 	}
 	if err := s.gateways.Ack(r.Context(), g.ID, req.IDs); err != nil {
-		writeErr(w, http.StatusBadGateway, "store_error", err.Error())
+		log.Printf("api store_error: %v", err)
+		writeErr(w, http.StatusBadGateway, "store_error", "could not acknowledge gateway commands")
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]string{"status": "ok"})
@@ -336,7 +344,7 @@ func (s *Server) gatewayNack(w http.ResponseWriter, r *http.Request) {
 		Attempts int `json:"attempts"`
 	}
 	if err := decode(r, &req); err != nil {
-		writeErr(w, http.StatusBadRequest, "invalid_request", err.Error())
+		writeErr(w, http.StatusBadRequest, "invalid_request", "request body must be valid JSON")
 		return
 	}
 	if req.Attempts < 0 || req.Attempts > store.MaxNackAttempts {
@@ -344,7 +352,8 @@ func (s *Server) gatewayNack(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if err := s.gateways.Nack(r.Context(), g.ID, req.IDs, req.Reason, req.Attempts); err != nil {
-		writeErr(w, http.StatusBadGateway, "store_error", err.Error())
+		log.Printf("api store_error: %v", err)
+		writeErr(w, http.StatusBadGateway, "store_error", "could not reject gateway commands")
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]string{"status": "ok"})
@@ -373,12 +382,13 @@ func (s *Server) adminGatewayAction(w http.ResponseWriter, r *http.Request) {
 	}
 	switch err := s.gateways.ArmRebind(r.Context(), id, rebindWindow); {
 	case errors.Is(err, store.ErrGatewayNotFound):
-		writeErr(w, http.StatusNotFound, "not_found", err.Error())
+		writeErr(w, http.StatusNotFound, "not_found", "gateway not found")
 	case err != nil:
-		writeErr(w, http.StatusBadGateway, "store_error", err.Error())
+		log.Printf("api store_error: %v", err)
+		writeErr(w, http.StatusBadGateway, "store_error", "could not arm gateway rebind")
 	default:
-		s.adminAuditEvent(r, "gateway.rebind_armed", id, map[string]any{"minutes": int(rebindWindow.Minutes())})
-		writeJSON(w, http.StatusOK, map[string]any{"status": "armed", "expires_in": int(rebindWindow.Seconds())})
+		auditOK := s.adminAuditEvent(r, "gateway.rebind_armed", id, map[string]any{"minutes": int(rebindWindow.Minutes())})
+		writeJSON(w, http.StatusOK, auditWarning(map[string]any{"status": "armed", "expires_in": int(rebindWindow.Seconds())}, auditOK, "gateway rebind arm"))
 	}
 }
 
@@ -392,7 +402,8 @@ func (s *Server) adminGateways(w http.ResponseWriter, r *http.Request) {
 	}
 	gateways, err := s.gateways.List(r.Context())
 	if err != nil {
-		writeErr(w, http.StatusInternalServerError, "store_error", err.Error())
+		log.Printf("api store_error: %v", err)
+		writeErr(w, http.StatusInternalServerError, "store_error", "could not load gateways")
 		return
 	}
 	writeJSON(w, http.StatusOK, gateways)
@@ -423,12 +434,17 @@ func (s *Server) adminSetGatewayAutoConnect(w http.ResponseWriter, r *http.Reque
 	}
 	switch err := s.gateways.SetAutoConnect(r.Context(), id, *req.AutoConnect); {
 	case errors.Is(err, store.ErrGatewayNotFound):
-		writeErr(w, http.StatusNotFound, "not_found", err.Error())
+		writeErr(w, http.StatusNotFound, "not_found", "gateway not found")
 	case err != nil:
-		writeErr(w, http.StatusBadGateway, "store_error", err.Error())
+		log.Printf("api store_error: %v", err)
+		writeErr(w, http.StatusBadGateway, "store_error", "could not update gateway")
 	default:
-		s.adminAuditEvent(r, "gateway.auto_connect", id, map[string]any{"auto_connect": *req.AutoConnect})
-		writeJSON(w, http.StatusOK, map[string]any{"status": "ok", "auto_connect": *req.AutoConnect})
+		auditOK := s.adminAuditEvent(r, "gateway.auto_connect", id, map[string]any{"auto_connect": *req.AutoConnect})
+		response := map[string]any{"status": "ok", "auto_connect": *req.AutoConnect}
+		if !auditOK {
+			response = auditWarning(response, false, "gateway update")
+		}
+		writeJSON(w, http.StatusOK, response)
 	}
 }
 
@@ -478,7 +494,8 @@ func (s *Server) adminGatewayFailedCommands(w http.ResponseWriter, r *http.Reque
 	// Fetch one extra row to know whether another page exists.
 	cmds, err := s.gateways.FailedCommands(r.Context(), id, before, limit+1)
 	if err != nil {
-		writeErr(w, http.StatusInternalServerError, "store_error", err.Error())
+		log.Printf("api store_error: %v", err)
+		writeErr(w, http.StatusInternalServerError, "store_error", "could not load failed commands")
 		return
 	}
 	more := len(cmds) > limit
@@ -514,11 +531,12 @@ func (s *Server) adminDeleteGateway(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusConflict, "gateway_has_peers",
 			"gateway still has active peers; disconnect or revoke their sessions first")
 	case errors.Is(err, store.ErrGatewayNotFound):
-		writeErr(w, http.StatusNotFound, "not_found", err.Error())
+		writeErr(w, http.StatusNotFound, "not_found", "gateway not found")
 	case err != nil:
-		writeErr(w, http.StatusBadGateway, "store_error", err.Error())
+		log.Printf("api store_error: %v", err)
+		writeErr(w, http.StatusBadGateway, "store_error", "could not delete gateway")
 	default:
-		s.adminAuditEvent(r, "gateway.delete", id, nil)
-		writeJSON(w, http.StatusOK, map[string]string{"status": "deleted"})
+		auditOK := s.adminAuditEvent(r, "gateway.delete", id, nil)
+		writeJSON(w, http.StatusOK, auditWarning(map[string]any{"status": "deleted"}, auditOK, "gateway deletion"))
 	}
 }
