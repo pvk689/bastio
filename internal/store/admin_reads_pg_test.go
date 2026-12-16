@@ -136,6 +136,42 @@ func TestSessionsAndAuditQueries(t *testing.T) {
 	}
 }
 
+func TestDashboardCountsPGIncludesExpiredDisabledAndPeerRows(t *testing.T) {
+	pool := pgTestPool(t)
+	ctx := context.Background()
+	ps := NewPolicyStore(pool)
+	var activeUser, disabledUser, activeSession, expiredSession, gatewayID string
+	if err := pool.QueryRow(ctx, `INSERT INTO users (email) VALUES ('active@example.com') RETURNING id::text`).Scan(&activeUser); err != nil {
+		t.Fatal(err)
+	}
+	if err := pool.QueryRow(ctx, `INSERT INTO users (email, status) VALUES ('disabled@example.com', 'disabled') RETURNING id::text`).Scan(&disabledUser); err != nil {
+		t.Fatal(err)
+	}
+	if err := pool.QueryRow(ctx, `INSERT INTO sessions (user_id, token_hash, expires_at) VALUES ($1::uuid, 'active', now() + interval '1 hour') RETURNING id::text`, activeUser).Scan(&activeSession); err != nil {
+		t.Fatal(err)
+	}
+	if err := pool.QueryRow(ctx, `INSERT INTO sessions (user_id, token_hash, expires_at) VALUES ($1::uuid, 'expired', now() - interval '1 hour') RETURNING id::text`, disabledUser).Scan(&expiredSession); err != nil {
+		t.Fatal(err)
+	}
+	if err := pool.QueryRow(ctx, `INSERT INTO gateways (name, region, endpoint, public_key, subnet, interface, token_hash) VALUES ('dashboard-gw', 'test', 'localhost:51820', 'gwkey', '10.43.0.0/24', 'wg0', 'dashboard-token') RETURNING id::text`).Scan(&gatewayID); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := pool.Exec(ctx, `INSERT INTO peers (public_key, assigned_ip, session_id, gateway_id) VALUES ('key-a', '10.42.0.2'::inet, $1::uuid, NULL), ('key-b', '10.43.0.2'::inet, $1::uuid, $3::uuid), ('key-c', '10.42.0.4'::inet, $2::uuid, NULL)`, activeSession, expiredSession, gatewayID); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := pool.Exec(ctx, `INSERT INTO rules (name, priority, effect, enabled) VALUES ('enabled', 1, 'allow', true), ('disabled', 2, 'deny', false)`); err != nil {
+		t.Fatal(err)
+	}
+	got, err := ps.DashboardCounts(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := DashboardCounts{UsersTotal: 2, UsersActive: 1, UsersDisabled: 1, SessionsActive: 1, PeersActive: 2, RulesEnabled: 1}
+	if got != want {
+		t.Fatalf("DashboardCounts = %+v, want %+v", got, want)
+	}
+}
+
 func TestAuditQueryInclusiveDateBoundary(t *testing.T) {
 	pool := pgTestPool(t)
 	ctx := context.Background()

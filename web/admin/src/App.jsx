@@ -18,11 +18,13 @@ import Rules from './pages/Rules'
 import Sessions from './pages/Sessions'
 import Gateways from './pages/Gateways'
 import Audit from './pages/Audit'
+import Dashboard from './pages/Dashboard'
 
 const THEME_KEY = 'bastio.admin.theme'
 const MOBILE_QUERY = '(max-width: 900px)'
 
 const NAV = [
+  { key: 'dashboard', label: 'Dashboard', icon: Activity, hint: 'System overview' },
   { key: 'users', label: 'Users', icon: UsersIcon, hint: 'Identities and access' },
   { key: 'groups', label: 'Groups', icon: UsersRound, hint: 'Membership' },
   { key: 'rules', label: 'Policy rules', icon: ShieldCheck, hint: 'Allow and deny rules' },
@@ -32,6 +34,7 @@ const NAV = [
 ]
 
 const PAGES = {
+  dashboard: Dashboard,
   users: Users,
   groups: Groups,
   rules: Rules,
@@ -43,7 +46,7 @@ const PAGES = {
 function currentRoute() {
   const raw = (window.location.hash || '').replace(/^#\/?/, '')
   const key = raw.split('/')[0]
-  return PAGES[key] ? key : 'users'
+  return PAGES[key] ? key : 'dashboard'
 }
 
 function initialTheme() {
@@ -75,7 +78,7 @@ export default function App() {
   const menuButtonRef = useRef(null)
 
   useEffect(() => {
-    if (!window.location.hash) window.location.hash = '#/users'
+    if (!window.location.hash) window.location.hash = '#/dashboard'
     const onHash = () => {
       setRoute(currentRoute())
       setSidebarOpen(false)
@@ -256,7 +259,7 @@ export default function App() {
     return <Login loginCode={loginCode} onLogin={onLogin} theme={theme} onThemeChange={changeTheme} />
   }
 
-  const Page = PAGES[route] || Users
+  const Page = PAGES[route] || Dashboard
   const active = NAV.find((n) => n.key === route) || NAV[0]
   const identityName = identity?.email || 'Administrator'
 

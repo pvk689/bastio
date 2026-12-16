@@ -516,6 +516,31 @@ type SessionRow struct {
 	Peers                 []SessionPeerInfo
 }
 
+// DashboardCounts is an unbounded database snapshot; it is not derived from
+// the paged admin sessions response.
+type DashboardCounts struct {
+	UsersTotal, UsersActive, UsersDisabled    int
+	SessionsActive, PeersActive, RulesEnabled int
+}
+
+const dashboardCountsSQL = `
+	SELECT
+	 (SELECT count(*) FROM users),
+	 (SELECT count(*) FROM users WHERE status = 'active'),
+	 (SELECT count(*) FROM users WHERE status = 'disabled'),
+	 (SELECT count(*) FROM sessions WHERE revoked_at IS NULL AND expires_at > now()),
+	 (SELECT count(*) FROM peers p JOIN sessions s ON s.id = p.session_id
+	  WHERE s.revoked_at IS NULL AND s.expires_at > now()),
+	 (SELECT count(*) FROM rules WHERE enabled)`
+
+func (s *PolicyStore) DashboardCounts(ctx context.Context) (DashboardCounts, error) {
+	var out DashboardCounts
+	err := s.db.QueryRow(ctx, dashboardCountsSQL).Scan(
+		&out.UsersTotal, &out.UsersActive, &out.UsersDisabled,
+		&out.SessionsActive, &out.PeersActive, &out.RulesEnabled)
+	return out, err
+}
+
 // sessionSelect is shared by Sessions and SessionsByUser so both return the
 // same columns in the same order. Peers are aggregated per session in one
 // query so multi-gateway sessions show every profile instead of only the

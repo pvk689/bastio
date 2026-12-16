@@ -160,6 +160,7 @@ reports a skip notice when it is still missing, never a pass); otherwise it is a
 | Server rejects a second `POST /sessions` for the same session (no peer/lease leak) | `main.sh` |
 | `bastio status --json` | `main.sh` |
 | Admin UI at `/ui/` returns HTML; `/admin/users` without a Bearer returns 401; a user outside `BASTIO_ADMIN_EMAILS` is denied an admin JWT (403) | `main.sh` |
+| Dashboard is JWT-protected; aggregate response separates active sessions from peer rows and reports fresh, stale, admin-offline gateways and failed commands | `internal/api/dashboard_test.go`, `internal/store/dashboard_test.go`; `node web/admin/scripts/smoke-dashboard.mjs` |
 | Rate limit on `/auth/google/start` returns 429 on flood | `main.sh` |
 | Malformed rules rejected, `enabled:false` kept | `main.sh` |
 | A `device_posture` rule is rejected with `400 invalid_rule`; client posture headers change nothing | `main.sh`, `hardening_test.go` |

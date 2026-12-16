@@ -212,7 +212,7 @@ Output: the default is human-readable text; add `--json` to `bastio status|whoam
 
 There is no admin CLI. Use the admin web UI at `https://<server>/ui/`
 (dev: `http://localhost:8080/ui/`); the UI is a static asset (`web/admin/dist`, already
-committed; rebuild with `make build-ui` when changing the UI) and calls the admin API directly.
+committed; rebuild with `make build-ui` when changing the UI) and calls the admin API directly. After sign-in, the Dashboard is the default page; its 30-second snapshot refresh pauses in hidden tabs and includes an explicit snapshot timestamp.
 
 Admin login flow (the same Google OIDC flow as the Bastio client, with
 `context=ui`):
@@ -372,13 +372,14 @@ API directly (or use `--json` for a stable object). Disconnect/revoke/reaper/log
 release every lease and enqueue cleanup commands to every gateway that has a peer.
 
 Admin (header `Authorization: Bearer <admin JWT>`; missing/invalid JWT → `401`):
+- dashboard: `GET /admin/dashboard` returns a timestamped snapshot with database-wide user/session/peer/enabled-rule counts and gateway freshness/dead-letter counts. It does not use the capped sessions listing. Gateway heartbeat freshness uses `BASTIO_GATEWAY_STALE_AFTER` (default 2 minutes); an administratively `offline` gateway remains offline.
 - users: `GET /admin/users`, `GET /admin/users/{id}`, `PUT /admin/users/{id}` (`{"status":"active"|"disabled"}`)
 - groups: `GET|POST /admin/groups`, `GET|PUT|DELETE /admin/groups/{id}`, `GET|PUT /admin/groups/{id}/members`
 - rules: `GET|POST /admin/rules`, `GET|PUT /admin/rules/{id}`, `DELETE /admin/rules/{id}`, `POST /admin/policy/test`
 - sessions: `GET /admin/sessions` (each row includes `UserEmail`, `UserDisplayName`, `UserStatus`, `IssuedAt`, `ExpiresAt`, `Revoked`, `RevokedAt`, `PeerIP`, `PolicyVersion` and `Peers[]` with each profile's `AssignedIP`, derived `AssignedIPv6`, gateway `GatewayID/Name/Region/Status` and `PublicKey`), `POST /admin/sessions/revoke` (idempotent: calling again returns `200 already_revoked`)
 - audit: `GET /admin/audit?action=<action>&actor=<id|email|name>&target=<substring>&from=<RFC3339|YYYY-MM-DD>&to=<RFC3339|YYYY-MM-DD>&before=<event-id>&limit=N` (newest first; `before` loads older pages; a date-only `from` starts at 00:00 UTC and a date-only `to` covers the whole UTC day through 23:59:59.999999999 UTC. The response stays a JSON array of `AuditRow` with `Actor`, `ActorEmail`, `ActorName`, `Action`, `Target`, `Metadata`, `CreatedAt`; `X-Audit-Has-More: true|false` reports whether older matching events exist without a count query.)
 - gateway dead letters (read-only): `GET /admin/gateways/{id}/failed-commands?limit=&before=`. The Gateways screen shows a "Failed" column (red badge when >0, click to see id/type/target/error/created/failed, paginated with "Load more"); the raw payload is not shown; there is no retry/delete yet. Details in `docs/gateways.md`
-- gateways: `GET /admin/gateways`, `PUT /admin/gateways/{id}` (`{"auto_connect":true|false}`, audited as `gateway.auto_connect`), `DELETE /admin/gateways/{id}` (returns `409 gateway_has_peers` if the gateway still has peers). The Gateways screen has an "Auto connect" toggle; agent re-registration never changes the flag.
+- gateways: `GET /admin/gateways` (includes `HealthStatus`: `online`, `stale` or sticky admin-set `offline`, using `BASTIO_GATEWAY_STALE_AFTER`), `PUT /admin/gateways/{id}` (`{"auto_connect":true|false}`, audited as `gateway.auto_connect`), `DELETE /admin/gateways/{id}` (returns `409 gateway_has_peers` if the gateway still has peers). The Gateways screen has an "Auto connect" toggle; agent re-registration never changes the flag.
 
 Admin revoke of a session releases leases, removes the peer on the embedded gateway or
 enqueues `peer_remove`/`firewall_remove` for remote gateways **immediately**;

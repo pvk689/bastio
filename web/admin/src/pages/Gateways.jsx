@@ -271,7 +271,7 @@ export default function Gateways() {
     }
   }
 
-  const online = gateways.filter((g) => g.status === 'online').length
+  const online = gateways.filter((g) => g.healthStatus === 'online').length
   const failedTotal = gateways.reduce((n, g) => n + g.failedCommands, 0)
   const shownViewing = useLast(viewing)
 
@@ -327,7 +327,7 @@ export default function Gateways() {
       key: 'status',
       label: 'Status',
       render: (_value, g) => (
-        <Badge tone={g.status === 'online' ? 'success' : 'neutral'} dot>{g.status || 'unknown'}</Badge>
+        <GatewayStatus gateway={g} />
       ),
     },
     {
@@ -487,4 +487,10 @@ export default function Gateways() {
       />
     </>
   )
+}
+
+function GatewayStatus({ gateway }) {
+  const status = gateway.healthStatus || gateway.status || 'unknown'
+  const tone = status === 'online' ? 'success' : status === 'stale' ? 'warning' : 'neutral'
+  return <Badge tone={tone} dot>{status}</Badge>
 }

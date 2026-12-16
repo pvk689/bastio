@@ -223,6 +223,7 @@ export function normalizeGateway(raw) {
     interface: String(pick(raw, 'interface', 'Interface') || ''),
     autoConnect: Boolean(pick(raw, 'autoConnect', 'AutoConnect', 'auto_connect')),
     status: String(pick(raw, 'status', 'Status') || ''),
+    healthStatus: String(pick(raw, 'healthStatus', 'HealthStatus', 'health_status') || pick(raw, 'status', 'Status') || ''),
     lastSeen: pick(raw, 'lastSeen', 'LastSeen', 'last_seen'),
     failedCommands: Number(pick(raw, 'failedCommands', 'FailedCommands', 'failed_commands') || 0),
   }

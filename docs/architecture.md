@@ -155,7 +155,7 @@ audit_events(id, actor_id, action, target, metadata_json, created_at)
 | `bastio whoami` | User, groups, current permissions |
 | `bastio renew` | Proactively rotate the key/session |
 
-Administration of users/groups/rules/sessions/audit lives in the admin web UI (`/ui/`),
+Administration of dashboard/users/groups/rules/sessions/gateways/audit lives in the admin web UI (`/ui/`),
 which uses an admin JWT obtained from a `context=ui` Google login; there is no admin CLI.
 
 Configuration storage: `~/.config/bastio/config.yaml` (endpoint, idp hints); secrets: keychain. Never print the private key to the terminal/logs.
@@ -169,7 +169,7 @@ Configuration storage: `~/.config/bastio/config.yaml` (endpoint, idp hints); sec
 - `GET /sessions/current`, `DELETE /sessions/current`
 - `GET /policy` + `GET /policy/stream` (long-poll/WS)
 - `GET /ui/` (admin web UI, static) and `POST /admin/login` (exchanges a `context=ui` login code for an admin JWT; only email addresses in `BASTIO_ADMIN_EMAILS`).
-- Admin (`Authorization: Bearer <admin JWT>`): CRUD `/users`, `/groups`, `/rules`, `/sessions`, `/audit`, `POST /policy/test`. Shared tokens are not supported.
+- Admin (`Authorization: Bearer <admin JWT>`): `GET /dashboard` (database-wide snapshot), CRUD `/users`, `/groups`, `/rules`, `/sessions`, `/gateways`, `/audit`, `POST /policy/test`. Dashboard session/peer totals are direct unbounded PostgreSQL aggregates; gateway health uses the configured heartbeat freshness threshold and preserves admin-set offline status. Shared tokens are not supported.
 
 ---
 

@@ -405,7 +405,23 @@ func (s *Server) adminGateways(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusInternalServerError, "store_error", "could not load gateways")
 		return
 	}
+	markGatewayHealth(gateways, s.cfg.Gateway.StaleAfter, time.Now())
 	writeJSON(w, http.StatusOK, gateways)
+}
+
+func markGatewayHealth(gateways []store.Gateway, staleAfter time.Duration, now time.Time) {
+	if staleAfter <= 0 {
+		staleAfter = 2 * time.Minute
+	}
+	for i := range gateways {
+		gateways[i].HealthStatus = gateways[i].Status
+		if gateways[i].Status == "offline" {
+			continue
+		}
+		if gateways[i].Status != "online" || gateways[i].LastSeen.IsZero() || now.Sub(gateways[i].LastSeen) > staleAfter {
+			gateways[i].HealthStatus = "stale"
+		}
+	}
 }
 
 // adminSetGatewayAutoConnect handles PUT /admin/gateways/{id}. Only an admin

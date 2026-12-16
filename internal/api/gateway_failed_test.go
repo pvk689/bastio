@@ -1,6 +1,7 @@
 package api
 
 import (
+	"encoding/json"
 	"net/http"
 	"net/http/httptest"
 	"testing"
@@ -82,5 +83,40 @@ func TestAdminGatewayFailedCommands(t *testing.T) {
 	resp, _ = doWithHeaders(t, http.MethodPost, base, `{}`, "", testAdminHeaders(t))
 	if resp.StatusCode == http.StatusOK {
 		t.Fatalf("POST must not succeed on failed-commands")
+	}
+}
+
+func TestAdminGatewaysReportsHealthByFreshness(t *testing.T) {
+	gs := newFakeGatewayStore()
+	now := time.Now()
+	gs.gateways[testGWUUID] = store.Gateway{ID: testGWUUID, Name: "fresh", Status: "online", LastSeen: now}
+	gs.gateways["22222222-2222-2222-2222-222222222222"] = store.Gateway{ID: "22222222-2222-2222-2222-222222222222", Name: "stale", Status: "online", LastSeen: now.Add(-10 * time.Minute)}
+	gs.gateways["33333333-3333-3333-3333-333333333333"] = store.Gateway{ID: "33333333-3333-3333-3333-333333333333", Name: "offline", Status: "offline", LastSeen: now}
+	s := New(testAdminConfig(), &fakeAuth{}, newMemStore(), &recordingIPAM{}, nil, nil, "pub")
+	s.SetGateways(gs, nil, nil)
+	tsrv := httptest.NewServer(s.Handler())
+	t.Cleanup(tsrv.Close)
+	req, _ := http.NewRequest(http.MethodGet, tsrv.URL+"/admin/gateways", nil)
+	for k, v := range testAdminHeaders(t) {
+		req.Header.Set(k, v)
+	}
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	var got []store.Gateway
+	if err := json.NewDecoder(resp.Body).Decode(&got); err != nil {
+		t.Fatal(err)
+	}
+	if len(got) != 3 {
+		t.Fatalf("gateways = %d", len(got))
+	}
+	health := map[string]string{}
+	for _, g := range got {
+		health[g.Name] = g.HealthStatus
+	}
+	if health["fresh"] != "online" || health["stale"] != "stale" || health["offline"] != "offline" {
+		t.Fatalf("health statuses = %v", health)
 	}
 }

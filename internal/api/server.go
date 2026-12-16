@@ -89,6 +89,12 @@ type userStatusStore interface {
 	SetUserStatusAndRevokeSessions(context.Context, string, string) ([]store.SessionRow, error)
 }
 
+type dashboardStore interface {
+	DashboardCounts(context.Context) (store.DashboardCounts, error)
+}
+
+var _ dashboardStore = (*store.PolicyStore)(nil)
+
 func safeErrorCode(err error) string {
 	var pg *pgconn.PgError
 	if errors.As(err, &pg) && pg.Code != "" {
@@ -247,6 +253,7 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("DELETE /admin/rules/", s.adminDeleteRule)
 	mux.HandleFunc("POST /admin/policy/test", s.adminPolicyTest)
 	mux.HandleFunc("GET /admin/sessions", s.adminSessions)
+	mux.HandleFunc("GET /admin/dashboard", s.adminDashboard)
 	mux.HandleFunc("POST /admin/sessions/revoke", s.adminRevokeSession)
 	mux.HandleFunc("GET /admin/audit", s.adminAudit)
 	RegisterUI(mux)
@@ -1364,6 +1371,58 @@ func (s *Server) adminSessions(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, http.StatusOK, sessions)
+}
+
+func (s *Server) adminDashboard(w http.ResponseWriter, r *http.Request) {
+	if !s.requireAdmin(w, r) {
+		return
+	}
+	db, ok := s.store.(dashboardStore)
+	if !ok {
+		logSafeError("api: dashboard counts", errors.New("dashboard store unavailable"))
+		writeErr(w, http.StatusInternalServerError, "store_error", "could not load dashboard snapshot")
+		return
+	}
+	counts, err := db.DashboardCounts(r.Context())
+	if err != nil {
+		logSafeError("api: dashboard counts", err)
+		writeErr(w, http.StatusInternalServerError, "store_error", "could not load dashboard snapshot")
+		return
+	}
+	result := map[string]any{
+		"snapshot_at": time.Now().UTC(),
+		"users":       map[string]int{"total": counts.UsersTotal, "active": counts.UsersActive, "disabled": counts.UsersDisabled},
+		"sessions":    map[string]int{"active": counts.SessionsActive, "peers": counts.PeersActive},
+		"rules":       map[string]int{"enabled": counts.RulesEnabled},
+	}
+	if s.gateways != nil {
+		gateways, err := s.gateways.List(r.Context())
+		if err != nil {
+			logSafeError("api: dashboard gateways", err)
+			writeErr(w, http.StatusInternalServerError, "store_error", "could not load dashboard snapshot")
+			return
+		}
+		staleAfter := s.cfg.Gateway.StaleAfter
+		if staleAfter <= 0 {
+			staleAfter = 2 * time.Minute
+		}
+		now := time.Now()
+		gatewayCounts := map[string]int{"total": len(gateways), "healthy": 0, "stale": 0, "offline": 0, "failed_commands": 0}
+		for i := range gateways {
+			g := &gateways[i]
+			gatewayCounts["failed_commands"] += g.FailedCommands
+			if g.Status == "offline" {
+				gatewayCounts["offline"]++
+			} else if g.Status == "online" && !g.LastSeen.IsZero() && now.Sub(g.LastSeen) <= staleAfter {
+				gatewayCounts["healthy"]++
+			} else {
+				gatewayCounts["stale"]++
+			}
+		}
+		markGatewayHealth(gateways, staleAfter, now)
+		result["gateways"] = gatewayCounts
+	}
+	writeJSON(w, http.StatusOK, result)
 }
 
 func (s *Server) adminRevokeSession(w http.ResponseWriter, r *http.Request) {

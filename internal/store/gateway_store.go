@@ -54,7 +54,9 @@ type Gateway struct {
 	// agent re-registration never changes this flag.
 	AutoConnect bool
 	Status      string
-	LastSeen    time.Time
+	// HealthStatus is an API presentation of status plus configured heartbeat freshness.
+	HealthStatus string
+	LastSeen     time.Time
 	// FailedCommands counts dead-lettered commands (given up by the agent);
 	// an operator should look at them.
 	FailedCommands int
