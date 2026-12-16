@@ -273,7 +273,6 @@ func TestEnsureAccessKeepsConnectState(t *testing.T) {
 	cliEnv(t)
 	release := make(chan struct{})
 	var releaseOnce sync.Once
-	defer releaseOnce.Do(func() { close(release) })
 	entered := make(chan struct{})
 	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path == "/token" {
@@ -283,29 +282,34 @@ func TestEnsureAccessKeepsConnectState(t *testing.T) {
 			fmt.Fprint(w, `{"access_token":"new","refresh_token":"rt-NEW-0123456789abcdef","expires_in":3600}`)
 		}
 	}))
-	defer ts.Close()
+	done := make(chan struct{})
+	workerStarted := false
+	t.Cleanup(func() {
+		releaseOnce.Do(func() { close(release) })
+		ts.Close()
+		if workerStarted {
+			select {
+			case <-done:
+			case <-time.After(5 * time.Second):
+				t.Error("refresh worker did not finish during cleanup")
+			}
+		}
+	})
 	t.Setenv("BASTIO_API_URL", ts.URL)
 	_ = keychain.Set(serviceName, refreshKey, "rt-OLD-0123456789abcdef")
 	_ = saveState(state{AccessToken: "old", ExpiresAt: time.Now().Add(-time.Minute)})
 
-	done := make(chan struct{})
+	workerStarted = true
 	go func() { // `bastio status` in another process
 		st := loadState()
 		_, _ = ensureAccess(context.Background(), newClient(), &st)
 		close(done)
 	}()
-	go func() {
-		select {
-		case <-done:
-		case <-time.After(10 * time.Second):
-			select {
-			case <-release:
-			default:
-				close(release)
-			}
-		}
-	}()
-	<-entered
+	select {
+	case <-entered:
+	case <-time.After(5 * time.Second):
+		t.Fatal("refresh handler was not entered before timeout")
+	}
 	// `bastio connect` finishes meanwhile and records its peer/interface.
 	connected := loadState()
 	connected.AccessToken, connected.ExpiresAt = "connect-tok", time.Now().Add(time.Hour)
@@ -313,7 +317,11 @@ func TestEnsureAccessKeepsConnectState(t *testing.T) {
 	connected.Profiles = []stateProfile{{Interface: "wg0"}}
 	_ = saveState(connected)
 	releaseOnce.Do(func() { close(release) })
-	<-done
+	select {
+	case <-done:
+	case <-time.After(5 * time.Second):
+		t.Fatal("refresh worker did not finish before timeout")
+	}
 	got := loadState()
 	t.Logf("after concurrent refresh: PublicKey=%q Interface=%q profiles=%d", got.PublicKey, got.Interface, len(got.Profiles))
 	if got.PublicKey == "" {
