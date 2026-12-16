@@ -297,6 +297,12 @@ Each item has a regression assertion in `e2e/` (except where a unit test is note
     (`internal/auth/pg_test.go` `TestDisableRevokesSessionsAndSerializesConcurrentCreation`,
     `internal/auth/auth_test.go` `TestDisableThenReenableDoesNotReviveOldAccessToken`,
     `internal/api/adminauth_test.go`, `internal/api/hardening_test.go`)
+    Refresh rotation consumes Redis state before PostgreSQL validation. `ExtendSession`
+    must check affected rows and reject a session already revoked; because Redis token
+    records may have been written earlier, they must never be treated as usable unless
+    the session remains unrevoked. Regression: `internal/auth/pg_test.go`
+    `TestRefreshDisableReenableOrdering` deterministically gates both refresh/disable
+    orderings without sleeps and checks old and rotated tokens after re-enable.
 
 13. **Multi-gateway by destination and selection** (`docs/gateways.md`, `e2e/gateway.sh`): a gateway
     declares destination CIDRs (`BASTIO_GW_DESTINATIONS`, comma-separated) stored in

@@ -4,13 +4,17 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"net/http"
 	"net/url"
 	"sync"
 	"testing"
 	"time"
 
+	"github.com/alicebob/miniredis/v2"
 	"github.com/jackc/pgx/v5/pgxpool"
+	"github.com/pvk689/bastio/internal/config"
 	"github.com/pvk689/bastio/internal/store"
+	"github.com/redis/go-redis/v9"
 )
 
 // pgTestPool is a scratch database on the server in BASTIO_TEST_PG_URL (skipped
@@ -43,6 +47,124 @@ func pgTestPool(t *testing.T) *pgxpool.Pool {
 		t.Fatalf("migrate: %v", err)
 	}
 	return pool
+}
+
+type refreshBarrierStore struct {
+	*pgStore
+	checked chan struct{}
+	resume  chan struct{}
+	once    sync.Once
+}
+
+func (s *refreshBarrierStore) release() {
+	s.once.Do(func() { close(s.resume) })
+}
+
+func (s *refreshBarrierStore) ExtendSession(ctx context.Context, id string, expires time.Time) error {
+	close(s.checked)
+	<-s.resume
+	return s.pgStore.ExtendSession(ctx, id, expires)
+}
+
+func TestRefreshDisableReenableOrdering(t *testing.T) {
+	pool := pgTestPool(t)
+	ctx := context.Background()
+	base := &pgStore{db: pool}
+	admin := store.NewPolicyStore(pool)
+	uid, err := base.UpsertUser(ctx, "refresh-disable", "refresh-disable@example.com", "Refresh Disable")
+	if err != nil {
+		t.Fatal(err)
+	}
+	mr := miniredis.RunT(t)
+	rdb := redis.NewClient(&redis.Options{Addr: mr.Addr()})
+	t.Cleanup(func() { _ = rdb.Close() })
+	cfg := config.Default()
+	cfg.OIDC.ClientID = "test-client"
+	cfg.OIDC.ClientSecret = "test-secret"
+	cfg.Policy.SessionTTL = time.Hour
+	cfg.Policy.RefreshTTL = 24 * time.Hour
+	newService := func(st Store) *Service {
+		s, e := NewWithStore(cfg, st, rdb, &http.Client{})
+		if e != nil {
+			t.Fatal(e)
+		}
+		return s
+	}
+
+	// Refresh passes its session/status reads, then blocks before ExtendSession.
+	barrier := &refreshBarrierStore{pgStore: base, checked: make(chan struct{}), resume: make(chan struct{})}
+	t.Cleanup(barrier.release)
+	svc := newService(barrier)
+	access, refresh := "refresh-order-access", "refresh-order-token"
+	sid, e := base.CreateSessionIfActive(ctx, uid, time.Now().Add(time.Hour), hashToken(access))
+	if e != nil {
+		t.Fatal(e)
+	}
+	family := time.Now().Add(24 * time.Hour)
+	if e := svc.storeTokens(ctx, sid, uid, access, refresh, family); e != nil {
+		t.Fatal(e)
+	}
+	result := make(chan error, 1)
+	go func() { _, e := svc.Refresh(ctx, refresh); result <- e }()
+	select {
+	case <-barrier.checked:
+	case err := <-result:
+		t.Fatalf("refresh returned before ExtendSession barrier: %v", err)
+	}
+	if _, e := admin.SetUserStatusAndRevokeSessions(ctx, uid, "disabled"); e != nil {
+		t.Fatal(e)
+	}
+	if _, e := admin.SetUserStatusAndRevokeSessions(ctx, uid, "active"); e != nil {
+		t.Fatal(e)
+	}
+	barrier.release()
+	if e := <-result; !errors.Is(e, ErrInvalidToken) {
+		t.Fatalf("refresh after committed disable/re-enable = %v, want ErrInvalidToken", e)
+	}
+	if _, e := svc.Validate(ctx, access); !errors.Is(e, ErrInvalidToken) {
+		t.Fatalf("old access after re-enable = %v", e)
+	}
+	if _, e := svc.Refresh(ctx, refresh); !errors.Is(e, ErrReuseDetected) && !errors.Is(e, ErrInvalidToken) {
+		t.Fatalf("old refresh after re-enable = %v", e)
+	}
+
+	// In the opposite order refresh is allowed to finish; disable then revokes
+	// its session. Neither token returned by that refresh remains usable.
+	uid2, e := base.UpsertUser(ctx, "refresh-wins", "refresh-wins@example.com", "Refresh Wins")
+	if e != nil {
+		t.Fatal(e)
+	}
+	svc2 := newService(base)
+	oldAccess, oldRefresh := "refresh-wins-access", "refresh-wins-token"
+	sid2, e := base.CreateSessionIfActive(ctx, uid2, time.Now().Add(time.Hour), hashToken(oldAccess))
+	if e != nil {
+		t.Fatal(e)
+	}
+	if e := svc2.storeTokens(ctx, sid2, uid2, oldAccess, oldRefresh, time.Now().Add(24*time.Hour)); e != nil {
+		t.Fatal(e)
+	}
+	rotated, e := svc2.Refresh(ctx, oldRefresh)
+	if e != nil {
+		t.Fatalf("refresh winning before disable: %v", e)
+	}
+	if _, e := admin.SetUserStatusAndRevokeSessions(ctx, uid2, "disabled"); e != nil {
+		t.Fatal(e)
+	}
+	if _, e := admin.SetUserStatusAndRevokeSessions(ctx, uid2, "active"); e != nil {
+		t.Fatal(e)
+	}
+	if _, e := svc2.Validate(ctx, oldAccess); !errors.Is(e, ErrInvalidToken) {
+		t.Fatalf("original access after re-enable = %v", e)
+	}
+	if _, e := svc2.Refresh(ctx, oldRefresh); !errors.Is(e, ErrReuseDetected) && !errors.Is(e, ErrInvalidToken) {
+		t.Fatalf("original refresh after re-enable = %v", e)
+	}
+	if _, e := svc2.Validate(ctx, rotated.AccessToken); !errors.Is(e, ErrInvalidToken) {
+		t.Fatalf("rotated access after re-enable = %v", e)
+	}
+	if _, e := svc2.Refresh(ctx, rotated.RefreshToken); !errors.Is(e, ErrInvalidToken) && !errors.Is(e, ErrReuseDetected) {
+		t.Fatalf("rotated refresh after re-enable = %v", e)
+	}
 }
 
 func TestDisableRevokesSessionsAndSerializesConcurrentCreation(t *testing.T) {

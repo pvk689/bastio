@@ -276,6 +276,14 @@ and retried without reopening access. Disabled users cannot validate or refresh 
 tokens (`403 user_disabled`); re-enabling does not revive those revoked sessions. An
 admin JWT issued earlier is also rejected immediately, and a disabled user cannot exchange
 a login code for an admin JWT.
+
+Refresh rotation consumes the old refresh token in Redis before checking/renewing its
+PostgreSQL session. If disable commits before `ExtendSession`, the refresh request fails
+because the session is revoked; the previously written Redis token entries are unusable
+against the revoked session. If refresh completes first, disable subsequently revokes that
+session, so neither rotated token works after re-enable. The gated real-PostgreSQL auth
+regression `TestRefreshDisableReenableOrdering` exercises both orders with a test-only
+barrier (no sleeps).
 `users enable` only changes the status; the user must sign in again to get a new session. Every admin mutation writes `audit_events` with the actions
 `rule.create|update|delete`, `group.create|update|delete|members.set`,
 `user.status`, `session.revoke`, `gateway.delete`; session lifecycle events are

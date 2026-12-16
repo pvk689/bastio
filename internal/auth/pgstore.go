@@ -17,19 +17,6 @@ type pgStore struct {
 	db *pgxpool.Pool
 }
 
-type tokenHashKey struct{}
-
-// withTokenHash attaches the hash of the freshly issued internal access
-// token to the context so CreateSession can persist it in sessions.token_hash.
-func withTokenHash(ctx context.Context, hash string) context.Context {
-	return context.WithValue(ctx, tokenHashKey{}, hash)
-}
-
-func tokenHashFromContext(ctx context.Context) string {
-	h, _ := ctx.Value(tokenHashKey{}).(string)
-	return h
-}
-
 // UpsertUser inserts or updates a user by OIDC subject. Only the profile
 // fields are refreshed: group memberships are assigned by an administrator
 // (there are no IdP groups any more) and device posture is no longer populated,
@@ -51,18 +38,13 @@ func (p *pgStore) UpsertUser(ctx context.Context, sub, email, name string) (stri
 	return userID, nil
 }
 
-// CreateSession stores a new session; sessions.token_hash holds the hash of
-// the internal access token supplied through withTokenHash.
+// CreateSession stores a new session with an initial random token hash.
 func (p *pgStore) CreateSession(ctx context.Context, userID string, expiresAt time.Time) (string, error) {
-	hash := tokenHashFromContext(ctx)
-	if hash == "" {
-		random, err := randomToken()
-		if err != nil {
-			return "", err
-		}
-		hash = hashToken(random)
+	random, err := randomToken()
+	if err != nil {
+		return "", err
 	}
-	return p.CreateSessionIfActive(ctx, userID, expiresAt, hash)
+	return p.CreateSessionIfActive(ctx, userID, expiresAt, hashToken(random))
 }
 
 func (p *pgStore) CreateSessionIfActive(ctx context.Context, userID string, expiresAt time.Time, hash string) (string, error) {

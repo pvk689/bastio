@@ -36,6 +36,9 @@ session remains when disabled. A teardown failure after commit is covered by API
 tests; the peer row/lease is preserved by the shared cleanup ordering and the existing PostgreSQL
 reaper retry test. Re-enable does not restore revoked tokens. See the coverage matrix below and
 `AGENTS.md` invariant 12. These checks do not replace `main.sh`, `ha.sh`, or data-plane E2E.
+`internal/auth/pg_test.go` also uses a test-only channel barrier (no sleeps) to verify refresh
+against disable/re-enable in both orderings, including that Redis-issued tokens cannot validate
+or refresh a revoked session.
 
 ## Admin API in E2E
 
@@ -174,6 +177,7 @@ reports a skip notice when it is still missing, never a pass); otherwise it is a
 | Admin: a disabled user cannot get an admin JWT; an old admin JWT is blocked immediately; legacy `source=idp` groups stay read-only; no `source=idp` group can be created | `hardening_test.go` |
 | Admin: disabling a user revokes sessions + removes peers, blocks `POST /sessions` with 403 | `main.sh`, `hardening_test.go` |
 | Disable transaction: concurrent session creation is serialized with disabling; active sessions are revoked atomically, re-enable does not revive old access tokens; transaction failure does not report success | real PostgreSQL `internal/auth/pg_test.go:48` (`TestDisableRevokesSessionsAndSerializesConcurrentCreation`), unit `internal/auth/auth_test.go:766` (`TestDisableThenReenableDoesNotReviveOldAccessToken`), API `internal/api/adminauth_test.go:319` (`TestDisableTransactionFailureIsNotNotFound`) |
+| Refresh/disable/re-enable race: disable commits before refresh extends → refresh fails; refresh completes before disable → old and rotated access/refresh tokens fail after re-enable | real PostgreSQL + Redis `internal/auth/pg_test.go:64` (`TestRefreshDisableReenableOrdering`, deterministic channel barrier, no sleep) |
 | Disabled user login/session creation returns 403 `user_disabled`; disabled admin JWT returns 403 `user_disabled`; missing/invalid admin JWT remains 401 | `internal/auth/auth_test.go:735` (`TestDisabledUserGetsNoSession`), `internal/api/hardening_test.go:1068` (`TestAdminLoginRejectsDisabledUser`), `:1081` (`TestAdminJWTFromDisabledUserIsRejected`), `:1153` (`TestCreateSessionRejectsDisabledUser`); missing/invalid credentials 401: `internal/api/adminauth_test.go:206` (`TestAdminEndpointsRejectForgedAndExpiredJWT`) |
 | Admin revoke cleans up the peer immediately (embedded lease + gateway queue) | `main.sh`, `hardening_test.go` |
 | Gateway register/bootstrap recovery, region preference, round-robin, ack | `gateway.sh` |
